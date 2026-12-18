@@ -29,13 +29,17 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │   ├── document/
 │   │   │   ├── types.ts         # Document, Layer, PixelLayer, AdjustmentLayer, LayerMask, BlendMode, ids
 │   │   │   ├── ops.ts           # pure document operations (add/remove/reorder/update layer, ...)
+│   │   │   ├── tree.ts          # layer-tree helpers: paths, find, move in/out of groups, clipping bases
+│   │   │   ├── imageOps.ts      # image size, canvas size, rotate, flip, trim, reveal all (orchestration)
 │   │   │   └── ops.test.ts
 │   │   ├── history/
 │   │   │   ├── history.ts       # command-based undo/redo stack with memory budget
 │   │   │   └── history.test.ts
 │   │   ├── selection/
 │   │   │   ├── selection.ts     # Selection (alpha bitmap + bounds), combine modes, feather, invert
-│   │   │   ├── rasterize.ts     # rect/ellipse/polygon -> alpha bitmap
+│   │   │   ├── rasterize.ts     # rect/ellipse/polygon -> anti-aliased alpha bitmap (4x4 supersampling)
+│   │   │   ├── floodFill.ts     # tolerance flood fill (shared by Magic Wand and Paint Bucket)
+│   │   │   ├── morphology.ts    # expand, contract, smooth, border (Select > Modify, Edit > Stroke)
 │   │   │   └── *.test.ts
 │   │   ├── adjustments/
 │   │   │   ├── types.ts         # HslParams, CurvesParams, LevelsParams, ExposureParams, defaults
@@ -48,7 +52,12 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │   ├── geometry/
 │   │   │   ├── viewport.ts      # pan/zoom, screen<->document matrices
 │   │   │   ├── transform.ts     # affine 2D transforms for Free Transform/Crop
+│   │   │   ├── resample.ts      # CPU reference resamplers: nearest, bilinear, bicubic (Catmull-Rom)
+│   │   │   ├── snapping.ts      # snap targets (guides, canvas, layer bounds, selection) + threshold
 │   │   │   └── *.test.ts
+│   │   ├── compositing/
+│   │   │   ├── reference.ts     # CPU reference compositor for the full layer tree (§3 maths)
+│   │   │   └── reference.test.ts
 │   │   └── project/
 │   │       ├── format.ts        # .pvs manifest schema, version, (de)serialize via injected PNG codec
 │   │       ├── validate.ts      # manifest validation at the load boundary
@@ -62,7 +71,9 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │   │   ├── composite.glsl.ts   # layer + mask + opacity + 12 blend modes
 │   │   │   ├── adjustments.glsl.ts # HSL, curves (LUT texture), levels, exposure
 │   │   │   ├── brush.glsl.ts       # brush dab stamping
-│   │   │   └── overlay.glsl.ts     # quick-mask overlay, marching ants, transform box
+│   │   │   ├── fill.glsl.ts        # solid fill + linear/radial gradient through selection
+│   │   │   ├── resample.glsl.ts    # nearest/bilinear/bicubic for transform, image size, rotate
+│   │   │   └── overlay.glsl.ts     # quick-mask overlay, marching ants, transform box, guides
 │   │   ├── renderer.ts          # Renderer: owns GL, renders Document + Viewport to canvas
 │   │   ├── compositor.ts        # walks the layer stack, applies blend/adjustment passes
 │   │   ├── brushEngine.ts       # stroke interpolation -> dabs -> layer/mask texture
@@ -70,22 +81,27 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   ├── tools/
 │   │   ├── types.ts             # Tool interface, ToolContext, pointer event types
 │   │   ├── registry.ts          # tool id -> Tool, shortcut letters
-│   │   ├── move.ts  transform.ts  marquee.ts  lasso.ts  brush.ts  eraser.ts
-│   │   ├── eyedropper.ts  crop.ts  hand.ts  zoom.ts  quickMask.ts
+│   │   ├── input.ts             # PointerEvent -> ToolPointer (coalesced events, pen pressure, DPR)
+│   │   ├── move.ts  transform.ts  marquee.ts  lasso.ts  magicWand.ts  brush.ts  eraser.ts
+│   │   ├── paintBucket.ts  gradient.ts  eyedropper.ts  crop.ts  hand.ts  zoom.ts  quickMask.ts
 │   ├── state/
 │   │   ├── store.ts             # zustand store: open docs, active doc, active tool, colours, UI flags
 │   │   └── actions.ts           # store actions that wrap core ops + history push
 │   ├── io/
 │   │   ├── native.ts            # ONLY place that calls Tauri invoke/dialog; browser fallback for tests
 │   │   ├── imageCodec.ts        # PNG/JPEG/WebP decode/encode via createImageBitmap/OffscreenCanvas
-│   │   └── fileActions.ts       # open/place/save/export flows
+│   │   ├── fileActions.ts       # open/place/save/export flows
+│   │   └── autosave.ts          # 2-min recovery copies in app data dir, recovery index, restore flow
 │   ├── app/                     # React UI
 │   │   ├── Workspace.tsx        # layout grid
 │   │   ├── menu/MenuBar.tsx  menu/menuModel.ts
 │   │   ├── toolbar/Toolbar.tsx  toolbar/OptionsBar.tsx  toolbar/ColorSwatches.tsx
-│   │   ├── canvas/CanvasView.tsx  canvas/DocumentTabs.tsx  canvas/Rulers.tsx
+│   │   ├── canvas/CanvasView.tsx  canvas/DocumentTabs.tsx  canvas/Rulers.tsx  canvas/Guides.tsx
+│   │   ├── shortcuts.ts         # the single shortcut table (id, keys, context) + conflict test
 │   │   ├── dock/LayersPanel.tsx  dock/PropertiesPanel.tsx  dock/adjustments/*.tsx
 │   │   ├── dialogs/NewDocumentDialog.tsx  dialogs/ExportDialog.tsx  dialogs/ConfirmDialog.tsx
+│   │   ├── dialogs/ImageSizeDialog.tsx  dialogs/CanvasSizeDialog.tsx  dialogs/FillDialog.tsx
+│   │   ├── dialogs/StrokeDialog.tsx  dialogs/ColorPickerDialog.tsx  dialogs/RecoveryDialog.tsx
 │   │   ├── status/StatusBar.tsx
 │   │   └── theme.css            # design tokens (AESTHETICS.md §11), data-theme="carbon"|"lab"
 │   └── test/fixtures/           # small deterministic images + manifests
@@ -108,18 +124,19 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 ## 2. Module Boundaries & Responsibilities
 Allowed dependency direction: `app -> state -> core`, `app -> render -> core`, `app -> tools -> (state, core, render)`, `io -> core`, `app/state -> io`. `core` imports nothing from the others. Only `io/native.ts` imports `@tauri-apps/*`.
 
-- **Document model (`src/core/document`):** immutable-update data types and pure operations. Layers reference pixel/mask buffers by `BufferId`; the buffers themselves live in the renderer's texture pool (GPU) or in a `BufferStore` map (CPU, for tests and save/load).
-- **History (`src/core/history`):** `HistoryStack` of `Command { label; apply(doc): Document; revert(doc): Document; bytes: number }`. Pixel-changing commands carry before/after snapshots of only the dirty rectangle. Budget: at least 50 steps, oldest dropped beyond 50 steps or 1.5 GB.
-- **Selection (`src/core/selection`):** `Selection = { width; height; alpha: Uint8Array; bounds: Rect } | null`. Rasterizes marquee/lasso shapes, combines (new/add/subtract/intersect), feathers (box-blur approximation of Gaussian), inverts. Quick Mask edits the same alpha.
+- **Document model (`src/core/document`):** immutable-update data types and pure operations. The document holds a layer **tree** (groups contain children); `tree.ts` addresses layers by id and path. Layers reference pixel/mask buffers by `BufferId`; the buffers themselves live in the renderer's texture pool (GPU) or in a `BufferStore` map (CPU, for tests and save/load).
+- **History (`src/core/history`):** `HistoryStack` of `Command { label; apply(doc): Document; revert(doc): Document; bytes: number }`. Pixel-changing commands carry before/after snapshots of only the dirty rectangle of the affected buffer(s). Snapshots are compressed (fflate deflate level 1) in a Web Worker before they enter the stack; `bytes` is the compressed size. Budget per app: 1.5 GB of compressed snapshots, evicting oldest steps first across documents while keeping at least the 50 newest steps of the active document whenever the budget allows. Linear only: pushing after an undo discards the redo branch.
+- **Selection (`src/core/selection`):** `Selection = { width; height; alpha: Uint8Array; bounds: Rect } | null`. Rasterizes marquee/lasso shapes, combines (new/add/subtract/intersect), feathers (3-pass box-blur approximation of Gaussian), inverts, flood-fills by tolerance (`floodFill.ts`) and modifies by morphology (`morphology.ts`: expand/contract = distance threshold, smooth = blur + threshold, border = expand XOR contract). Quick Mask edits the same alpha. Anti-aliased shapes use 4×4 supersampled coverage per pixel.
 - **Adjustments & blend references (`src/core/adjustments`, `src/core/blend`):** typed params, defaults, and per-pixel CPU reference functions. These define correctness for the shaders.
-- **Geometry (`src/core/geometry`):** viewport (zoom 0.01–32, pan, cursor-anchored zoom) and affine transforms.
+- **Geometry (`src/core/geometry`):** viewport (zoom 0.01–32, pan, cursor-anchored zoom), affine transforms, CPU reference resamplers (nearest, bilinear, bicubic Catmull-Rom; these define correctness for `resample.glsl.ts`), and snapping (returns the snapped position and the active snap lines for the overlay; threshold 6 screen px converted through the viewport).
+- **Compositing reference (`src/core/compositing`):** CPU implementation of the full §3 compositing maths over the layer tree. Slow but exact; it is the oracle for every GPU test.
 - **Project format (`src/core/project`):** `.pvs` (de)serialization; see §3. Takes a `PngCodec` interface so it runs in Node tests.
-- **Renderer (`src/render`):** `Renderer` API: `attach(canvas)`, `setDocument(doc, buffers)`, `render(viewport, overlays)`, `uploadBuffer(id, pixels)`, `readBuffer(id, rect?)`, `readComposite(rect?)`, `stroke(target: BufferId, dabs, params)`, `dispose()`. Re-renders only when something changed; adjustment slider drags re-run the compositor from the adjusted layer upward, using cached composites of the layers below.
-- **Tools (`src/tools`):** each tool is `Tool { id; shortcut; cursor; onPointerDown/Move/Up(e, ctx); onKey?(e, ctx); optionsSchema }`. Tools change documents only through `ctx.actions` (store actions) so every change goes through history.
+- **Renderer (`src/render`):** `Renderer` API: `attach(canvas)`, `setDocument(doc, buffers)`, `render(viewport, overlays)`, `uploadBuffer(id, pixels)`, `readBuffer(id, rect?)`, `readComposite(rect?)`, `stroke(target: BufferId, dabs, params)`, `dispose()`. Free Transform sessions render the transformed preview from the untouched source texture every frame and resample once on commit. Re-renders only when something changed; adjustment slider drags re-run the compositor from the adjusted layer upward, using cached composites of the layers below.
+- **Tools (`src/tools`):** each tool is `Tool { id; shortcut; cursor; onPointerDown/Move/Up(e, ctx); onKey?(e, ctx); optionsSchema }`. Tools change documents only through `ctx.actions` (store actions) so every change goes through history. `input.ts` converts `PointerEvent`s into `ToolPointer`s: document coordinates (via viewport and `devicePixelRatio`), `pressure` (pen: `PointerEvent.pressure`; mouse/touch: 1.0), `pointerType`, buttons, modifiers, timestamp, and expands `getCoalescedEvents()` so fast strokes keep every sample.
 - **State (`src/state`):** a single zustand store; `actions.ts` is the only place that combines core ops with history pushes and dirty flags.
-- **IO (`src/io`):** native dialogs and bytes via Tauri; image codecs in the webview; `fileActions` orchestrates open/place/save/export and error dialogs.
-- **UI (`src/app`):** layout, panels, dialogs, menus, shortcuts. Menu items are data (`menuModel.ts`: id, label, shortcut, enabled(state), run(actions)).
-- **Rust shell (`src-tauri`):** `tauri-plugin-dialog` for open/save pickers; custom commands `read_file(path) -> Vec<u8>` and `write_file_atomic(path, bytes)` (write to `<path>.tmp`, fsync, rename). No network plugins; the CSP allows no remote origins.
+- **IO (`src/io`):** native dialogs and bytes via Tauri; image codecs in the webview; `fileActions` orchestrates open/place/save/export and error dialogs; `autosave.ts` writes `.pvs` recovery copies every 120 s per dirty document to `<appDataDir>/recovery/<docId>.pvs` plus `recovery/index.json` (doc name, original path, timestamp), deletes them on save or clean close, and drives the Recovery dialog at startup.
+- **UI (`src/app`):** layout, panels, dialogs, menus, shortcuts. Menu items are data (`menuModel.ts`: id, label, shortcut id, enabled(state), run(actions)). Every keyboard shortcut lives in `shortcuts.ts` (`{ id, keys, context: 'global' | 'canvas' | 'dialog' | 'text-input' }`); a unit test fails on duplicate keys within one context. The canvas element's backing store is sized to CSS size × `devicePixelRatio` and re-sized on DPR changes.
+- **Rust shell (`src-tauri`):** `tauri-plugin-dialog` for open/save pickers; custom commands `read_file`, `write_file_atomic` (write to `<path>.tmp`, fsync, rename), `remove_file` and `list_dir`; the frontend resolves the recovery folder with `appDataDir()` from `@tauri-apps/api/path`. No network plugins; the CSP allows no remote origins.
 
 ## 3. Data Models & API Contracts
 ```ts
@@ -129,17 +146,19 @@ export type BufferId = string;
 export type BlendMode =
   | 'normal' | 'multiply' | 'screen' | 'overlay' | 'soft-light' | 'hard-light'
   | 'darken' | 'lighten' | 'color-dodge' | 'color-burn' | 'difference' | 'exclusion';
+export type GroupBlendMode = BlendMode | 'pass-through';   // 'pass-through' is valid on groups only
 
 export interface LayerMask { buffer: BufferId; enabled: boolean; }   // 8-bit alpha, document-sized
 
 interface LayerBase {
   id: LayerId; name: string; visible: boolean; locked: boolean;
   opacity: number;                     // 0..1
-  blendMode: BlendMode;
   mask: LayerMask | null;
+  clipped: boolean;                    // true = clipped to the nearest unclipped sibling below (its base)
 }
 export interface PixelLayer extends LayerBase {
   kind: 'pixel';
+  blendMode: BlendMode;
   buffer: BufferId;                    // RGBA8, straight (non-premultiplied) alpha in storage
   width: number; height: number;       // buffer size
   offsetX: number; offsetY: number;    // placement in document space
@@ -149,18 +168,33 @@ export type AdjustmentParams =
   | { type: 'curves'; params: CurvesParams }
   | { type: 'levels'; params: LevelsParams }
   | { type: 'exposure'; params: ExposureParams };
-export interface AdjustmentLayer extends LayerBase { kind: 'adjustment'; adjustment: AdjustmentParams; }
-export type Layer = PixelLayer | AdjustmentLayer;
+export interface AdjustmentLayer extends LayerBase { kind: 'adjustment'; blendMode: BlendMode; adjustment: AdjustmentParams; }
+export interface GroupLayer extends LayerBase {
+  kind: 'group';
+  blendMode: GroupBlendMode;           // default 'pass-through'
+  children: Layer[];                   // index 0 = bottom; max nesting depth 10
+  collapsed: boolean;                  // UI only
+}
+export type Layer = PixelLayer | AdjustmentLayer | GroupLayer;
+
+export interface Guide { id: string; axis: 'x' | 'y'; position: number }   // document px, may be fractional
 
 export interface Document {
   id: string; name: string;
   width: number; height: number;       // 1..16384
-  layers: Layer[];                     // index 0 = bottom
+  ppi: number;                         // metadata only, default 72
+  layers: Layer[];                     // root of the layer tree, index 0 = bottom
   activeLayerId: LayerId | null;
+  selectedLayerIds: LayerId[];         // multi-select in the Layers panel (includes activeLayerId)
   selection: Selection | null;
+  guides: Guide[];
+  guidesLocked: boolean;
   colorSpace: 'srgb-8';
 }
 ```
+Invariants (enforced in `ops.ts`/`validate.ts`): a layer with `clipped: true` must have an unclipped sibling below it in the same parent; the bottom child of any parent cannot be clipped; groups cannot be clipped in Phase 1 (they can be clipping bases); `pass-through` appears only on groups.
+
+**Pixel & coordinate conventions:** document origin is the top-left corner; pixel `(x, y)` covers `[x, x+1) × [y, y+1)` and is sampled at its centre `(x+0.5, y+0.5)`. Transforms, resampling and selection rasterization all use this convention. Brush dabs, marquee/lasso edges and gradients are anti-aliased by coverage; Nearest Neighbour resampling and non-anti-aliased selections are exact at pixel centres.
 
 ```ts
 // src/core/adjustments/types.ts
@@ -173,7 +207,20 @@ export interface LevelsParams { rgb: LevelsChannel; r: LevelsChannel; g: LevelsC
 export interface ExposureParams { exposure: number; offset: number; gamma: number } // -20..20 EV, -0.5..0.5, 0.01..9.99
 ```
 
-**Compositing maths (shared by the CPU reference and the shaders):** 8-bit values are processed as floats in sRGB space without gamma linearisation (matching Photoshop's 8-bit default). For each visible layer from the bottom: `as = layerAlpha * opacity * maskValue`; separable blend `B(cb, cs)` per W3C Compositing and Blending Level 1; colour `cs' = (1 - ab) * cs + ab * B(cb, cs)`, then source-over with `as`. Adjustment layers compute `adjusted = f(below)` and combine as `blend(below, adjusted)` mixed by `opacity * maskValue`.
+**Compositing maths (normative; shared by `src/core/compositing/reference.ts` and the shaders):**
+- **Colour values:** 8-bit channels are processed as floats in `[0,1]` in sRGB space, with no gamma linearisation (matching Photoshop's 8-bit default).
+- **Alpha representation:** storage is straight alpha (RGBA8). On upload to the GPU, and inside the CPU reference, pixels become **premultiplied** floats. Intermediate render targets are `RGBA16F` (requires `EXT_color_buffer_float`; without it the app falls back to premultiplied `RGBA8` and shows a status warning). Un-premultiply as `c = a > 0 ? c_p / a : 0`. Export and readback convert back to straight alpha, rounding to nearest.
+- **Layer onto backdrop:** source colour `cs` (straight), source alpha `as = pixelAlpha · opacity · maskValue`, backdrop `(cb_p, ab)`, separable blend function `B` per W3C Compositing and Blending Level 1. The result is `co_p = cs·as·(1 − ab) + cb_p·(1 − as) + as·ab·B(cb, cs)` and `ao = as + ab·(1 − as)`.
+- **Adjustment layer:** `ca = f(cb)` on the un-premultiplied backdrop, then `k = opacity · maskValue` and `co_p = lerp(cb_p, ab·B(cb, ca), k)`. Alpha is unchanged (`ao = ab`).
+- **Isolated group** (any blend mode except `pass-through`): its children composite onto a transparent buffer, giving `(cg_p, ag)`. That buffer then composites onto the backdrop as one source with `cs = cg`, `as = ag · opacity · maskValue` and the group's blend mode. Adjustments inside therefore affect only content inside the group.
+- **Pass Through group:** keep `before` = the backdrop, composite the children directly onto it to get `after`, then the result is `lerp(before, after, opacity · maskValue)` per pixel (premultiplied). With opacity 1 and no mask this is identical to ungrouping.
+- **Clipping group** (base `L0` plus consecutive clipped siblings `L1..Ln` above it):
+  1. Composite `L0` onto a transparent buffer with Normal blend, opacity 1 and its own mask.
+  2. Composite each `Li` onto that buffer **alpha-preserving** (source-atop): `co_p = cb_p·(1 − as) + as·ab·B(cb, cs)`, `ao = ab`. Clipped adjustment layers follow the adjustment rule inside the buffer.
+  3. Composite the buffer onto the backdrop with `L0`'s blend mode and `as = a_buffer · opacity(L0)`.
+
+  A hidden base hides its whole clipping group.
+- **Order:** children are processed bottom to top; hidden layers are skipped; an empty or fully transparent result is a valid transparent buffer.
 
 **Project file `.pvs`:** a ZIP archive written and read with `fflate` in the frontend:
 ```text
@@ -183,12 +230,14 @@ manifest.json          # { format: "pvs", version: 1, app: "PV Station <semver>"
 buffers/<BufferId>.png # RGBA PNG for pixel layers, greyscale PNG for masks
 thumbnail.png          # max 256 px on the longest side
 ```
-Loading validates the manifest (`validate.ts`) before touching state: a `version` above 1 is an error, and a missing buffer file is an error that names the file.
+Loading validates the manifest (`validate.ts`) before touching state: a `version` above 1 is an error, and a missing buffer file is an error that names the file. The manifest stores the full layer tree (groups with `children`, `clipped` flags), `guides`, `guidesLocked` and `ppi`. PNG entries are stored in the ZIP without extra compression (PNG is already compressed); `manifest.json` is deflated. Placed images are embedded as normal pixel buffers; there are no external links. Recovery copies use the same format. The format stays at `version: 1` until the first public release; after that, any breaking change bumps the version and older versions stay readable.
 
 **Rust commands (`src-tauri/src/commands/files.rs`):**
 ```rust
 #[tauri::command] async fn read_file(path: String) -> Result<Vec<u8>, String>;
 #[tauri::command] async fn write_file_atomic(path: String, bytes: Vec<u8>) -> Result<(), String>;
+#[tauri::command] async fn remove_file(path: String) -> Result<(), String>;          // recovery cleanup
+#[tauri::command] async fn list_dir(path: String) -> Result<Vec<String>, String>;    // recovery folder scan
 ```
 Errors are fixed labels (`not-found`, `permission-denied`, `io-error`), never raw OS strings. Bytes cross the IPC boundary as raw binary, not JSON number arrays: `read_file` returns `tauri::ipc::Response`, and `write_file_atomic` receives the bytes as a raw `tauri::ipc::Request` body with the path in a header. The signatures above show intent; the scaffold issue fixes the exact Tauri 2 types.
 
@@ -203,5 +252,9 @@ Edit these serially, or touch only the symbols your issue owns:
 - `src/app/menu/menuModel.ts`: each issue owns its menu items.
 - `src/app/Workspace.tsx`: layout; panels live in separate files.
 - `src/render/compositor.ts`, `src/render/shaders/composite.glsl.ts`, `src/render/shaders/adjustments.glsl.ts`: blend and adjustment passes are added in separate, scheduled issues.
+- `src/core/compositing/reference.ts`: grows with groups/clipping in dedicated issues, scheduled with the matching GPU issues.
+- `src/core/document/tree.ts`: layer-tree helpers used by every layer feature.
+- `src/app/shortcuts.ts`: each issue owns its own shortcut entries.
+- `src/app/dock/LayersPanel.tsx`: groups, clipping, multi-select and masks touch it; schedule serially.
 - `src-tauri/tauri.conf.json`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs`: plugin and command registration.
 - `.github/workflows/ci.yml`.
