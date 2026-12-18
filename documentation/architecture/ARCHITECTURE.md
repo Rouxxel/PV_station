@@ -87,7 +87,7 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │   ├── dock/LayersPanel.tsx  dock/PropertiesPanel.tsx  dock/adjustments/*.tsx
 │   │   ├── dialogs/NewDocumentDialog.tsx  dialogs/ExportDialog.tsx  dialogs/ConfirmDialog.tsx
 │   │   ├── status/StatusBar.tsx
-│   │   └── theme.css
+│   │   └── theme.css            # design tokens (AESTHETICS.md §11), data-theme="carbon"|"lab"
 │   └── test/fixtures/           # small deterministic images + manifests
 ├── e2e/                         # Playwright (Chromium) against the Vite dev server
 │   ├── gpu-reference.spec.ts    # GPU output vs CPU reference

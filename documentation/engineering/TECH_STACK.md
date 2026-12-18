@@ -5,7 +5,7 @@
 ## 1. Stack & Key Dependencies
 - **Language / Runtime:** TypeScript (frontend, strict mode) on Node 26 (local: 26.15.0) / npm 11; Rust stable (local: 1.97.1, target `x86_64-pc-windows-msvc`).
 - **Desktop shell:** Tauri **2.x stable** (`tauri`, `tauri-build`, `@tauri-apps/cli`, `@tauri-apps/api`) + `tauri-plugin-dialog` 2.x. Do **not** use Tauri 3 alphas.
-- **Frontend:** React 19, Vite 8 (`@vitejs/plugin-react`), zustand 5 (state), `fflate` (ZIP for `.pvs`). Plain CSS (`src/app/theme.css`); no UI kit in Phase 1.
+- **Frontend:** React 19, Vite 8 (`@vitejs/plugin-react`), zustand 5 (state), `fflate` (ZIP for `.pvs`). Plain CSS with design tokens from `documentation/design/AESTHETICS.md` §11 in `src/app/theme.css`; no UI kit in Phase 1. Fonts bundled offline from npm: `@fontsource-variable/space-grotesk`, `@fontsource-variable/jetbrains-mono`, `@fontsource/doto` (all SIL OFL 1.1).
 - **Rendering:** WebGL2 / GLSL ES 3.00, written directly (no rendering library). Targets WebView2 (Chromium) on Windows; the same code must run in WebKit-based webviews later.
 - **Testing:** Vitest 5 (unit tests for `src/core`, Node environment), Playwright 1.x with Chromium (GPU-vs-CPU reference tests, UI workflow tests, benchmark), `cargo test` for Rust.
 - **Lint / format:** ESLint 10 + typescript-eslint, Prettier 3, `cargo fmt`, `cargo clippy`.
