@@ -10,6 +10,8 @@
 //   erase, colour target:                   a' = a · (1 − opacity · mask), colour kept
 //   paint, mask target (8-bit grey):        v' = v + (grey − v) · opacity · mask
 //   erase, mask target:                     v' = v · (1 − opacity · mask) (erases to black)
+// With a selection clip (`clip`, target-sized coverage bytes) `opacity · mask` is further
+// multiplied by `clip / 255`: unselected pixels never change, partial coverage scales the effect.
 //
 // Pixel convention (architecture §3): pixel (x, y) covers [x, x+1) × [y, y+1) and is sampled at
 // its centre (x + 0.5, y + 0.5); dab centres are document coordinates and may be fractional.
@@ -40,7 +42,18 @@ export interface BrushParams {
   color: Rgb8;
   /** Grey painted on mask targets (0..255); defaults to the luminance of `color`. */
   grey?: number;
+  /**
+   * Selection clip in target pixels (`width × height` coverage bytes, 255 = fully selected), or
+   * null/absent for no selection. The stroke's effect is multiplied by `clip / 255`.
+   */
+  clip?: Uint8Array | null;
 }
+
+/** The brush parameters a stroke on a target needs (GPU session and CPU reference alike). */
+export type StrokeApplyParams = Pick<
+  BrushParams,
+  'hardness' | 'opacity' | 'mode' | 'color' | 'grey' | 'clip'
+>;
 
 /** One pointer sample; `pressure` is 0..1 (mouse input counts as 1). */
 export interface StrokePoint {
@@ -268,13 +281,17 @@ export function referenceStrokeMask(
 export function referenceStroke(
   buffer: StrokeBuffer,
   dabs: readonly Dab[],
-  params: Pick<BrushParams, 'hardness' | 'opacity' | 'mode' | 'color' | 'grey'>,
+  params: StrokeApplyParams,
 ): Uint8ClampedArray {
   const { width, height, channels, data } = buffer;
   if (data.length !== width * height * channels) {
     throw new RangeError(`Expected ${width * height * channels} values, got ${data.length}.`);
   }
   const mask = referenceStrokeMask(width, height, dabs, params.hardness);
+  const clip = params.clip ?? null;
+  if (clip && clip.length !== width * height) {
+    throw new RangeError(`Expected a ${width * height}-value clip, got ${clip.length}.`);
+  }
   const out = new Uint8ClampedArray(data);
   const opacity = clamp01(params.opacity);
   const erase = params.mode === 'erase';
@@ -282,7 +299,7 @@ export function referenceStroke(
   const [r, g, b] = params.color.map((c) => c / 255) as [number, number, number];
 
   for (let i = 0; i < width * height; i++) {
-    const as = opacity * (mask[i] ?? 0);
+    const as = opacity * (mask[i] ?? 0) * (clip ? (clip[i] ?? 0) / 255 : 1);
     if (as === 0) continue;
     if (channels === 1) {
       const v = (data[i] ?? 0) / 255;

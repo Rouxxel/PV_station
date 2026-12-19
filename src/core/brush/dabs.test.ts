@@ -223,6 +223,43 @@ describe('referenceStroke', () => {
   const stamp = (count: number): Dab[] =>
     Array.from({ length: count }, () => ({ x: 4, y: 4, size: 6, flowAlpha: 1 }));
 
+  it('multiplies the effect by the selection clip (0 = untouched, partial = scaled)', () => {
+    const data = new Uint8ClampedArray(8 * 8 * 4);
+    for (let i = 0; i < 64; i++) data.set([0, 0, 255, 255], i * 4);
+    const clip = new Uint8Array(64);
+    for (let y = 0; y < 8; y++) {
+      clip[y * 8 + 3] = 255;
+      clip[y * 8 + 4] = 128;
+    }
+    const out = referenceStroke({ width: 8, height: 8, channels: 4, data }, stamp(1), {
+      ...params({ opacity: 1, color: [255, 0, 0] }),
+      clip,
+    });
+    const at = (x: number, y: number) =>
+      Array.from(out.slice((y * 8 + x) * 4, (y * 8 + x) * 4 + 4));
+    expect(at(2, 4)).toEqual([0, 0, 255, 255]); // clip 0: unchanged
+    expect(at(3, 4)).toEqual([255, 0, 0, 255]); // fully selected
+    expect(at(4, 4)).toEqual([128, 0, 127, 255]); // half selected: half the effect
+    expect(() =>
+      referenceStroke({ width: 8, height: 8, channels: 4, data }, stamp(1), {
+        ...params({}),
+        clip: new Uint8Array(3),
+      }),
+    ).toThrow(RangeError);
+  });
+
+  it('clips mask strokes the same way', () => {
+    const data = new Uint8Array(64).fill(255);
+    const clip = new Uint8Array(64);
+    clip[4 * 8 + 4] = 51;
+    const out = referenceStroke({ width: 8, height: 8, channels: 1, data }, stamp(1), {
+      ...params({ mode: 'erase' }),
+      clip,
+    });
+    expect(out[4 * 8 + 4]).toBe(204);
+    expect(out[4 * 8 + 3]).toBe(255);
+  });
+
   it('caps overlapping dabs at the stroke opacity', () => {
     const buffer = { width: 8, height: 8, channels: 4 as const, data: new Uint8ClampedArray(256) };
     const out = referenceStroke(buffer, stamp(50), {

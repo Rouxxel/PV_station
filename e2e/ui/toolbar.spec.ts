@@ -52,9 +52,9 @@ test.describe('in the app', () => {
   });
 
   test('tool letters switch tools and the latch and options bar follow', async ({ page }) => {
-    // The default tool (Move) is not registered yet: nothing is latched.
-    expect(await latched(page)).toEqual([]);
-    await expect(toolName(page)).toHaveText('No tool');
+    // The default tool is Move.
+    expect(await latched(page)).toEqual(['move']);
+    await expect(toolName(page)).toHaveText('Move');
 
     await page.keyboard.press('h');
     expect(await latched(page)).toEqual(['hand']);
