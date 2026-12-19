@@ -1,0 +1,234 @@
+// The only module that talks to Tauri: file bytes through the native commands in
+// src-tauri/src/commands/files.rs, file dialogs through the dialog plugin, and the app data
+// directory. Outside Tauri (browser dev server, tests) the same API is served by an in-memory
+// virtual file system and dialogs answered by an injectable responder.
+
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { appDataDir as tauriAppDataDir } from '@tauri-apps/api/path';
+import { open as tauriOpen, save as tauriSave } from '@tauri-apps/plugin-dialog';
+
+export type NativeErrorCode =
+  'not-found' | 'permission-denied' | 'io-error' | 'bad-request' | 'cancelled';
+
+const NATIVE_ERROR_CODES: readonly NativeErrorCode[] = [
+  'not-found',
+  'permission-denied',
+  'io-error',
+  'bad-request',
+  'cancelled',
+];
+
+const MESSAGES: Record<NativeErrorCode, string> = {
+  'not-found': 'File or folder not found',
+  'permission-denied': 'Permission denied',
+  'io-error': 'Could not read or write the file',
+  'bad-request': 'Invalid file request',
+  cancelled: 'Cancelled',
+};
+
+/** A failed native operation, reduced to a fixed code (paths and OS messages are never included). */
+export class NativeError extends Error {
+  readonly code: NativeErrorCode;
+
+  constructor(code: NativeErrorCode) {
+    super(MESSAGES[code]);
+    this.name = 'NativeError';
+    this.code = code;
+  }
+}
+
+/** Maps a rejection from `invoke` (a fixed label string) to a `NativeError`. */
+export function toNativeError(error: unknown): NativeError {
+  if (error instanceof NativeError) return error;
+  const label = typeof error === 'string' ? error : undefined;
+  const code = NATIVE_ERROR_CODES.find((candidate) => candidate === label);
+  return new NativeError(code ?? 'io-error');
+}
+
+async function call<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    throw toNativeError(error);
+  }
+}
+
+export interface FileFilter {
+  /** Shown in the dialog's filter selector, e.g. "Images". */
+  name: string;
+  /** Extensions without a dot, e.g. ["png", "jpg"]. */
+  extensions: string[];
+}
+
+export interface OpenFileDialogOptions {
+  filters: FileFilter[];
+  multiple?: boolean;
+}
+
+export interface SaveFileDialogOptions {
+  defaultPath: string;
+  filters: FileFilter[];
+}
+
+/** What the browser-fallback dialog responder is asked to answer. */
+export type DialogRequest =
+  | { kind: 'open'; filters: FileFilter[]; multiple: boolean }
+  | { kind: 'save'; defaultPath: string; filters: FileFilter[] };
+
+/** Returns the chosen path(s), or null for a cancelled dialog. */
+export type DialogResponder = (
+  request: DialogRequest,
+) => string | string[] | null | Promise<string | string[] | null>;
+
+/** Whether the app runs inside the Tauri webview (false in the browser and in Node tests). */
+export function isNative(): boolean {
+  return isTauri();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Browser fallback: in-memory virtual file system.
+
+/** App data directory reported outside Tauri. */
+export const VIRTUAL_APP_DATA_DIR = '/virtual/app-data';
+
+const virtualFiles = new Map<string, Uint8Array>();
+let dialogResponder: DialogResponder | null = null;
+
+/** Normalises separators and trailing slashes so `a\b` and `a/b/` name the same entry. */
+function virtualKey(path: string): string {
+  const key = path.replace(/\\/g, '/').replace(/\/+/g, '/');
+  return key.length > 1 ? key.replace(/\/$/, '') : key;
+}
+
+function checkPath(path: string): string {
+  if (typeof path !== 'string' || path.trim() === '') throw new NativeError('bad-request');
+  return virtualKey(path);
+}
+
+function virtualRead(path: string): Uint8Array {
+  const bytes = virtualFiles.get(checkPath(path));
+  if (!bytes) throw new NativeError('not-found');
+  return bytes.slice();
+}
+
+function virtualWrite(path: string, bytes: Uint8Array): void {
+  const key = checkPath(path);
+  const prefix = `${key}/`;
+  // Writing over a folder fails natively too.
+  if ([...virtualFiles.keys()].some((existing) => existing.startsWith(prefix))) {
+    throw new NativeError('permission-denied');
+  }
+  // A single Map.set is the atomic replace: readers see the old or the new bytes, never a mix.
+  virtualFiles.set(key, bytes.slice());
+}
+
+function virtualRemove(path: string): void {
+  if (!virtualFiles.delete(checkPath(path))) throw new NativeError('not-found');
+}
+
+function virtualList(path: string): string[] {
+  const key = checkPath(path);
+  const prefix = key === '/' ? '/' : `${key}/`;
+  let folderExists = false;
+  const names: string[] = [];
+  for (const existing of virtualFiles.keys()) {
+    if (!existing.startsWith(prefix)) continue;
+    folderExists = true;
+    const rest = existing.slice(prefix.length);
+    if (!rest.includes('/')) names.push(rest);
+  }
+  // Folders exist implicitly while they contain files.
+  if (!folderExists) throw new NativeError('not-found');
+  return names.sort();
+}
+
+async function virtualDialog(request: DialogRequest): Promise<string | string[] | null> {
+  return dialogResponder ? await dialogResponder(request) : null;
+}
+
+/** Test hook: answers file dialogs outside Tauri (no responder → every dialog is cancelled). */
+export function setDialogResponder(responder: DialogResponder | null): void {
+  dialogResponder = responder;
+}
+
+/** Test hook: empties the browser-fallback file system. */
+export function resetVirtualFileSystem(): void {
+  virtualFiles.clear();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public API
+
+/** Reads a whole file. */
+export async function readFile(path: string): Promise<Uint8Array> {
+  if (!isNative()) return call(async () => virtualRead(path));
+  return call(async () => new Uint8Array(await invoke<ArrayBuffer>('read_file', { path })));
+}
+
+/** Writes a file atomically: the previous content survives a failed or interrupted write. */
+export async function writeFileAtomic(path: string, bytes: Uint8Array): Promise<void> {
+  if (!isNative()) return call(async () => virtualWrite(path, bytes));
+  await call(() =>
+    invoke<null>('write_file_atomic', bytes, {
+      headers: { 'x-path': encodeURIComponent(path) },
+    }),
+  );
+}
+
+/** Removes a file; a missing file is `not-found`. */
+export async function removeFile(path: string): Promise<void> {
+  if (!isNative()) return call(async () => virtualRemove(path));
+  await call(() => invoke<null>('remove_file', { path }));
+}
+
+/** Names of the regular files directly in a folder, sorted. */
+export async function listDir(path: string): Promise<string[]> {
+  if (!isNative()) return call(async () => virtualList(path));
+  return call(() => invoke<string[]>('list_dir', { path }));
+}
+
+function firstPath(result: string | string[] | null): string | null {
+  if (Array.isArray(result)) return result[0] ?? null;
+  return result;
+}
+
+function allPaths(result: string | string[] | null): string[] | null {
+  if (result === null) return null;
+  const paths = Array.isArray(result) ? result : [result];
+  return paths.length > 0 ? paths : null;
+}
+
+/** Shows an open-file dialog; resolves to the chosen path(s), or null when cancelled. */
+export function openFileDialog(
+  options: OpenFileDialogOptions & { multiple: true },
+): Promise<string[] | null>;
+export function openFileDialog(
+  options: OpenFileDialogOptions & { multiple?: false },
+): Promise<string | null>;
+export async function openFileDialog(
+  options: OpenFileDialogOptions,
+): Promise<string | string[] | null> {
+  const multiple = options.multiple ?? false;
+  const result = await call(() =>
+    isNative()
+      ? tauriOpen({ filters: options.filters, multiple, directory: false })
+      : virtualDialog({ kind: 'open', filters: options.filters, multiple }),
+  );
+  return multiple ? allPaths(result) : firstPath(result);
+}
+
+/** Shows a save-file dialog; resolves to the chosen path, or null when cancelled. */
+export async function saveFileDialog(options: SaveFileDialogOptions): Promise<string | null> {
+  const result = await call(() =>
+    isNative()
+      ? tauriSave({ defaultPath: options.defaultPath, filters: options.filters })
+      : virtualDialog({ kind: 'save', defaultPath: options.defaultPath, filters: options.filters }),
+  );
+  return firstPath(result);
+}
+
+/** The per-user app data directory (`VIRTUAL_APP_DATA_DIR` outside Tauri). */
+export async function appDataDir(): Promise<string> {
+  if (!isNative()) return VIRTUAL_APP_DATA_DIR;
+  return call(() => tauriAppDataDir());
+}
