@@ -1,8 +1,11 @@
 import { StrictMode, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button } from './Button.tsx';
+import { Fader } from './Fader.tsx';
+import { Knob } from './Knob.tsx';
 import { Lcd } from './Lcd.tsx';
 import { Led, type LedColor, type LedSize } from './Led.tsx';
+import { NumericField } from './NumericField.tsx';
 import { Switch } from './Switch.tsx';
 import './ui.css';
 
@@ -85,6 +88,171 @@ function LiveControls({ theme }: { theme: Theme }) {
           label="OFFLINE"
           checked={offline}
           onCheckedChange={setOffline}
+        />
+      </Cell>
+    </Group>
+  );
+}
+
+/** A live value plus a count of `onCommit` calls (one per gesture), shown in the caption. */
+function useLiveValue(initial: number) {
+  const [value, setValue] = useState(initial);
+  const [commits, setCommits] = useState(0);
+  return {
+    value,
+    onChange: setValue,
+    onCommit: (next: number) => {
+      setValue(next);
+      setCommits((n) => n + 1);
+    },
+    commits: `COMMITS ${String(commits).padStart(3, '0')}`,
+  };
+}
+
+/** Static specimens of the value controls in each state. */
+function ValueSpecimens() {
+  return (
+    <>
+      <Group title="NUMERIC FIELD">
+        <Cell label="IDLE">
+          <NumericField label="OPACITY" value={100} min={0} max={100} unit="%" />
+        </Cell>
+        <Cell label="SIGNED">
+          <NumericField
+            label="EXPOSURE"
+            value={1.5}
+            min={-5}
+            max={5}
+            step={0.01}
+            signed
+            unit="EV"
+          />
+        </Cell>
+        <Cell label="NEGATIVE">
+          <NumericField label="OFFSET" value={-4} min={-100} max={100} signed unit="PX" />
+        </Cell>
+        <Cell label="DISABLED">
+          <NumericField label="GAMMA" value={1} min={0.1} max={4} step={0.01} disabled />
+        </Cell>
+      </Group>
+
+      <Group title="FADER">
+        <Cell label="HORIZONTAL">
+          <Fader label="OPACITY" value={64} min={0} max={100} defaultValue={100} unit="%" />
+        </Cell>
+        <Cell label="SIGNED">
+          <Fader label="EXPOSURE" value={-1.25} min={-5} max={5} step={0.01} signed unit="EV" />
+        </Cell>
+        <Cell label="DISABLED">
+          <Fader label="FLOW" value={30} min={0} max={100} unit="%" disabled />
+        </Cell>
+        <Cell label="VERTICAL">
+          <Fader
+            label="SIZE"
+            orientation="vertical"
+            length={80}
+            value={40}
+            min={0}
+            max={100}
+            unit="PX"
+          />
+        </Cell>
+      </Group>
+
+      <Group title="KNOB">
+        <Cell label="28PX">
+          <Knob label="HUE" value={45} min={-180} max={180} signed cyclic unit="°" />
+        </Cell>
+        <Cell label="28PX + KNURL">
+          <Knob label="ANGLE" value={-90} min={-180} max={180} signed knurl unit="°" />
+        </Cell>
+        <Cell label="20PX">
+          <Knob label="ROT" size="compact" value={0} min={-180} max={180} signed unit="°" />
+        </Cell>
+        <Cell label="DISABLED">
+          <Knob label="HUE" value={120} min={-180} max={180} signed cyclic unit="°" disabled />
+        </Cell>
+      </Group>
+    </>
+  );
+}
+
+/** Live value controls wired to state, used by the drag, wheel and keyboard checks. */
+function LiveValues({ theme }: { theme: Theme }) {
+  const field = useLiveValue(50);
+  const hue = useLiveValue(0);
+  const angle = useLiveValue(0);
+  const opacity = useLiveValue(50);
+  const size = useLiveValue(20);
+  return (
+    <Group title="LIVE // VALUES">
+      <Cell label={field.commits}>
+        <NumericField
+          data-testid={`live-field-${theme}`}
+          label="OPACITY"
+          value={field.value}
+          min={0}
+          max={100}
+          unit="%"
+          onChange={field.onChange}
+          onCommit={field.onCommit}
+        />
+      </Cell>
+      <Cell label={opacity.commits}>
+        <Fader
+          data-testid={`live-fader-${theme}`}
+          label="FLOW"
+          value={opacity.value}
+          min={0}
+          max={100}
+          defaultValue={100}
+          unit="%"
+          onChange={opacity.onChange}
+          onCommit={opacity.onCommit}
+        />
+      </Cell>
+      <Cell label={size.commits}>
+        <Fader
+          data-testid={`live-vfader-${theme}`}
+          label="SIZE"
+          orientation="vertical"
+          length={80}
+          value={size.value}
+          min={0}
+          max={100}
+          unit="PX"
+          onChange={size.onChange}
+          onCommit={size.onCommit}
+        />
+      </Cell>
+      <Cell label={hue.commits}>
+        <Knob
+          data-testid={`live-knob-${theme}`}
+          label="HUE"
+          value={hue.value}
+          min={-180}
+          max={180}
+          defaultValue={0}
+          signed
+          cyclic
+          unit="°"
+          onChange={hue.onChange}
+          onCommit={hue.onCommit}
+        />
+      </Cell>
+      <Cell label={angle.commits}>
+        <Knob
+          data-testid={`live-knob-compact-${theme}`}
+          label="ANGLE"
+          size="compact"
+          knurl
+          value={angle.value}
+          min={-90}
+          max={90}
+          signed
+          unit="°"
+          onChange={angle.onChange}
+          onCommit={angle.onCommit}
         />
       </Cell>
     </Group>
@@ -254,6 +422,9 @@ function ThemePanel({ theme }: { theme: Theme }) {
       </Group>
 
       <LiveControls theme={theme} />
+
+      <ValueSpecimens />
+      <LiveValues theme={theme} />
     </section>
   );
 }
