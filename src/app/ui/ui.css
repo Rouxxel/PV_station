@@ -1,5 +1,6 @@
 /*
- * Tactile primitives: Button, Switch, LED, LCD (AESTHETICS.md §5.1–5.3, §5.6).
+ * Tactile primitives: Button, Switch, LED, knob, fader, numeric field, LCD
+ * (AESTHETICS.md §5.1–5.6).
  * Tokens come from src/app/theme.css; this file holds component rules only.
  * Every shadow has a zero blur radius except the LED glow (≤4px) and the LED lens (1px).
  */
@@ -399,6 +400,407 @@
   letter-spacing: var(--track-label);
   text-transform: uppercase;
   color: var(--text-2);
+}
+
+/* -------------------------------------------------------- numeric field */
+
+.numfield {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.numfield__label,
+.knob__label,
+.fader__label {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-2);
+  white-space: nowrap;
+  user-select: none;
+}
+
+/* Scrubby label: drag horizontally to scrub the value. */
+.numfield__label {
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.numfield__box {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: var(--h-control);
+  padding: 0 var(--sp-1);
+  background: var(--surface-recessed);
+  border: var(--line) solid var(--hairline);
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+  cursor: text;
+}
+
+.numfield__box:focus-within {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+.numfield__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--type-value-size);
+  line-height: var(--type-value-lh);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings:
+    'tnum' 1,
+    'zero' 1;
+  text-align: right;
+  color: var(--text-1);
+  background: transparent;
+  border: 0;
+  /* Focus is drawn on .numfield__box (:focus-within). */
+  outline: none;
+}
+
+.numfield__input::selection {
+  color: var(--surface-1);
+  background: var(--text-1);
+}
+
+.numfield__unit {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-3);
+  white-space: pre;
+}
+
+.numfield[data-disabled] .numfield__label {
+  color: var(--text-3);
+  cursor: default;
+}
+
+.numfield[data-disabled] .numfield__box {
+  background: var(--surface-2);
+  box-shadow: none;
+  cursor: default;
+}
+
+.numfield[data-disabled] .numfield__input {
+  color: var(--text-3);
+}
+
+/* ---------------------------------------------------------------- knob */
+
+.knob {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.knob__dial {
+  --knob-cap: 28px;
+  --knob-tick-radius: 17.5px;
+
+  position: relative;
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.knob[data-size='compact'] .knob__dial {
+  --knob-cap: 20px;
+  --knob-tick-radius: 13.5px;
+
+  width: 32px;
+  height: 32px;
+}
+
+/* Focus ring sits on the cap, not on the tick-ring box. */
+.knob__dial:focus-visible {
+  outline: none;
+}
+
+.knob__dial:focus-visible .knob__cap {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+.knob__tick {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 1px;
+  height: 3px;
+  background: var(--hairline-strong);
+}
+
+.knob__tick[data-default] {
+  background: var(--text-2);
+}
+
+.knob__cap {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--knob-cap);
+  height: var(--knob-cap);
+  margin: calc(var(--knob-cap) / -2) 0 0 calc(var(--knob-cap) / -2);
+  overflow: hidden;
+  background: var(--surface-raised);
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: 50%;
+  box-shadow:
+    inset 0 1px 0 var(--hairline-highlight),
+    0 1px 0 var(--shadow-hard);
+}
+
+.knob__dial:hover .knob__cap {
+  background: var(--surface-raised-hover);
+}
+
+/* The rotor turns; the cap's bevel and drop shadow stay put. */
+.knob__rotor {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  transition: transform var(--dur-detent) var(--ease-detent);
+}
+
+/* Direct manipulation: rotation follows the pointer 1:1, no easing. */
+.knob__dial[data-dragging] .knob__rotor {
+  transition: none;
+}
+
+.knob__rotor[data-knurl]::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: repeating-conic-gradient(var(--hairline) 0 2deg, transparent 2deg 12deg);
+  opacity: 0.5;
+}
+
+/* Index line: 2×8px from the rim towards the centre. */
+.knob__rotor::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: calc(50% - 1px);
+  width: 2px;
+  height: 8px;
+  background: var(--accent-signal);
+}
+
+.knob[data-disabled] .knob__label {
+  color: var(--text-3);
+}
+
+.knob[data-disabled] .knob__dial {
+  cursor: default;
+}
+
+.knob[data-disabled] .knob__cap {
+  background: var(--surface-2);
+  border-color: var(--hairline);
+  box-shadow: none;
+}
+
+.knob[data-disabled] .knob__rotor::after {
+  background: var(--text-3);
+}
+
+/* --------------------------------------------------------------- fader */
+
+.fader {
+  display: inline-grid;
+  grid-template-areas:
+    'label label'
+    'slider readout';
+  align-items: center;
+  column-gap: var(--sp-2);
+  row-gap: var(--sp-1);
+}
+
+.fader[data-orientation='vertical'] {
+  grid-template-areas:
+    'label'
+    'slider'
+    'readout';
+  justify-items: center;
+}
+
+.fader__label {
+  grid-area: label;
+}
+
+.fader__readout {
+  grid-area: readout;
+}
+
+.fader__slider {
+  grid-area: slider;
+  position: relative;
+  height: 20px;
+  touch-action: none;
+  user-select: none;
+}
+
+.fader[data-orientation='vertical'] .fader__slider {
+  width: 20px;
+}
+
+.fader__groove {
+  position: absolute;
+  top: 9px;
+  right: 5px;
+  left: 5px;
+  height: 2px;
+  background: var(--surface-recessed);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+}
+
+.fader[data-orientation='vertical'] .fader__groove {
+  top: 5px;
+  right: auto;
+  bottom: 5px;
+  left: 9px;
+  width: 2px;
+  height: auto;
+}
+
+/* Default → value span: --text-3, never orange. */
+.fader__fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--fader-fill-start);
+  width: var(--fader-fill-size);
+  background: var(--text-3);
+}
+
+.fader[data-orientation='vertical'] .fader__fill {
+  top: auto;
+  right: 0;
+  bottom: var(--fader-fill-start);
+  left: 0;
+  width: auto;
+  height: var(--fader-fill-size);
+}
+
+/* Ticks every 10%, 3px long, beside the groove. */
+.fader__tick {
+  position: absolute;
+  top: 14px;
+  left: calc(4px + (100% - 10px) * var(--fader-tick));
+  width: 1px;
+  height: 3px;
+  background: var(--hairline-strong);
+}
+
+.fader[data-orientation='vertical'] .fader__tick {
+  top: calc(4px + (100% - 10px) * var(--fader-tick));
+  left: 14px;
+  width: 3px;
+  height: 1px;
+}
+
+/* Cap: 16px across the groove, 10px along the travel, centred orange index line. */
+.fader__cap {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  width: 10px;
+  height: 16px;
+  background: var(--surface-raised);
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: 1px;
+  box-shadow:
+    inset 0 1px 0 var(--hairline-highlight),
+    0 1px 0 var(--shadow-hard);
+  transform: translate(var(--fader-offset), 0);
+  transition: transform var(--dur-detent) var(--ease-detent);
+  cursor: grab;
+}
+
+.fader__cap::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 3px;
+  width: 1px;
+  background: var(--accent-signal);
+}
+
+.fader[data-orientation='vertical'] .fader__cap {
+  top: 0;
+  left: 2px;
+  width: 16px;
+  height: 10px;
+  transform: translate(0, var(--fader-offset));
+}
+
+.fader[data-orientation='vertical'] .fader__cap::after {
+  top: 3px;
+  right: 2px;
+  bottom: auto;
+  left: 2px;
+  width: auto;
+  height: 1px;
+}
+
+.fader__slider:hover .fader__cap {
+  background: var(--surface-raised-hover);
+}
+
+/* Pressed while dragging: travels down 1px, drop shadow removed, follows the pointer 1:1. */
+.fader__slider[data-dragging] .fader__cap {
+  box-shadow: inset 0 1px 0 var(--hairline-highlight);
+  transform: translate(var(--fader-offset), 1px);
+  transition: none;
+  cursor: grabbing;
+}
+
+.fader[data-orientation='vertical'] .fader__slider[data-dragging] .fader__cap {
+  transform: translate(0, calc(var(--fader-offset) + 1px));
+}
+
+.fader[data-disabled] .fader__label {
+  color: var(--text-3);
+}
+
+.fader[data-disabled] .fader__fill {
+  background: var(--hairline);
+}
+
+.fader[data-disabled] .fader__cap {
+  background: var(--surface-2);
+  border-color: var(--hairline);
+  box-shadow: none;
+  cursor: default;
+}
+
+.fader[data-disabled] .fader__cap::after {
+  background: var(--text-3);
 }
 
 /* ------------------------------------------- dev gallery (gallery.html) */
