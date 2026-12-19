@@ -8,9 +8,10 @@
 //                                   ao   = as + ab·(1 − as)
 //   mask targets (r8 grey, opaque):  v'   = v + as·(B(v, grey) − v)
 //
-// Source kinds (`u_source`, FILL_SOURCE): only `solid` exists so far. Gradients add a kind and
-// their own uniforms inside `fillSource` (pixel centre = `gl_FragCoord.xy` + block origin
-// `u_origin` gives target coordinates); the compositing below stays shared.
+// Source kinds (`u_source`, FILL_SOURCE): `solid` (u_color) and the gradients `gradientLinear` /
+// `gradientRadial` (u_gradStart/u_gradEnd in target pixels, stops u_color0/u_color1), which
+// mirror src/core/fill/gradient.ts: the pixel centre in the target is the block pixel + block
+// origin `u_origin` + 0.5. The compositing below stays shared.
 //
 // Blend functions: the exact GLSL of the compositor (`composite.glsl.ts`) is reused, cut out of
 // its shader source between the first blend helper and `void main`, so both passes can never
@@ -23,6 +24,8 @@ export { BLEND_MODE_INDEX } from './composite.glsl.ts';
 /** `u_source` values of FILL_FRAGMENT_SHADER. */
 export const FILL_SOURCE = Object.freeze({
   solid: 0,
+  gradientLinear: 1,
+  gradientRadial: 2,
 });
 
 function blendFunctionsGlsl(): string {
@@ -33,6 +36,9 @@ function blendFunctionsGlsl(): string {
   }
   return COMPOSITE_FRAGMENT_SHADER.slice(start, end);
 }
+
+const FILL_SOURCE_LINEAR = FILL_SOURCE.gradientLinear;
+const FILL_SOURCE_RADIAL = FILL_SOURCE.gradientRadial;
 
 export const FILL_FRAGMENT_SHADER = `#version 300 es
 precision highp float;
@@ -49,15 +55,39 @@ uniform vec3 u_color;           // straight 0..1 (solid source)
 uniform float u_grey;           // 0..1, the solid colour's luminance on masks
 uniform float u_opacity;        // 0..1
 uniform ivec2 u_origin;         // block origin in target pixels (for position-dependent sources)
+uniform vec2 u_gradStart;       // gradient start, target pixels
+uniform vec2 u_gradEnd;         // gradient end, target pixels
+uniform vec4 u_color0;          // gradient stop at t = 0, straight 0..1 with alpha
+uniform vec4 u_color1;          // gradient stop at t = 1
 
 out vec4 outColor;
 
 ${blendFunctionsGlsl()}
+/** Gradient parameter 0..1 at target point p (gradientT in gradient.ts). */
+float gradientT(vec2 p) {
+  vec2 d = u_gradEnd - u_gradStart;
+  float len2 = dot(d, d);
+  if (len2 <= 0.0) return 1.0;
+  vec2 q = p - u_gradStart;
+  float t = u_source == ${FILL_SOURCE_LINEAR} ? dot(q, d) / len2 : length(q) / sqrt(len2);
+  return clamp(t, 0.0, 1.0);
+}
+
+/** Straight colour + alpha at t, interpolated premultiplied (gradientColorAt in gradient.ts). */
+vec4 gradientColour(float t) {
+  float a = mix(u_color0.a, u_color1.a, t);
+  vec3 c = a > 0.0
+    ? clamp(mix(u_color0.rgb * u_color0.a, u_color1.rgb * u_color1.a, t) / a, 0.0, 1.0)
+    : mix(u_color0.rgb, u_color1.rgb, t);
+  return vec4(c, a);
+}
+
 /** Straight colour and alpha of the fill source at a target pixel. */
 vec4 fillSource(ivec2 targetPixel) {
-  switch (u_source) {
-    default: return vec4(u_color, 1.0); // solid
+  if (u_source == ${FILL_SOURCE_LINEAR} || u_source == ${FILL_SOURCE_RADIAL}) {
+    return gradientColour(gradientT(vec2(targetPixel) + 0.5));
   }
+  return vec4(u_color, 1.0); // solid
 }
 
 void main() {
@@ -72,7 +102,7 @@ void main() {
   }
   if (u_isMask) {
     float v = dst.r;
-    float grey = u_source == 0 ? u_grey : dot(src.rgb, vec3(0.299, 0.587, 0.114));
+    float grey = u_source == ${FILL_SOURCE.solid} ? u_grey : dot(src.rgb, vec3(0.299, 0.587, 0.114));
     outColor = vec4(clamp(v + as * (blendChannel(v, grey) - v), 0.0, 1.0), 0.0, 0.0, 1.0);
     return;
   }
