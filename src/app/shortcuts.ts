@@ -3,6 +3,7 @@
 // events to the owner. Features add sources; they never edit the logic here.
 
 import { getAppStore } from '../state/store';
+import { toolShortcuts } from '../tools/registry';
 import { collectMenuEntries, isMenuItem, type MenuEntry } from './menu/menuModel';
 
 /**
@@ -140,7 +141,9 @@ export function menuShortcuts(entries: readonly MenuEntry[] = collectMenuEntries
   return bindings;
 }
 
-const sources: ShortcutSource[] = [() => menuShortcuts()];
+// Menu items and tools are the built-in sources. Tool bindings activate their tool (set
+// `activeToolId`); a tool group's Shift+letter cycles through the group.
+const sources: ShortcutSource[] = [() => menuShortcuts(), () => toolShortcuts()];
 
 /**
  * Adds a provider of shortcut bindings (e.g. the tool registry). Returns a function that
