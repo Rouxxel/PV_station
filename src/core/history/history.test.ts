@@ -81,6 +81,21 @@ describe('HistoryStack', () => {
     expect(stack.redoLabel).toBeNull();
   });
 
+  it('peeks the commands undo and redo would run', () => {
+    const stack = new HistoryStack();
+    expect(stack.peekUndo()).toBeNull();
+    expect(stack.peekRedo()).toBeNull();
+    const a = rename('a');
+    const b = rename('b');
+    let doc = run(stack, newDoc(), [a, b]);
+    expect(stack.peekUndo()).toBe(b);
+    doc = stack.undo(doc);
+    expect(stack.peekUndo()).toBe(a);
+    expect(stack.peekRedo()).toBe(b);
+    stack.redo(doc);
+    expect(stack.peekRedo()).toBeNull();
+  });
+
   it('drops the redo branch when pushing after an undo', () => {
     const stack = new HistoryStack();
     let doc = run(stack, newDoc(), [rename('a'), rename('b'), rename('c')]);

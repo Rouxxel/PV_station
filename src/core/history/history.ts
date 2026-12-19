@@ -10,6 +10,11 @@ export interface Command {
   apply(doc: Document): Document;
   revert(doc: Document): Document;
   bytes: number;
+  /**
+   * Whether committing, undoing or redoing this command marks the document dirty (default
+   * true). Set to false for changes that are never saved, such as the selection.
+   */
+  marksDirty?: boolean;
 }
 
 /** Default app-wide history budget: 1.5 GB of retained command bytes. */
@@ -77,6 +82,16 @@ export class HistoryStack {
   /** Label of the step `redo` would re-apply. */
   get redoLabel(): string | null {
     return this.redoEntries.at(-1)?.command.label ?? null;
+  }
+
+  /** The command `undo` would revert, or null if there is none. */
+  peekUndo(): Command | null {
+    return this.undoEntries.at(-1)?.command ?? null;
+  }
+
+  /** The command `redo` would re-apply, or null if there is none. */
+  peekRedo(): Command | null {
+    return this.redoEntries.at(-1)?.command ?? null;
   }
 
   /** Undo labels, oldest first. */

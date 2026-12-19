@@ -519,3 +519,94 @@ describe('commitPixelCommand', () => {
     expect(store.getState()).toBe(state);
   });
 });
+
+describe('dirty flag', () => {
+  function setup(): { store: AppStore; id: string } {
+    const store = createAppStore({ storage: null });
+    const pixels = photographic(8, 8, 3);
+    const id = newDocumentFromPixels({ name: 'Clean', width: 8, height: 8, pixels }, store);
+    return { store, id };
+  }
+
+  const dirty = (store: AppStore, id: string) => store.getState().documents[id]!.dirty;
+
+  function markClean(store: AppStore, id: string): void {
+    const { documents } = store.getState();
+    store.setState({ documents: { ...documents, [id]: { ...documents[id]!, dirty: false } } });
+  }
+
+  function renameCommand(name: string, marksDirty?: boolean): Command {
+    return {
+      label: `Rename ${name}`,
+      bytes: 0,
+      ...(marksDirty === undefined ? {} : { marksDirty }),
+      apply: (doc) => ({ ...doc, name }),
+      revert: (doc) => ({ ...doc, name: 'Clean' }),
+    };
+  }
+
+  it('keeps a clean document clean through commit, undo and redo of a marksDirty: false step', () => {
+    const { store, id } = setup();
+    expect(dirty(store, id)).toBe(false);
+    expect(commit(renameCommand('Selected', false), store)).toBe(true);
+    expect(store.getState().documents[id]!.doc.name).toBe('Selected');
+    expect(dirty(store, id)).toBe(false);
+    expect(undo(store)).toBe(true);
+    expect(store.getState().documents[id]!.doc.name).toBe('Clean');
+    expect(dirty(store, id)).toBe(false);
+    expect(redo(store)).toBe(true);
+    expect(store.getState().documents[id]!.doc.name).toBe('Selected');
+    expect(dirty(store, id)).toBe(false);
+  });
+
+  it('leaves an already dirty document dirty for a marksDirty: false step', () => {
+    const { store, id } = setup();
+    commit(renameCommand('Edited'), store);
+    commit(renameCommand('Selected', false), store);
+    expect(dirty(store, id)).toBe(true);
+    undo(store);
+    expect(dirty(store, id)).toBe(true);
+  });
+
+  it('marks the document dirty for a normal command on commit, undo and redo', () => {
+    for (const marksDirty of [undefined, true]) {
+      const { store, id } = setup();
+      commit(renameCommand('Edited', marksDirty), store);
+      expect(dirty(store, id)).toBe(true);
+      markClean(store, id);
+      undo(store);
+      expect(dirty(store, id)).toBe(true);
+      markClean(store, id);
+      redo(store);
+      expect(dirty(store, id)).toBe(true);
+    }
+  });
+
+  it('keeps the flag for marksDirty: false steps queued behind a pending pixel push', async () => {
+    const { store, id } = setup();
+    const layer = store.getState().documents[id]!.doc.layers[0]!;
+    if (layer.kind !== 'pixel') throw new Error('expected a pixel layer');
+    const before = store.getState().bufferStore.get(layer.buffer)!;
+    const after = before.slice();
+    after[0] = 255 - after[0]!;
+    const rect = { x: 0, y: 0, width: 1, height: 1 };
+    const pending = commitPixelCommand(
+      { label: 'Brush', bufferId: layer.buffer, rect, before, after },
+      store,
+    );
+    // Pretend the pixel edit was saved while its push is still pending.
+    markClean(store, id);
+    expect(commit(renameCommand('Selected', false), store)).toBe(true);
+    expect(dirty(store, id)).toBe(false);
+    expect(undo(store)).toBe(true);
+    expect(redo(store)).toBe(true);
+    await pending;
+    await historySettled();
+    expect(store.getState().documents[id]!.history.undoLabels()).toEqual([
+      'Brush',
+      'Rename Selected',
+    ]);
+    expect(store.getState().documents[id]!.doc.name).toBe('Selected');
+    expect(dirty(store, id)).toBe(false);
+  });
+});
