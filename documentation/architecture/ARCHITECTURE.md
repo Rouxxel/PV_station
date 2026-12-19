@@ -109,11 +109,13 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │   │                        #   ui.css (their styles); Gallery.tsx (dev-only page, gallery.html)
 │   │   ├── menu/MenuBar.tsx  menu/menuModel.ts   # menuModel aggregates menu/items/*.ts via import.meta.glob
 │   │   ├── menu/items/*.ts      # one module per feature: menu items (menu, order, label, shortcut, enabled, run)
-│   │   ├── toolbar/Toolbar.tsx  toolbar/OptionsBar.tsx  toolbar/ColorSwatches.tsx
+│   │   ├── toolbar/Toolbar.tsx  toolbar/OptionsBar.tsx  toolbar/ColorSwatches.tsx  toolbar/toolbar.css
+│   │   ├── toolbar/toolSource.ts  toolbar/tooltip.tsx   # injectable tool registry (harness tests); tooltips portal into <body>
 │   │   ├── canvas/CanvasView.tsx  canvas/DocumentTabs.tsx  canvas/Rulers.tsx  canvas/Guides.tsx
+│   │   ├── canvas/viewportState.ts  # per-document viewports (own small store: main store fields are fixed)
 │   │   ├── shortcuts.ts         # THE shortcut table: aggregates shortcuts declared by tools and menu items + conflict test
 │   │   ├── dock/LayersPanel.tsx  dock/LayerRow.tsx  dock/PropertiesPanel.tsx  dock/adjustments/*.tsx
-│   │   ├── dialogs/DialogHost.tsx  # renders the open dialog; dialogs register via import.meta.glob
+│   │   ├── dialogs/DialogHost.tsx  # renders the open dialog; dialogs register via import.meta.glob (`dialog = { id, component, width? }`)
 │   │   ├── dialogs/*Dialog.tsx  # NewDocument, Confirm, Export, ImageSize, CanvasSize, Fill, Stroke,
 │   │   │                        #   SelectModify, ColorPicker, Recovery
 │   │   ├── status/StatusBar.tsx  status/StatusBar.css
@@ -148,7 +150,7 @@ Allowed dependency direction: `app -> state -> core`, `app -> render -> core`, `
 - **Geometry (`src/core/geometry`):** viewport (zoom 0.01–32, pan, cursor-anchored zoom), affine transforms, CPU reference resamplers (nearest, bilinear, bicubic Catmull-Rom; these define correctness for `resample.glsl.ts`), and snapping (returns the snapped position and the active snap lines for the overlay; threshold 6 screen px converted through the viewport).
 - **Compositing reference (`src/core/compositing`):** CPU implementation of the full §3 compositing maths over the layer tree. Slow but exact; it is the oracle for every GPU test.
 - **Project format (`src/core/project`):** `.pvs` (de)serialization; see §3. Takes a `PngCodec` interface so it runs in Node tests.
-- **Renderer (`src/render`):** `Renderer` API: `attach(canvas)`, `setDocument(doc, buffers)`, `render(viewport, overlays)`, `uploadBuffer(id, pixels)`, `readBuffer(id, rect?)`, `readComposite(rect?)`, `stroke(target: BufferId, dabs, params)`, `dispose()`. Free Transform sessions render the transformed preview from the untouched source texture every frame and resample once on commit. Re-renders only when something changed; adjustment slider drags re-run the compositor from the adjusted layer upward, using cached composites of the layers below.
+- **Renderer (`src/render`):** `Renderer` API: `attach(canvas)`, `setDocument(doc, buffers)` (re-uploads a buffer only when its array object changes, so buffers are replaced, never mutated), `setViewport(viewport)`, `render()` (draws only when the document, viewport or an overlay pass changed; returns whether it drew), `uploadBuffer(id, pixels)`, `readBuffer(id, rect?)`, `readComposite(rect?)`, `compositeLayers(layers, buffers?)`, `stroke(target: BufferId, dabs, params)` (added with the brush engine), `stats`, `dispose()`. Overlay passes are collected from `render/passes/*.pass.ts` and drawn in `order` after the composite. Free Transform sessions render the transformed preview from the untouched source texture every frame and resample once on commit. Re-renders only when something changed; adjustment slider drags re-run the compositor from the adjusted layer upward, using cached composites of the layers below.
 - **Tools (`src/tools`):** each tool is `Tool { id; shortcut; cursor; onPointerDown/Move/Up(e, ctx); onKey?(e, ctx); optionsSchema }`. Tools change documents only through `ctx.actions` (store actions) so every change goes through history. `input.ts` converts `PointerEvent`s into `ToolPointer`s: document coordinates (via viewport and `devicePixelRatio`), `pressure` (pen: `PointerEvent.pressure`; mouse/touch: 1.0), `pointerType`, buttons, modifiers, timestamp, and expands `getCoalescedEvents()` so fast strokes keep every sample.
 - **State (`src/state`):** a single zustand store (`store.ts` defines every top-level field once, including a generic `toolOptions: Record<toolId, unknown>` and the open dialog). Feature logic lives in `state/actions/<feature>.ts`; action modules are the only place that combines core ops with history pushes and dirty flags.
 - **Self-registering modules (to keep features independent):** tools (`src/tools/*.ts`), menu items (`src/app/menu/items/*.ts`), dialogs (`src/app/dialogs/*Dialog.tsx`), overlay passes (`src/render/passes/*.pass.ts`) and test-harness modules (`src/test/harness/*.ts`) are collected with Vite `import.meta.glob` by their aggregator (`registry.ts`, `menuModel.ts`, `DialogHost.tsx`, `renderer.ts`, `harness.html`). Adding a feature adds files; it never edits an aggregator. Shortcuts are declared on the tool or menu item that owns them and collected into the single table by `shortcuts.ts`.
@@ -259,7 +261,7 @@ Loading validates the manifest (`validate.ts`) before touching state: a `version
 ```
 Errors are fixed labels (`not-found`, `permission-denied`, `io-error`), never raw OS strings. Bytes cross the IPC boundary as raw binary, not JSON number arrays: `read_file` returns `tauri::ipc::Response`, and `write_file_atomic` receives the bytes as a raw `tauri::ipc::Request` body with the path in a header. The signatures above show intent; the scaffold issue fixes the exact Tauri 2 types.
 
-**Tool contract (`src/tools/types.ts`):** `ToolContext = { doc; viewport; renderer; actions; colors; options }`; pointer events carry document-space coordinates, buttons, modifiers and pressure (default 1).
+**Tool contract (`src/tools/types.ts`):** `ToolContext = { doc; viewport; view: { viewport; setViewport }; renderer; actions: { store; commit(command) }; colors; options }`; `onActivate/onDeactivate` receive a smaller `ToolActivationContext` (document may be null); pointer events carry document-space coordinates, buttons, modifiers and pressure (default 1).
 
 ## 4. Shared / High-Contention Files
 Edit these serially, or touch only the symbols your issue owns:
