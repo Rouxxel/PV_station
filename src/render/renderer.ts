@@ -16,6 +16,11 @@
 //
 // Mask view: `setMaskView(bufferId)` replaces the document composite with that mask as greyscale
 // (a preview mode, not part of the document); a stroke on the mask shows in it live.
+//
+// Quick Mask: `setQuickMask({ id, pixels })` loads a document-sized 8-bit buffer that is not part
+// of the layer tree as a paintable mask buffer under `id` (stroke sessions accept it like a layer
+// mask). It never enters the composite: overlay passes get its texture (the in-progress stroke
+// result while one is open) as `quickMask`, and the selection is hidden from them meanwhile.
 
 import type { Dab } from '../core/brush/dabs.ts';
 import type { BufferId, Document, Layer, Rect } from '../core/document/types.ts';
@@ -31,6 +36,7 @@ import {
   readColour,
   type BufferMap,
   type BufferPixels,
+  type BufferSpec,
   type CanvasSize,
 } from './pixels.ts';
 import { PRESENT_FRAGMENT_SHADER, PRESENT_VERTEX_SHADER } from './shaders/composite.glsl.ts';
@@ -42,6 +48,18 @@ export interface OverlayPassContext {
   /** Document → clip space for this frame (`docToClipMatrix(viewport)`). */
   readonly docToClip: Mat3;
   readonly document: Document | null;
+  /**
+   * The Quick Mask buffer (r8, document-sized, 1 = selected) while Quick Mask is on, else null.
+   * While it is on, `document.selection` is null (the overlay replaces the marching ants).
+   */
+  readonly quickMask: WebGLTexture | null;
+}
+
+/** A buffer outside the layer tree shown as the Quick Mask overlay (see `setQuickMask`). */
+export interface QuickMaskBuffer {
+  readonly id: BufferId;
+  /** Document-sized 8-bit coverage. */
+  readonly pixels: BufferPixels;
 }
 
 export interface OverlayPass {
@@ -135,6 +153,8 @@ export class Renderer {
   private stroke: { bufferId: BufferId; source: BufferPixels | undefined } | null = null;
   /** Mask shown alone instead of the composite (mask view), or null. */
   private maskView: BufferId | null = null;
+  /** The Quick Mask buffer, or null outside Quick Mask. */
+  private quickMask: QuickMaskBuffer | null = null;
 
   constructor(options: RendererOptions = {}) {
     this.forceRgba8 = options.forceRgba8 ?? false;
@@ -175,18 +195,47 @@ export class Renderer {
    * textures of buffers the document no longer references are released.
    */
   setDocument(doc: Document | null, buffers: BufferMap): void {
-    let changed = false;
-    if (this.buffers) {
-      const before = this.buffers.uploads;
-      changed = this.buffers.sync(doc ? bufferSpecs(doc.layers, doc) : new Map(), buffers);
-      this.stats.uploadCount += this.buffers.uploads - before;
-      this.dropStaleStroke();
-    }
+    const changed = this.syncBuffers(doc, buffers);
     this.sources = buffers;
     if (doc !== this.doc || changed) {
       this.doc = doc;
       this.invalidateComposite();
     }
+  }
+
+  /**
+   * Loads (or, with null, drops) the Quick Mask buffer: paintable through a stroke session under
+   * `buffer.id`, drawn by overlay passes only. Ignored while its size is not the document's.
+   */
+  setQuickMask(buffer: QuickMaskBuffer | null): void {
+    const current = this.quickMask;
+    if (current?.id === buffer?.id && current?.pixels === buffer?.pixels) return;
+    this.quickMask = buffer;
+    this.syncBuffers(this.doc, this.sources);
+    this.frameDirty = true;
+  }
+
+  /** Syncs the textures to `doc`'s buffers plus the Quick Mask; true when anything changed. */
+  private syncBuffers(doc: Document | null, buffers: BufferMap): boolean {
+    const textures = this.buffers;
+    if (!textures) return false;
+    const before = textures.uploads;
+    const specs = doc ? bufferSpecs(doc.layers, doc) : new Map<BufferId, BufferSpec>();
+    let sources = buffers;
+    const quickMask = this.quickMask;
+    if (doc && quickMask && quickMask.pixels.length === doc.width * doc.height) {
+      specs.set(quickMask.id, {
+        kind: 'mask',
+        width: doc.width,
+        height: doc.height,
+        layerId: 'quick-mask',
+      });
+      sources = new Map(buffers).set(quickMask.id, quickMask.pixels);
+    }
+    const changed = textures.sync(specs, sources);
+    this.stats.uploadCount += textures.uploads - before;
+    this.dropStaleStroke();
+    return changed;
   }
 
   /**
@@ -239,7 +288,9 @@ export class Renderer {
     if (this.doc && composite) {
       this.present(state, composite, this.doc, viewport, docToClip);
     }
-    const ctx: OverlayPassContext = { gl, viewport, docToClip, document: this.doc };
+    const quickMask = this.quickMaskTexture(state);
+    const passDoc = quickMask && this.doc?.selection ? { ...this.doc, selection: null } : this.doc;
+    const ctx: OverlayPassContext = { gl, viewport, docToClip, document: passDoc, quickMask };
     for (const pass of this.passes) {
       pass.draw(ctx);
       this.stats.drawCount++;
@@ -290,7 +341,9 @@ export class Renderer {
     const state = this.state;
     if (!this.stroke || !state || dabs.length === 0) return;
     state.brush.addDabs(dabs);
-    this.invalidateComposite();
+    // The Quick Mask is not in the composite: only the overlay needs a new frame.
+    if (this.stroke.bufferId === this.quickMask?.id) this.frameDirty = true;
+    else this.invalidateComposite();
   }
 
   /**
@@ -469,8 +522,7 @@ export class Renderer {
     } else {
       // Fresh attach: upload whatever document was set before (or on another canvas).
       this.buffers = new BufferTextures(pool);
-      if (this.doc) this.buffers.sync(bufferSpecs(this.doc.layers, this.doc), this.sources);
-      this.stats.uploadCount += this.buffers.uploads;
+      this.syncBuffers(this.doc, this.sources);
     }
     this.invalidateComposite();
   }
@@ -522,6 +574,15 @@ export class Renderer {
     const buffers = this.buffers;
     if (!buffers) throw new Error('Renderer is not attached to a canvas');
     return buffers;
+  }
+
+  /** The texture overlay passes show as the Quick Mask (the live stroke result while painting). */
+  private quickMaskTexture(state: GlState): WebGLTexture | null {
+    const id = this.quickMask?.id;
+    if (id === undefined || !this.buffers?.has(id)) return null;
+    if (this.stroke?.bufferId === id && state.brush.active)
+      return state.brush.previewTexture.texture;
+    return this.buffers.texture(id)?.texture ?? null;
   }
 
   /** Cancels the session when its buffer was replaced or dropped under it. */
