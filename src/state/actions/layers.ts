@@ -1,11 +1,36 @@
 // Layers-panel actions on the active document.
 //
 // Selection (`activeLayerId`, `selectedLayerIds`) is UI state kept in the document: changing it
-// is not an undo step and does not mark the document dirty. Visibility, lock and rename are
-// undoable commands recorded through `commit`, one history step each.
+// is not an undo step and does not mark the document dirty. Visibility, lock, rename, opacity,
+// blend mode and every structural edit (new, duplicate, delete, move) are undoable commands
+// recorded through `commit`, one history step each. Opacity and blend changes can be previewed
+// live (no history) and are then committed once per gesture.
 
-import { findLayer, setActiveLayer, setSelectedLayers, updateLayer } from '../../core/document/ops';
-import type { Document, Layer, LayerId } from '../../core/document/types';
+import {
+  createId,
+  findLayer,
+  setActiveLayer,
+  setSelectedLayers,
+  updateLayer,
+  type LayerPatch,
+} from '../../core/document/ops';
+import {
+  collectBuffers,
+  flatten,
+  insertAt,
+  moveLayer,
+  parentOf,
+  removeLayer,
+  TreeError,
+} from '../../core/document/tree';
+import type {
+  BufferId,
+  Document,
+  GroupBlendMode,
+  Layer,
+  LayerId,
+  PixelLayer,
+} from '../../core/document/types';
 import type { Command } from '../../core/history/history';
 import { getAppStore, type AppStore } from '../store';
 import { commit } from './history';
@@ -183,4 +208,513 @@ export function renameLayer(
   const normalized = normalizeLayerName(name);
   if (normalized === null) return false;
   return commitLayerPatch(store, layerId, 'name', normalized, 'Rename Layer');
+}
+
+// ------------------------------------------------------------------ refusal notices
+
+/** Why a layer edit was refused, for brief panel feedback (`LAYER LOCKED`). */
+export type LayerNotice = 'LAYER LOCKED' | 'CANNOT DELETE THE LAST LAYER';
+
+const noticeListeners = new Set<(notice: LayerNotice) => void>();
+
+/** Calls `listener` whenever a layer edit is refused. Returns the unsubscribe function. */
+export function subscribeLayerNotices(listener: (notice: LayerNotice) => void): () => void {
+  noticeListeners.add(listener);
+  return () => noticeListeners.delete(listener);
+}
+
+function refuse(notice: LayerNotice): false {
+  for (const listener of noticeListeners) listener(notice);
+  return false;
+}
+
+// ------------------------------------------------------------------ structural commands
+
+type Pixels = Uint8ClampedArray | Uint8Array;
+
+/** The selected layers without those inside a selected group, bottom -> top in tree order. */
+export function topSelectedLayers(doc: Document): Layer[] {
+  const selected = new Set(doc.selectedLayerIds);
+  if (selected.size === 0 && doc.activeLayerId !== null) selected.add(doc.activeLayerId);
+  const result: Layer[] = [];
+  const visit = (siblings: readonly Layer[]): void => {
+    for (const layer of siblings) {
+      if (selected.has(layer.id)) result.push(layer);
+      else if (layer.kind === 'group') visit(layer.children);
+    }
+  };
+  visit(doc.layers);
+  // Tree order is bottom -> top within each parent; sort by panel position across parents.
+  const order = flatten(doc.layers).map((layer) => layer.id);
+  return result.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+}
+
+/** True when any selected layer (the active one when nothing is selected) is locked. */
+export function selectionHasLocked(doc: Document): boolean {
+  const ids = doc.selectedLayerIds.length > 0 ? doc.selectedLayerIds : [doc.activeLayerId];
+  return ids.some((id) => id !== null && findLayer(doc.layers, id)?.locked === true);
+}
+
+/** Replaces entries of the buffer store (a new map, so subscribers see the change). */
+function updateBuffers(
+  store: AppStore,
+  add: ReadonlyMap<BufferId, Pixels>,
+  remove: Iterable<BufferId>,
+): void {
+  const next = new Map(store.getState().bufferStore);
+  for (const id of remove) next.delete(id);
+  for (const [id, pixels] of add) next.set(id, pixels);
+  store.setState({ bufferStore: next });
+}
+
+/**
+ * Commits a tree change as one step: the layer tree and selection of `after` replace those of
+ * `before` (and back on undo). `added` buffers enter the buffer store on apply and leave it on
+ * revert; `removed` buffers do the opposite. The command keeps the arrays, so an undone layer's
+ * pixels survive as long as its history step.
+ */
+function commitStructure(
+  store: AppStore,
+  label: string,
+  before: Document,
+  after: Document,
+  buffers: { added?: ReadonlyMap<BufferId, Pixels>; removed?: ReadonlyMap<BufferId, Pixels> },
+): boolean {
+  const added = buffers.added ?? new Map<BufferId, Pixels>();
+  const removed = buffers.removed ?? new Map<BufferId, Pixels>();
+  const structure = (doc: Document, source: Document): Document => ({
+    ...doc,
+    layers: source.layers,
+    activeLayerId: source.activeLayerId,
+    selectedLayerIds: source.selectedLayerIds,
+  });
+  let bytes = 0;
+  for (const pixels of removed.values()) bytes += pixels.byteLength;
+  const command: Command = {
+    label,
+    bytes,
+    apply(doc) {
+      if (added.size > 0 || removed.size > 0) updateBuffers(store, added, removed.keys());
+      return structure(doc, after);
+    },
+    revert(doc) {
+      if (added.size > 0 || removed.size > 0) updateBuffers(store, removed, added.keys());
+      return structure(doc, before);
+    },
+  };
+  return commit(command, store);
+}
+
+const LAYER_NAME_PATTERN = /^Layer (\d+)$/;
+
+/** Next free `Layer N`: one above the highest N in the document. */
+export function nextLayerName(layers: readonly Layer[]): string {
+  let highest = 0;
+  for (const layer of flatten(layers)) {
+    const match = LAYER_NAME_PATTERN.exec(layer.name);
+    if (match) highest = Math.max(highest, Number(match[1]));
+  }
+  return `Layer ${highest + 1}`;
+}
+
+/** Where a new layer goes: directly above the active layer, else at the top of the root. */
+function slotAbove(doc: Document, id: LayerId | null): { parentId: LayerId | null; index: number } {
+  if (id !== null) {
+    const parent = parentOf(doc.layers, id);
+    if (parent !== undefined) {
+      const siblings = parent === null ? doc.layers : parent.children;
+      return {
+        parentId: parent?.id ?? null,
+        index: siblings.findIndex((layer) => layer.id === id) + 1,
+      };
+    }
+  }
+  return { parentId: null, index: doc.layers.length };
+}
+
+/**
+ * Layer > New > Layer: adds a transparent document-sized pixel layer named `Layer N` directly
+ * above the active layer and makes it active (undo label `New Layer`).
+ */
+export function addLayer(store: AppStore = getAppStore()): boolean {
+  const active = activeDoc(store);
+  if (!active) return false;
+  const doc = active[1];
+  const layer: PixelLayer = {
+    id: createId(),
+    kind: 'pixel',
+    name: nextLayerName(doc.layers),
+    visible: true,
+    locked: false,
+    opacity: 1,
+    mask: null,
+    clipped: false,
+    blendMode: 'normal',
+    buffer: createId(),
+    width: doc.width,
+    height: doc.height,
+    offsetX: 0,
+    offsetY: 0,
+  };
+  const { parentId, index } = slotAbove(doc, doc.activeLayerId);
+  const after = setActiveLayer(insertAt(doc, layer, parentId, index), layer.id);
+  const pixels = new Uint8ClampedArray(doc.width * doc.height * 4);
+  return commitStructure(store, 'New Layer', doc, after, {
+    added: new Map([[layer.buffer, pixels]]),
+  });
+}
+
+/** Deep copy with fresh layer ids and fresh copies of every pixel and mask buffer. */
+function cloneLayer(
+  layer: Layer,
+  buffers: ReadonlyMap<BufferId, Pixels>,
+  added: Map<BufferId, Pixels>,
+): Layer {
+  const copyBuffer = (id: BufferId): BufferId => {
+    const pixels = buffers.get(id);
+    if (!pixels) throw new Error(`Buffer ${id} is not in the buffer store`);
+    const copy = createId();
+    added.set(copy, pixels.slice());
+    return copy;
+  };
+  const mask = layer.mask ? { ...layer.mask, buffer: copyBuffer(layer.mask.buffer) } : null;
+  if (layer.kind === 'pixel') {
+    return { ...layer, id: createId(), mask, buffer: copyBuffer(layer.buffer) };
+  }
+  if (layer.kind === 'group') {
+    const children = layer.children.map((child) => cloneLayer(child, buffers, added));
+    return { ...layer, id: createId(), mask, children };
+  }
+  return { ...layer, id: createId(), mask };
+}
+
+/**
+ * Layer > Duplicate Layers: copies every selected layer (with its subtree, buffers and mask)
+ * directly above its original, named `<name> copy`, and selects the copies (undo label
+ * `Duplicate Layers`). Locked layers may be duplicated.
+ */
+export function duplicateLayers(store: AppStore = getAppStore()): boolean {
+  const active = activeDoc(store);
+  if (!active) return false;
+  const doc = active[1];
+  const originals = topSelectedLayers(doc);
+  if (originals.length === 0) return false;
+  const buffers = store.getState().bufferStore;
+  const added = new Map<BufferId, Pixels>();
+  let next = doc;
+  const copies: LayerId[] = [];
+  let activeCopy: LayerId | undefined;
+  for (const original of originals) {
+    const copy = { ...cloneLayer(original, buffers, added), name: `${original.name} copy` };
+    const { parentId, index } = slotAbove(next, original.id);
+    next = insertAt(next, copy, parentId, index);
+    copies.push(copy.id);
+    if (original.id === doc.activeLayerId) activeCopy = copy.id;
+  }
+  const after = setSelectedLayers(next, copies, activeCopy ?? copies.at(-1));
+  return commitStructure(store, 'Duplicate Layers', doc, after, { added });
+}
+
+/**
+ * Layer > Delete Layers: removes the selected layers (undo label `Delete Layers`). Refused when
+ * a selected layer is locked or when no layer would remain.
+ */
+export function deleteLayers(store: AppStore = getAppStore()): boolean {
+  const active = activeDoc(store);
+  if (!active) return false;
+  const doc = active[1];
+  const targets = topSelectedLayers(doc);
+  if (targets.length === 0) return false;
+  if (targets.some((layer) => layer.locked)) return refuse('LAYER LOCKED');
+  const after = targets.reduce((next, layer) => removeLayer(next, layer.id), doc);
+  if (after.layers.length === 0) return refuse('CANNOT DELETE THE LAST LAYER');
+  const kept = new Set(collectBuffers(after.layers));
+  const buffers = store.getState().bufferStore;
+  const removed = new Map<BufferId, Pixels>();
+  for (const id of collectBuffers(doc.layers)) {
+    const pixels = buffers.get(id);
+    if (!kept.has(id) && pixels) removed.set(id, pixels);
+  }
+  return commitStructure(store, 'Delete Layers', doc, after, { removed });
+}
+
+/** Ids of the layer tree with their nesting, to tell whether a move changed anything. */
+function treeSignature(layers: readonly Layer[]): string {
+  return layers
+    .map((layer) =>
+      layer.kind === 'group' ? `${layer.id}(${treeSignature(layer.children)})` : layer.id,
+    )
+    .join(',');
+}
+
+function siblingsOf(doc: Document, parentId: LayerId | null): readonly Layer[] {
+  if (parentId === null) return doc.layers;
+  const parent = findLayer(doc.layers, parentId);
+  return parent?.kind === 'group' ? parent.children : [];
+}
+
+/** The selected layers to move, or null (with a notice) when one of them is locked. */
+function movableSelection(doc: Document): Layer[] | null {
+  const layers = topSelectedLayers(doc);
+  if (layers.some((layer) => layer.locked)) {
+    refuse('LAYER LOCKED');
+    return null;
+  }
+  return layers;
+}
+
+function commitMove(store: AppStore, doc: Document, after: Document): boolean {
+  if (treeSignature(after.layers) === treeSignature(doc.layers)) return false;
+  return commitStructure(store, 'Move Layers', doc, after, {});
+}
+
+/** True when `id` is `ancestorId` or lies inside it. */
+function isWithin(layers: readonly Layer[], id: LayerId, ancestorId: LayerId): boolean {
+  let current: LayerId | null = id;
+  while (current !== null) {
+    if (current === ancestorId) return true;
+    current = parentOf(layers, current)?.id ?? null;
+  }
+  return false;
+}
+
+export type DropPosition = 'above' | 'below';
+
+/**
+ * Drag & drop: moves the selected layers (keeping their order) directly above or below
+ * `targetId`, among the target's siblings (undo label `Move Layers`). A group target places the
+ * layers next to the group, not inside it. Returns false when nothing moved, the target is one
+ * of the moved layers (or inside one), or a moved layer is locked.
+ */
+export function reorderLayer(
+  targetId: LayerId,
+  position: DropPosition,
+  store: AppStore = getAppStore(),
+): boolean {
+  const active = activeDoc(store);
+  if (!active) return false;
+  const doc = active[1];
+  if (!findLayer(doc.layers, targetId)) throw new Error(`Layer not found: ${targetId}`);
+  const moving = movableSelection(doc);
+  if (!moving || moving.length === 0) return false;
+  if (moving.some((layer) => isWithin(doc.layers, targetId, layer.id))) return false;
+  const parentId = parentOf(doc.layers, targetId)?.id ?? null;
+  // Above: insert top -> bottom, each directly above the target; below: bottom -> top, each
+  // directly below it. Either way the moved layers keep their relative order.
+  const sequence = position === 'above' ? [...moving].reverse() : moving;
+  let next = doc;
+  try {
+    for (const layer of sequence) {
+      const remaining = siblingsOf(next, parentId).filter((sibling) => sibling.id !== layer.id);
+      const target = remaining.findIndex((sibling) => sibling.id === targetId);
+      next = moveLayer(next, layer.id, parentId, position === 'above' ? target + 1 : target);
+    }
+  } catch (error) {
+    if (error instanceof TreeError) return false;
+    throw error;
+  }
+  return commitMove(store, doc, next);
+}
+
+export type ArrangeDirection = 'forward' | 'backward' | 'front' | 'back';
+
+/** New bottom -> top order of one sibling list for an arrange command. */
+function arrangeOrder(
+  ids: readonly LayerId[],
+  moving: ReadonlySet<LayerId>,
+  direction: ArrangeDirection,
+): LayerId[] {
+  const order = [...ids];
+  const swap = (i: number, j: number) => {
+    [order[i], order[j]] = [order[j]!, order[i]!];
+  };
+  if (direction === 'front' || direction === 'back') {
+    const moved = order.filter((id) => moving.has(id));
+    const rest = order.filter((id) => !moving.has(id));
+    return direction === 'front' ? [...rest, ...moved] : [...moved, ...rest];
+  }
+  if (direction === 'forward') {
+    for (let i = order.length - 2; i >= 0; i--) {
+      if (moving.has(order[i]!) && !moving.has(order[i + 1]!)) swap(i, i + 1);
+    }
+  } else {
+    for (let i = 1; i < order.length; i++) {
+      if (moving.has(order[i]!) && !moving.has(order[i - 1]!)) swap(i, i - 1);
+    }
+  }
+  return order;
+}
+
+/**
+ * Layer > Arrange: moves the selected layers one step up (`forward`) or down (`backward`), or to
+ * the top (`front`) or bottom (`back`) of their own sibling list (undo label `Move Layers`).
+ */
+export function arrangeLayers(
+  direction: ArrangeDirection,
+  store: AppStore = getAppStore(),
+): boolean {
+  const active = activeDoc(store);
+  if (!active) return false;
+  const doc = active[1];
+  const moving = movableSelection(doc);
+  if (!moving || moving.length === 0) return false;
+  const movingIds = new Set(moving.map((layer) => layer.id));
+  const parents = [...new Set(moving.map((layer) => parentOf(doc.layers, layer.id)?.id ?? null))];
+  let next = doc;
+  for (const parentId of parents) {
+    const ids = siblingsOf(next, parentId).map((layer) => layer.id);
+    arrangeOrder(ids, movingIds, direction).forEach((id, index) => {
+      next = moveLayer(next, id, parentId, index);
+    });
+  }
+  return commitMove(store, doc, next);
+}
+
+// ------------------------------------------------------------------ opacity and blend mode
+
+type LiveKey = 'opacity' | 'blendMode';
+type LiveValue = number | GroupBlendMode;
+
+/** A live (uncommitted) opacity or blend preview and the values it replaced. */
+interface LivePreview {
+  docId: string;
+  key: LiveKey;
+  originals: Map<LayerId, LiveValue>;
+  value: LiveValue;
+}
+
+const previews = new WeakMap<AppStore, LivePreview>();
+
+/** The layers an opacity/blend change applies to: the selection, else the active layer. */
+function liveTargets(doc: Document, key: LiveKey, value: LiveValue): Layer[] {
+  const ids = doc.selectedLayerIds.length > 0 ? doc.selectedLayerIds : [doc.activeLayerId];
+  const layers = ids
+    .map((id) => (id === null ? undefined : findLayer(doc.layers, id)))
+    .filter((layer): layer is Layer => layer !== undefined);
+  // Pass Through exists on groups only.
+  if (key === 'blendMode' && value === 'pass-through') {
+    return layers.filter((layer) => layer.kind === 'group');
+  }
+  return layers;
+}
+
+function patchLive(doc: Document, id: LayerId, key: LiveKey, value: LiveValue): Document {
+  return updateLayer(doc, id, { [key]: value } as LayerPatch);
+}
+
+/** The preview for `key` on this document, if it is still current (else it is dropped). */
+function currentPreview(store: AppStore, docId: string, doc: Document, key: LiveKey) {
+  const preview = previews.get(store);
+  if (!preview) return null;
+  const valid =
+    preview.docId === docId &&
+    preview.key === key &&
+    [...preview.originals.keys()].every((id) => findLayer(doc.layers, id)?.[key] === preview.value);
+  if (!valid) previews.delete(store);
+  return valid ? preview : null;
+}
+
+function normalizeLive(key: LiveKey, value: LiveValue): LiveValue {
+  if (key !== 'opacity') return value;
+  const opacity = Number(value);
+  if (!Number.isFinite(opacity)) throw new RangeError(`Opacity must be finite, got ${value}`);
+  return Math.min(1, Math.max(0, opacity));
+}
+
+/** Applies a live value to the targets without history; the first call records the originals. */
+function previewLive(store: AppStore, key: LiveKey, raw: LiveValue): boolean {
+  const active = activeDoc(store);
+  if (!active) return false;
+  const [docId, doc] = active;
+  const value = normalizeLive(key, raw);
+  const targets = liveTargets(doc, key, value);
+  if (targets.length === 0) return false;
+  if (targets.some((layer) => layer.locked)) return refuse('LAYER LOCKED');
+  let preview = currentPreview(store, docId, doc, key);
+  if (!preview || targets.some((layer) => !preview!.originals.has(layer.id))) {
+    preview = {
+      docId,
+      key,
+      originals: new Map(targets.map((layer) => [layer.id, layer[key] as LiveValue])),
+      value,
+    };
+  }
+  const ids = [...preview.originals.keys()];
+  preview.value = value;
+  previews.set(store, preview);
+  return applySelection(store, (current) =>
+    ids.reduce((next, id) => {
+      const layer = findLayer(next.layers, id)!;
+      return layer[key] === value ? next : patchLive(next, id, key, value);
+    }, current),
+  );
+}
+
+/** Commits a value as one history step, from the values before any live preview. */
+function commitLive(store: AppStore, key: LiveKey, raw: LiveValue, label: string): boolean {
+  const active = activeDoc(store);
+  if (!active) return false;
+  const [docId, doc] = active;
+  const value = normalizeLive(key, raw);
+  const preview = currentPreview(store, docId, doc, key);
+  previews.delete(store);
+  const targets = liveTargets(doc, key, value);
+  if (targets.some((layer) => layer.locked)) return refuse('LAYER LOCKED');
+  const originals =
+    preview?.originals ??
+    new Map(targets.map((layer) => [layer.id, layer[key] as LiveValue] as const));
+  const changed = [...originals].filter(([, original]) => original !== value);
+  if (changed.length === 0) return false;
+  const command: Command = {
+    label,
+    bytes: 0,
+    apply: (current) => changed.reduce((next, [id]) => patchLive(next, id, key, value), current),
+    revert: (current) =>
+      changed.reduce((next, [id, original]) => patchLive(next, id, key, original), current),
+  };
+  return commit(command, store);
+}
+
+/**
+ * Shows an opacity (0..1) on the selected layers while a fader is dragged, without history.
+ * The next `setOpacity` commits the whole drag as one step. Refused on locked layers.
+ */
+export function previewOpacity(opacity: number, store: AppStore = getAppStore()): boolean {
+  return previewLive(store, 'opacity', opacity);
+}
+
+/** Sets the selected layers' opacity (0..1) as one history step (undo label `Opacity`). */
+export function setOpacity(opacity: number, store: AppStore = getAppStore()): boolean {
+  return commitLive(store, 'opacity', opacity, 'Opacity');
+}
+
+/** Shows a blend mode on the selected layers while it is hovered in the list, without history. */
+export function previewBlendMode(mode: GroupBlendMode, store: AppStore = getAppStore()): boolean {
+  return previewLive(store, 'blendMode', mode);
+}
+
+/**
+ * Sets the selected layers' blend mode as one history step (undo label `Blend Mode`). Pass
+ * Through applies to the selected groups only.
+ */
+export function setBlendMode(mode: GroupBlendMode, store: AppStore = getAppStore()): boolean {
+  return commitLive(store, 'blendMode', mode, 'Blend Mode');
+}
+
+/** Drops a live opacity/blend preview, restoring the values it replaced. */
+export function cancelLayerPreview(store: AppStore = getAppStore()): boolean {
+  const preview = previews.get(store);
+  previews.delete(store);
+  const active = activeDoc(store);
+  if (!preview || !active || preview.docId !== active[0]) return false;
+  return applySelection(store, (doc) => {
+    let next = doc;
+    for (const [id, original] of preview.originals) {
+      const layer = findLayer(next.layers, id);
+      if (layer && layer[preview.key] === preview.value && layer[preview.key] !== original) {
+        next = patchLive(next, id, preview.key, original);
+      }
+    }
+    return next;
+  });
 }

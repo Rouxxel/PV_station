@@ -188,6 +188,8 @@ export interface LayerRowProps {
   active: boolean;
   selected: boolean;
   editing: boolean;
+  /** Part of the rows being dragged (1px accent outline, AESTHETICS §7.2). */
+  dragging?: boolean;
   docWidth: number;
   docHeight: number;
   buffers: BufferStore;
@@ -217,6 +219,7 @@ export function LayerRow(props: LayerRowProps) {
       data-hidden={layer.visible ? undefined : ''}
       data-locked={layer.locked ? '' : undefined}
       data-kind={layer.kind}
+      data-dragging={props.dragging ? '' : undefined}
       onMouseDown={(event) => {
         if (event.button !== 0 || editing) return;
         props.onSelect(event, layer);
