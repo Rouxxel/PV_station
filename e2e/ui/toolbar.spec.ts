@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 
 type ToolbarHarness = typeof import('../../src/test/harness/toolbar.ts');
 type StoreModule = typeof import('../../src/state/store.ts');
+type RegistryModule = typeof import('../../src/tools/registry.ts');
 
 test.use({ viewport: { width: 1280, height: 800 } });
 
@@ -61,6 +62,21 @@ test.describe('in the app', () => {
     const move = toolbar(page).locator('button[data-tool="move"]');
     await expect(move.locator('svg.toolbar__icon')).toBeVisible();
     await expect(move.locator('.toolbar__letter')).toHaveCount(0);
+  });
+
+  test('the gradient and paint bucket show monoline icons, not letters', async ({ page }) => {
+    const slot = toolbar(page).locator('button[data-group="gradient"]');
+    await expect(slot).toHaveAttribute('data-tool', 'gradient');
+    await expect(slot.locator('svg.toolbar__icon path')).toHaveCount(1);
+    await expect(slot.locator('.toolbar__letter')).toHaveCount(0);
+
+    await page.evaluate(async () => {
+      const registry = (await import('/src/tools/registry.ts' as string)) as RegistryModule;
+      registry.activateTool('paint-bucket');
+    });
+    await expect(slot).toHaveAttribute('data-tool', 'paint-bucket');
+    await expect(slot.locator('svg.toolbar__icon path')).toHaveCount(1);
+    await expect(slot.locator('.toolbar__letter')).toHaveCount(0);
   });
 
   test('tool letters switch tools and the latch and options bar follow', async ({ page }) => {

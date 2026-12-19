@@ -31,6 +31,10 @@ const ICONS: Record<string, ReactNode> = {
   eyedropper: (
     <path d="M8 5L3 10V12H5L10 7M7 4L12 9M9 6L11.5 3.5A1.414 1.414 0 0 1 13.5 5.5L11 8M3 12L2 13" />
   ),
+  // A frame whose hatching tightens from left to right: a ramp without a filled gradient.
+  gradient: <path d="M2.5 3.5H13.5V12.5H2.5ZM6 3.5V12.5M9 3.5V12.5M11 3.5V12.5" />,
+  // A tipped bucket (a diamond with its paint level and handle) and a drip.
+  'paint-bucket': <path d="M7.5 2.5L12.5 7.5L8 12L3 7ZM3 7H12.5M5.5 4.5L3.5 2.5M14 10V12.5" />,
 };
 
 function ToolIcon({ tool }: { tool: Tool }) {
