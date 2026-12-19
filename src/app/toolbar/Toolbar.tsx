@@ -10,6 +10,7 @@ import './toolbar.css';
 
 /** Monoline 16px icons (1.5px stroke, square caps, miter joins), keyed by `Tool.icon`. */
 const ICONS: Record<string, ReactNode> = {
+  move: <path d="M8 2V14M2 8H14M6 4L8 2L10 4M6 12L8 14L10 12M4 6L2 8L4 10M12 6L14 8L12 10" />,
   hand: <path d="M5.5 10.5V4M8 8V2.5M10.5 8V3.5M13 5.5V10.5L11 14.5H6.5L3 10.5L4 9.5L5.5 10.5" />,
   zoom: <path d="M6.5 2A4.5 4.5 0 1 1 6.5 11A4.5 4.5 0 1 1 6.5 2ZM10 10L14.5 14.5" />,
   brush: (

@@ -57,6 +57,12 @@ test.describe('in the app', () => {
     await expect(wand.locator('.toolbar__letter')).toHaveCount(0);
   });
 
+  test('the move tool shows a monoline icon, not a letter', async ({ page }) => {
+    const move = toolbar(page).locator('button[data-tool="move"]');
+    await expect(move.locator('svg.toolbar__icon')).toBeVisible();
+    await expect(move.locator('.toolbar__letter')).toHaveCount(0);
+  });
+
   test('tool letters switch tools and the latch and options bar follow', async ({ page }) => {
     // The default tool is Move.
     expect(await latched(page)).toEqual(['move']);
