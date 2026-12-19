@@ -336,6 +336,21 @@ test.describe('Brush and Eraser', () => {
     expect(await layerPixels(page)).toEqual(after);
   });
 
+  test('the status bar HISTORY count follows a stroke once it is recorded', async ({ page }) => {
+    const id = await openFixture(page);
+    const history = page.locator('[data-slot="status"] [data-cell="history"]');
+    await expect(history).toHaveText('HISTORY 00/50');
+    await page.keyboard.press('b');
+    await mouseStroke(page, id, [
+      { x: 5, y: 10 },
+      { x: 30, y: 10 },
+    ]);
+    await settled(page);
+    await expect(history).toHaveText('HISTORY 01/50');
+    await page.keyboard.press('Control+z');
+    await expect(history).toHaveText('HISTORY 00/50');
+  });
+
   test('a locked layer is not modified', async ({ page }) => {
     const id = await openFixture(page, [255, 255, 255, 255]);
     await page.evaluate(async () => {

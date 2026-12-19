@@ -384,6 +384,39 @@ describe('commitPixelCommand', () => {
     expect(sameBytes(store.getState().bufferStore.get(bufferId)!, before)).toBe(true);
   });
 
+  it('replaces the document entry when a queued push lands so subscribers re-render', async () => {
+    const { store, bufferId, layout } = setup();
+    const layerId = entry(store).doc.layers[0]!.id;
+    const before = store.getState().bufferStore.get(bufferId) as Uint8ClampedArray;
+    const rect = { x: 2, y: 2, width: 6, height: 6 };
+    const after = paint(before, layout, rect, 12);
+    const seen: boolean[] = [];
+    const unsubscribe = store.subscribe((state, prev) => {
+      const id = state.activeDocumentId!;
+      if (state.documents[id] !== prev.documents[id])
+        seen.push(state.documents[id]!.history.canUndo);
+    });
+    const pending = commitPixelCommand({ label: 'Brush', bufferId, rect, before, after }, store);
+    const painted = entry(store);
+    expect(painted.history.canUndo).toBe(false);
+    const rename: Command = {
+      label: 'Rename',
+      bytes: 0,
+      apply: (doc) => updateLayer(doc, layerId, { name: 'Renamed' }),
+      revert: (doc) => updateLayer(doc, layerId, { name: 'Paint' }),
+    };
+    commit(rename, store);
+    const renamed = entry(store);
+    await pending;
+    await historySettled();
+    unsubscribe();
+    // Each landing push hands subscribers a fresh entry, after the step is on the stack.
+    expect(entry(store)).not.toBe(painted);
+    expect(entry(store)).not.toBe(renamed);
+    expect(entry(store).history.undoLabels()).toEqual(['Brush', 'Rename']);
+    expect(seen).toEqual([false, false, true, true]);
+  });
+
   it('runs an undo issued while the push is pending once it lands', async () => {
     const { store, bufferId, layout } = setup();
     const before = store.getState().bufferStore.get(bufferId) as Uint8ClampedArray;

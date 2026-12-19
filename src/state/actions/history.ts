@@ -65,6 +65,17 @@ function replaceDoc(store: AppStore, id: string, entry: DocumentEntry, doc: Docu
 }
 
 /**
+ * Replaces document `id`'s entry with a copy (if it still owns `stack`) so store subscribers, such
+ * as the status bar's HISTORY count and the Edit menu, re-render after a queued push lands.
+ */
+function refreshEntry(store: AppStore, id: string, stack: HistoryStack): void {
+  const { documents } = store.getState();
+  const entry = documents[id];
+  if (!entry || entry.history !== stack) return;
+  store.setState({ documents: { ...documents, [id]: { ...entry } } });
+}
+
+/**
  * Applies `command` to the active document, records it (dropping any redo steps) and marks the
  * document dirty. Returns false when no document is open. If `apply` throws, nothing changes.
  */
@@ -74,8 +85,14 @@ export function commit(command: Command, store: AppStore = getAppStore()): boole
   const [id, entry] = active;
   const doc = command.apply(entry.doc);
   const stack = entry.history;
-  if (hasQueuedPush(stack)) void enqueuePush(stack, () => stack.push(command)).catch(() => {});
-  else stack.push(command);
+  if (hasQueuedPush(stack)) {
+    void enqueuePush(stack, () => {
+      stack.push(command);
+      refreshEntry(store, id, stack);
+    }).catch(() => {});
+  } else {
+    stack.push(command);
+  }
   replaceDoc(store, id, entry, doc);
   return true;
 }
@@ -265,6 +282,7 @@ export async function commitPixelCommand(
         docChange,
       ),
     );
+    refreshEntry(store, id, stack);
   });
   return true;
 }
