@@ -99,13 +99,17 @@ pub fn list_file_names(path: &Path) -> Result<Vec<String>, FileError> {
 /// Writes `bytes` to `path` atomically: the data goes to
 /// `<path>.tmp-<random>` in the same directory, is flushed to disk, and is
 /// then renamed over the destination (which `std::fs::rename` replaces on
-/// every platform). `before_rename` runs between the flush and the rename and
-/// lets tests simulate an interruption. On any failure the temp file is
-/// removed and the destination is left untouched.
+/// every platform). Missing parent folders are created first, so a write into
+/// a fresh folder (such as the autosave `recovery` folder) succeeds; a path
+/// without a file name is rejected before anything is created.
+/// `before_rename` runs between the flush and the rename and lets tests
+/// simulate an interruption. On any failure the temp file is removed and the
+/// destination is left untouched.
 pub fn write_atomic<F>(path: &Path, bytes: &[u8], before_rename: F) -> Result<(), FileError>
 where
     F: FnOnce(&Path) -> io::Result<()>,
 {
+    ensure_parent_dir(path)?;
     let (temp_path, mut file) = create_temp_file(path)?;
     let written = write_and_sync(&mut file, bytes);
     drop(file);
@@ -123,6 +127,19 @@ where
 fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// Creates the folder that will hold `path`, including any missing ancestors
+/// (a no-op when it already exists). A path without a file name is a
+/// `BadRequest` and creates nothing.
+fn ensure_parent_dir(path: &Path) -> Result<(), FileError> {
+    if path.file_name().is_none() {
+        return Err(FileError::BadRequest);
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Ok(fs::create_dir_all(parent)?),
+        _ => Ok(()),
+    }
 }
 
 /// Creates a new, uniquely named temp file next to `path`.
