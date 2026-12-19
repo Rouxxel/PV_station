@@ -1,8 +1,116 @@
-/** Placeholder slot: Tools; feature work replaces the body, the slot stays. */
-export function Toolbar() {
+import { useState, type ReactNode } from 'react';
+import { useStore } from 'zustand';
+import { getAppStore, type AppStore } from '../../state/store';
+import type { Tool } from '../../tools/types';
+import { Button } from '../ui/Button.tsx';
+import { ColorSwatches } from './ColorSwatches.tsx';
+import { appToolSource, type ToolSource } from './toolSource.ts';
+import { useTooltip } from './tooltip.tsx';
+import './toolbar.css';
+
+/** Monoline 16px icons (1.5px stroke, square caps, miter joins), keyed by `Tool.icon`. */
+const ICONS: Record<string, ReactNode> = {
+  hand: <path d="M5.5 10.5V4M8 8V2.5M10.5 8V3.5M13 5.5V10.5L11 14.5H6.5L3 10.5L4 9.5L5.5 10.5" />,
+  zoom: <path d="M6.5 2A4.5 4.5 0 1 1 6.5 11A4.5 4.5 0 1 1 6.5 2ZM10 10L14.5 14.5" />,
+};
+
+function ToolIcon({ tool }: { tool: Tool }) {
+  const icon = tool.icon === undefined ? undefined : ICONS[tool.icon];
+  if (icon === undefined) {
+    return (
+      <span className="toolbar__letter" aria-hidden="true">
+        {tool.label.charAt(0)}
+      </span>
+    );
+  }
   return (
-    <section className="slot slot--toolbar grain" data-slot="toolbar" aria-label="Tools">
-      <span className="caption">TOOL</span>
+    <svg className="toolbar__icon" viewBox="0 0 16 16" aria-hidden="true">
+      {icon}
+    </svg>
+  );
+}
+
+/** Toolbar slots in registry order: a grouped tool's slot sits where its first member does. */
+function toolSlots(tools: readonly Tool[]): Tool[][] {
+  const slots: Tool[][] = [];
+  const byGroup = new Map<string, Tool[]>();
+  for (const tool of tools) {
+    if (tool.group === undefined) {
+      slots.push([tool]);
+      continue;
+    }
+    const members = byGroup.get(tool.group);
+    if (members) {
+      members.push(tool);
+    } else {
+      const created = [tool];
+      byGroup.set(tool.group, created);
+      slots.push(created);
+    }
+  }
+  return slots;
+}
+
+/** Tooltip text: `NAME (KEY)`, or just `NAME` for a tool without a shortcut. */
+export function toolTooltip(tool: Tool): string {
+  const name = tool.label.toUpperCase();
+  return tool.shortcut ? `${name} (${tool.shortcut.keys})` : name;
+}
+
+export interface ToolbarProps {
+  source?: ToolSource;
+  store?: AppStore;
+}
+
+/**
+ * The vertical tool strip (AESTHETICS.md §4.5, §5.1): one 28×28 icon button per slot, the
+ * active tool latched with the orange bar on its left edge, colour swatches at the bottom.
+ */
+export function Toolbar({ source = appToolSource, store = getAppStore() }: ToolbarProps) {
+  const activeToolId = useStore(store, (state) => state.activeToolId);
+  const { trigger, tooltip } = useTooltip();
+  // Group name -> its most recently active member, shown while another slot is active.
+  const [lastUsed, setLastUsed] = useState<Record<string, string>>({});
+  const active = source.get(activeToolId);
+  if (active?.group !== undefined && lastUsed[active.group] !== active.id) {
+    setLastUsed({ ...lastUsed, [active.group]: active.id });
+  }
+
+  return (
+    <section
+      className="slot slot--toolbar grain toolbar"
+      data-slot="toolbar"
+      aria-label="Tools"
+      role="toolbar"
+      aria-orientation="vertical"
+    >
+      <div className="toolbar__tools">
+        {toolSlots(source.tools).map((members) => {
+          const group = members[0]!.group;
+          const shown =
+            members.find((t) => t.id === activeToolId) ??
+            members.find((t) => group !== undefined && t.id === lastUsed[group]) ??
+            members[0]!;
+          return (
+            <Button
+              key={group === undefined ? `tool.${shown.id}` : `group.${group}`}
+              variant="icon"
+              className="toolbar__button"
+              data-tool={shown.id}
+              data-group={group}
+              aria-label={shown.label}
+              aria-keyshortcuts={shown.shortcut?.keys}
+              latched={shown.id === activeToolId}
+              onClick={() => source.activate(shown.id, store)}
+              {...trigger(toolTooltip(shown))}
+            >
+              <ToolIcon tool={shown} />
+            </Button>
+          );
+        })}
+      </div>
+      <ColorSwatches store={store} />
+      {tooltip}
     </section>
   );
 }
