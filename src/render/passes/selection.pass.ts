@@ -9,9 +9,9 @@
 //   pixel so they land on whole device pixels. The dash colour comes from the window position
 //   (diagonal 4-device-px dashes), so it stays crisp at any zoom; the dash phase steps every
 //   200 ms (no easing). Under `prefers-reduced-motion: reduce` the dashes stay still.
-// - Marquee preview: `setSelectionPreview` shows the outline of the shape being dragged (a
-//   rectangle or ellipse in document px); with `replaces` the current selection's ants are
-//   hidden meanwhile (a New-mode drag replaces the selection).
+// - Marquee / lasso preview: `setSelectionPreview` shows the outline of the shape being drawn (a
+//   rectangle, an ellipse or a lasso path in document px); with `replaces` the current
+//   selection's ants are hidden meanwhile (a New-mode drag replaces the selection).
 // - Redraws: `isDirty` reports a new preview or a new dash step; `subscribe` listeners are told
 //   when either happens so the view schedules a frame.
 
@@ -28,13 +28,25 @@ const STEPS_PER_CYCLE = 8;
 /** Dash length in device pixels at a device-pixel ratio of 1. */
 const DASH_DEVICE_PX = 4;
 
-export interface SelectionPreview {
+export interface ShapeSelectionPreview {
   shape: 'rect' | 'ellipse';
   /** Document pixels; the ellipse is inscribed in this rectangle. */
   rect: Rect;
   /** Hide the current selection's ants while the preview shows. */
   replaces: boolean;
 }
+
+/** A lasso path being drawn: a polyline through `points` (document px). */
+export interface PathSelectionPreview {
+  shape: 'path';
+  points: readonly { x: number; y: number }[];
+  /** Also draw the segment from the last point back to the first. */
+  closed: boolean;
+  /** Hide the current selection's ants while the preview shows. */
+  replaces: boolean;
+}
+
+export type SelectionPreview = ShapeSelectionPreview | PathSelectionPreview;
 
 /**
  * The selection outline as line segments `[x0, y0, x1, y1, …]` in document pixels: the edges
@@ -79,6 +91,17 @@ export function selectionOutline(selection: Selection): Float32Array {
 
 /** Segments of the preview outline in document pixels; `zoom` picks the ellipse resolution. */
 export function previewOutline(preview: SelectionPreview, zoom: number): Float32Array {
+  if (preview.shape === 'path') {
+    const { points, closed } = preview;
+    const segments = points.length < 2 ? 0 : closed ? points.length : points.length - 1;
+    const out = new Float32Array(segments * 4);
+    for (let i = 0; i < segments; i++) {
+      const a = points[i]!;
+      const b = points[(i + 1) % points.length]!;
+      out.set([a.x, a.y, b.x, b.y], i * 4);
+    }
+    return out;
+  }
   const { x, y, width, height } = preview.rect;
   if (preview.shape === 'rect') {
     const x1 = x + width;
