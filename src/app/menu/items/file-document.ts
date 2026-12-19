@@ -7,8 +7,7 @@ import { getAppStore, type AppState } from '../../../state/store';
 import { openConfirm } from '../../dialogs/ConfirmDialog';
 import { NEW_DOCUMENT_DIALOG_ID } from '../../dialogs/NewDocumentDialog';
 import type { MenuEntry } from '../menuModel';
-
-export const SAVE_UNAVAILABLE_HINT = 'SAVING ARRIVES WITH PROJECT FILES';
+import { saveDocument } from './file-io';
 
 export function openNewDocumentDialog(): void {
   openDialog(NEW_DOCUMENT_DIALOG_ID);
@@ -28,7 +27,16 @@ export function requestCloseDocument(id: string): void {
     actions: [
       { label: "Don't Save", variant: 'destructive', run: () => closeDocument(id) },
       { label: 'Cancel' },
-      { label: 'Save', variant: 'primary', disabled: true, hint: SAVE_UNAVAILABLE_HINT },
+      {
+        label: 'Save',
+        variant: 'primary',
+        // Save As when the document has no project file; close only once the file is written.
+        run: () => {
+          void saveDocument(id).then((saved) => {
+            if (saved) closeDocument(id);
+          });
+        },
+      },
     ],
   });
 }

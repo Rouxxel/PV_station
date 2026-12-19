@@ -1,6 +1,8 @@
-// File flows between image files and documents. File > Open reads and decodes an image; File >
-// Export composites a document on the CPU reference compositor (never the on-screen canvas, so
-// the bytes do not depend on GPU precision) and writes PNG or JPEG with the document PPI.
+// File flows between files and documents. File > Open reads and decodes an image or reads a
+// `.pvs` project; File > Save / Save As serializes a document as a project and writes it
+// atomically; File > Export composites a document on the CPU reference compositor (never the
+// on-screen canvas, so the bytes do not depend on GPU precision) and writes PNG or JPEG with the
+// document PPI.
 //
 // Results are plain data: the app layer creates the document and shows the error dialog. Errors
 // are reduced to a fixed reason per typed error code and name only the file, never a full path
@@ -10,6 +12,15 @@ import { compositeDocument, NotYetSupportedError } from '../core/compositing/ref
 import type { PixelBuffers } from '../core/compositing/reference';
 import { DEFAULT_PPI } from '../core/document/ops';
 import type { Document } from '../core/document/types';
+import {
+  deserializeProject,
+  MAX_THUMBNAIL_SIZE,
+  ProjectFormatError,
+  serializeProject,
+  type LoadedProject,
+  type ProjectFormatErrorCode,
+  type RgbaImage,
+} from '../core/project/format';
 import {
   decodeImage,
   encodeJpeg,
@@ -29,11 +40,32 @@ import {
   type FileFilter,
   type NativeErrorCode,
 } from './native';
+import { pngCodec } from './pngCodecAdapter';
 import { getJpegPpi, getPngPpi, MAX_JPEG_PPI, setJpegPpi, setPngPpi } from './ppiMetadata';
 
 export const OPEN_IMAGE_FILTERS: readonly FileFilter[] = [
   { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] },
 ];
+
+export const PROJECT_EXTENSION = 'pvs';
+
+export const PROJECT_FILTER: FileFilter = {
+  name: 'PV Station project',
+  extensions: [PROJECT_EXTENSION],
+};
+
+/** File > Open: images and projects together first (the default), then each kind alone. */
+export const OPEN_FILE_FILTERS: readonly FileFilter[] = [
+  {
+    name: 'Images and projects',
+    extensions: [...(OPEN_IMAGE_FILTERS[0]?.extensions ?? []), PROJECT_EXTENSION],
+  },
+  ...OPEN_IMAGE_FILTERS,
+  PROJECT_FILTER,
+];
+
+/** Writer name stored in saved projects. */
+export const PROJECT_APP = 'PV Station 0.1.0';
 
 export type ExportFormat = 'png' | 'jpeg';
 
@@ -84,7 +116,7 @@ export type OpenImageResult =
 export type ExportImageResult =
   { status: 'exported'; path: string } | { status: 'cancelled' } | FileActionFailure;
 
-type FileAction = 'open' | 'export';
+type FileAction = 'open' | 'export' | 'save';
 
 const CODEC_REASONS: Record<ImageCodecErrorCode, string> = {
   UNSUPPORTED_FORMAT: 'The file is not a PNG, JPEG or WebP image.',
@@ -105,6 +137,23 @@ const NATIVE_REASONS: Record<FileAction, Record<Exclude<NativeErrorCode, 'cancel
     'io-error': 'The file could not be written.',
     'bad-request': 'The file location is not valid.',
   },
+  save: {
+    'not-found': 'The folder was not found.',
+    'permission-denied': 'Access to the file was denied.',
+    'io-error': 'The file could not be written.',
+    'bad-request': 'The file location is not valid.',
+  },
+};
+
+const PROJECT_REASONS: Record<ProjectFormatErrorCode, string> = {
+  NOT_A_ZIP: 'FILE IS DAMAGED: it is not a readable PV Station project.',
+  MISSING_MANIFEST: 'FILE IS DAMAGED: the project description is missing.',
+  BAD_MANIFEST: 'FILE IS DAMAGED: the project description cannot be read.',
+  UNSUPPORTED_VERSION: 'NEWER FILE VERSION: the project was saved by a newer PV Station.',
+  MISSING_BUFFER: 'MISSING LAYER DATA: pixels for a layer or mask are missing.',
+  BAD_BUFFER: 'FILE IS DAMAGED: layer pixel data cannot be read.',
+  BUFFER_SIZE_MISMATCH: 'FILE IS DAMAGED: layer pixel data has the wrong size.',
+  INVARIANT_VIOLATION: 'FILE IS DAMAGED: the layer structure is not valid.',
 };
 
 const UNSUPPORTED_LAYERS_REASON =
@@ -113,9 +162,14 @@ const UNSUPPORTED_LAYERS_REASON =
 const FALLBACK_REASONS: Record<FileAction, string> = {
   open: 'The file could not be opened.',
   export: 'The image could not be encoded.',
+  save: 'The project could not be written.',
 };
 
-const TITLES: Record<FileAction, string> = { open: 'CANNOT OPEN', export: 'CANNOT EXPORT' };
+const TITLES: Record<FileAction, string> = {
+  open: 'CANNOT OPEN',
+  export: 'CANNOT EXPORT',
+  save: 'CANNOT SAVE',
+};
 
 /** The last path segment (either separator), e.g. `photo.png` for `C:\pics\photo.png`. */
 export function fileNameOf(path: string): string {
@@ -141,6 +195,7 @@ export function failureReason(action: FileAction, error: unknown): string {
     return NATIVE_REASONS[action][error.code];
   }
   if (error instanceof NotYetSupportedError) return UNSUPPORTED_LAYERS_REASON;
+  if (error instanceof ProjectFormatError) return PROJECT_REASONS[error.code];
   return FALLBACK_REASONS[action];
 }
 
@@ -193,7 +248,13 @@ export async function openImage(): Promise<OpenImageResult> {
     return isCancelled(error) ? { status: 'cancelled' } : failure('open', null, error);
   }
   if (path === null) return { status: 'cancelled' };
+  return readImageFile(path);
+}
 
+/** Reads and decodes the image at `path` (File > Open after the dialog). */
+export async function readImageFile(
+  path: string,
+): Promise<Exclude<OpenImageResult, { status: 'cancelled' }>> {
   const fileName = fileNameOf(path);
   try {
     const bytes = await readFile(path);
@@ -280,4 +341,198 @@ export async function exportImage(
   } catch (error) {
     return failure('export', fileNameOf(path), error);
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Projects (`.pvs`)
+
+export type ChooseFileResult =
+  { status: 'chosen'; path: string } | { status: 'cancelled' } | FileActionFailure;
+
+/** File > Open's dialog for images and projects; nothing is read yet. */
+export async function chooseFileToOpen(): Promise<ChooseFileResult> {
+  let path: string | null;
+  try {
+    path = await openFileDialog({ filters: [...OPEN_FILE_FILTERS] });
+  } catch (error) {
+    return isCancelled(error) ? { status: 'cancelled' } : failure('open', null, error);
+  }
+  return path === null ? { status: 'cancelled' } : { status: 'chosen', path };
+}
+
+/** True when the path names a project file (by its `.pvs` extension). */
+export function isProjectPath(path: string): boolean {
+  return fileNameOf(path).toLowerCase().endsWith(`.${PROJECT_EXTENSION}`);
+}
+
+/**
+ * Whether two paths name the same file: separators are ignored, and Windows paths (drive letter,
+ * UNC or backslashes) compare without case like the file system does.
+ */
+export function samePath(a: string, b: string): boolean {
+  const windows = (p: string) => /^[a-z]:|\\/i.test(p);
+  const norm = (p: string) => p.replace(/\\/g, '/');
+  if (windows(a) || windows(b)) return norm(a).toLowerCase() === norm(b).toLowerCase();
+  return norm(a) === norm(b);
+}
+
+export interface OpenedProject {
+  path: string;
+  fileName: string;
+  /** File name without extension: the document name after opening. */
+  name: string;
+  project: LoadedProject;
+}
+
+export type OpenProjectResult = { status: 'opened'; opened: OpenedProject } | FileActionFailure;
+
+/** Reads and validates the project at `path`. Nothing in the app changes here. */
+export async function openProject(path: string): Promise<OpenProjectResult> {
+  const fileName = fileNameOf(path);
+  try {
+    const bytes = await readFile(path);
+    const project = await deserializeProject(bytes, pngCodec);
+    return { status: 'opened', opened: { path, fileName, name: stemOf(fileName), project } };
+  } catch (error) {
+    return failure('open', fileName, error);
+  }
+}
+
+/**
+ * Box-filters straight RGBA8 down so the longest side is at most `maxSide` (never upscales).
+ * Colours are averaged weighted by alpha, so transparent pixels do not darken edges.
+ */
+export function downscaleRgba(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+  maxSide: number,
+): RgbaImage {
+  const scale = Math.min(1, maxSide / Math.max(width, height));
+  const outW = Math.max(1, Math.round(width * scale));
+  const outH = Math.max(1, Math.round(height * scale));
+  if (outW === width && outH === height) return { width, height, pixels: pixels.slice() };
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  for (let oy = 0; oy < outH; oy++) {
+    const y0 = Math.floor((oy * height) / outH);
+    const y1 = Math.max(y0 + 1, Math.floor(((oy + 1) * height) / outH));
+    for (let ox = 0; ox < outW; ox++) {
+      const x0 = Math.floor((ox * width) / outW);
+      const x1 = Math.max(x0 + 1, Math.floor(((ox + 1) * width) / outW));
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const i = (y * width + x) * 4;
+          const alpha = pixels[i + 3] ?? 0;
+          r += (pixels[i] ?? 0) * alpha;
+          g += (pixels[i + 1] ?? 0) * alpha;
+          b += (pixels[i + 2] ?? 0) * alpha;
+          a += alpha;
+        }
+      }
+      const o = (oy * outW + ox) * 4;
+      const count = (x1 - x0) * (y1 - y0);
+      if (a > 0) {
+        out[o] = Math.round(r / a);
+        out[o + 1] = Math.round(g / a);
+        out[o + 2] = Math.round(b / a);
+      }
+      out[o + 3] = Math.round(a / count);
+    }
+  }
+  return { width: outW, height: outH, pixels: out };
+}
+
+/**
+ * The project thumbnail: the CPU composite (works without the GPU) scaled to at most
+ * `MAX_THUMBNAIL_SIZE` px. Undefined for documents the CPU compositor cannot handle yet; those
+ * are saved without a thumbnail.
+ */
+export function projectThumbnail(doc: Document, buffers: PixelBuffers): RgbaImage | undefined {
+  try {
+    const pixels = compositeDocument(doc, buffers).toStraightRgba8();
+    return downscaleRgba(pixels, doc.width, doc.height, MAX_THUMBNAIL_SIZE);
+  } catch (error) {
+    if (error instanceof NotYetSupportedError) return undefined;
+    throw error;
+  }
+}
+
+/** `<name>.pvs` with characters Windows refuses in file names replaced by `-`. */
+export function defaultProjectName(docName: string): string {
+  const safe = docName.replace(/[<>:"/\\|?*]/g, '-').trim() || 'Untitled';
+  return `${safe}.${PROJECT_EXTENSION}`;
+}
+
+/** Appends `.pvs` unless the chosen path already ends with it. */
+export function withProjectExtension(path: string): string {
+  return isProjectPath(path) ? path : `${path}.${PROJECT_EXTENSION}`;
+}
+
+export interface SavedProject {
+  path: string;
+  /** The document name stored in the file: the file name without extension. */
+  name: string;
+}
+
+export type SaveProjectResult =
+  { status: 'saved'; saved: SavedProject } | { status: 'cancelled' } | FileActionFailure;
+
+/** Serializes the document under the file's name and writes it atomically to `path`. */
+async function writeProject(
+  doc: Document,
+  buffers: PixelBuffers,
+  path: string,
+): Promise<SaveProjectResult> {
+  const fileName = fileNameOf(path);
+  const name = stemOf(fileName);
+  try {
+    const named = doc.name === name ? doc : { ...doc, name };
+    const thumbnail = projectThumbnail(named, buffers);
+    const bytes = await serializeProject(named, buffers, pngCodec, {
+      app: PROJECT_APP,
+      ...(thumbnail ? { thumbnail } : {}),
+    });
+    await writeFileAtomic(path, bytes);
+    return { status: 'saved', saved: { path, name } };
+  } catch (error) {
+    return failure('save', fileName, error);
+  }
+}
+
+/**
+ * File > Save As: asks where to save (default `<document>.pvs`) and writes the project. Pass a
+ * snapshot of the buffers so edits made while the dialog is open do not mix into the file.
+ */
+export async function saveProjectAs(
+  doc: Document,
+  buffers: PixelBuffers,
+): Promise<SaveProjectResult> {
+  let chosen: string | null;
+  try {
+    chosen = await saveFileDialog({
+      defaultPath: defaultProjectName(doc.name),
+      filters: [PROJECT_FILTER],
+    });
+  } catch (error) {
+    return isCancelled(error) ? { status: 'cancelled' } : failure('save', null, error);
+  }
+  if (chosen === null) return { status: 'cancelled' };
+  return writeProject(doc, buffers, withProjectExtension(chosen));
+}
+
+/**
+ * File > Save: writes over `filePath` when it is a project file, otherwise (untitled, or opened
+ * from an image) behaves like Save As.
+ */
+export async function saveProject(
+  doc: Document,
+  buffers: PixelBuffers,
+  filePath: string | null,
+): Promise<SaveProjectResult> {
+  if (filePath !== null && isProjectPath(filePath)) return writeProject(doc, buffers, filePath);
+  return saveProjectAs(doc, buffers);
 }

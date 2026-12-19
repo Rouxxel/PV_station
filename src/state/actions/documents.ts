@@ -2,7 +2,7 @@
 
 import { createDocument, createId } from '../../core/document/ops';
 import { collectBuffers, insertAt } from '../../core/document/tree';
-import type { PixelLayer } from '../../core/document/types';
+import type { BufferId, Document, Layer, PixelLayer } from '../../core/document/types';
 import { HistoryStack } from '../../core/history/history';
 import { getAppStore, type AppStore, type DocumentEntry } from '../store';
 
@@ -138,6 +138,106 @@ export function newDocumentFromPixels(
     name,
     pixels,
   );
+}
+
+export interface LoadedDocumentParams {
+  /** A validated document (e.g. from `deserializeProject`); its name is replaced by `name`. */
+  doc: Document;
+  /** Every buffer the layer tree references. Owned by the document from now on. */
+  buffers: ReadonlyMap<BufferId, Uint8ClampedArray | Uint8Array>;
+  name: string;
+  filePath: string;
+}
+
+function remapBuffers(layers: readonly Layer[], map: ReadonlyMap<BufferId, BufferId>): Layer[] {
+  return layers.map((layer) => {
+    let next: Layer = layer;
+    if (layer.kind === 'pixel' && map.has(layer.buffer)) {
+      next = { ...layer, buffer: map.get(layer.buffer)! };
+    }
+    if (layer.mask && map.has(layer.mask.buffer)) {
+      next = { ...next, mask: { ...layer.mask, buffer: map.get(layer.mask.buffer)! } };
+    }
+    if (next.kind === 'group') next = { ...next, children: remapBuffers(next.children, map) };
+    return next;
+  });
+}
+
+/**
+ * Opens a loaded project as a new clean document with its file path, and makes it the active tab.
+ * Ids are kept, except that a document id or buffer id already used by an open document (the
+ * same project opened from a copy) is replaced by a fresh one. Returns the new document id.
+ */
+export function openLoadedDocument(
+  params: LoadedDocumentParams,
+  store: AppStore = getAppStore(),
+): string {
+  const state = store.getState();
+  const used = new Set<BufferId>(state.bufferStore.keys());
+  const remap = new Map<BufferId, BufferId>();
+  for (const bufferId of collectBuffers(params.doc.layers)) {
+    if (used.has(bufferId)) remap.set(bufferId, createId());
+  }
+  const id = state.documents[params.doc.id] ? createId() : params.doc.id;
+  const layers = remap.size > 0 ? remapBuffers(params.doc.layers, remap) : params.doc.layers;
+  const doc: Document = { ...params.doc, id, name: params.name, layers };
+
+  const entry: DocumentEntry = {
+    doc,
+    history: new HistoryStack(),
+    dirty: false,
+    filePath: params.filePath,
+  };
+  for (const [bufferId, pixels] of params.buffers) {
+    state.bufferStore.set(remap.get(bufferId) ?? bufferId, pixels);
+  }
+  store.historyBudget.register(id, entry.history);
+  store.historyBudget.setActive(id);
+  store.setState({
+    documents: { ...state.documents, [id]: entry },
+    documentOrder: [...state.documentOrder, id],
+    activeDocumentId: id,
+  });
+  return id;
+}
+
+/**
+ * Records a successful save: sets the file path and document name and clears the dirty flag.
+ * `savedDoc` is the document object that was written; when the document has changed since
+ * (an edit landed while the file was being written), it stays dirty.
+ */
+export function markSaved(
+  id: string,
+  savedDoc: Document,
+  filePath: string,
+  name: string,
+  store: AppStore = getAppStore(),
+): void {
+  const state = store.getState();
+  const entry = state.documents[id];
+  if (!entry) return;
+  const unchanged = entry.doc === savedDoc;
+  const doc = entry.doc.name === name ? entry.doc : { ...entry.doc, name };
+  store.setState({
+    documents: {
+      ...state.documents,
+      [id]: { ...entry, doc, filePath, dirty: unchanged ? false : entry.dirty },
+    },
+  });
+}
+
+/** The open document whose file is `filePath` per `same`, or null. */
+export function findDocumentByPath(
+  filePath: string,
+  same: (a: string, b: string) => boolean,
+  store: AppStore = getAppStore(),
+): string | null {
+  const { documents, documentOrder } = store.getState();
+  for (const id of documentOrder) {
+    const entryPath = documents[id]?.filePath;
+    if (entryPath != null && same(entryPath, filePath)) return id;
+  }
+  return null;
 }
 
 /**

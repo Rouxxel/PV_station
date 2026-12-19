@@ -150,7 +150,11 @@ test('opens a PNG as a single-layer document with identical pixels and its PPI',
     {
       kind: 'open',
       multiple: false,
-      filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+      filters: [
+        { name: 'Images and projects', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pvs'] },
+        { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] },
+        { name: 'PV Station project', extensions: ['pvs'] },
+      ],
     },
   ]);
 

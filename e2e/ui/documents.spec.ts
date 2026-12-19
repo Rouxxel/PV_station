@@ -133,8 +133,7 @@ test('closing a dirty document asks first, a clean one closes at once', async ({
   await page.getByRole('button', { name: 'Close Scratch' }).click();
   await expect(dialog(page).getByRole('heading')).toHaveText('SAVE CHANGES TO "Scratch"?');
   const save = dialog(page).getByRole('button', { name: 'Save', exact: true });
-  await expect(save).toBeDisabled();
-  await expect(dialog(page)).toContainText('SAVING ARRIVES WITH PROJECT FILES');
+  await expect(save).toBeEnabled();
 
   // Cancel keeps the document.
   await dialog(page).getByRole('button', { name: 'Cancel' }).click();
