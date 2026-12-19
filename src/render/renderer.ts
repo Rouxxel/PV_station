@@ -1,0 +1,424 @@
+// Renderer: owns the WebGL2 context of one canvas and turns a Document + Viewport into pixels.
+//
+// Frame = document composite (GpuCompositor, cached until the document or a buffer changes)
+// presented through the viewport over a screen-space transparency checkerboard, followed by the
+// overlay passes in `order`. Outside the document the canvas stays transparent so the CSS
+// pasteboard shows through. Nothing is drawn when nothing changed: `render()` is cheap to call
+// on every animation frame.
+//
+// Overlay passes self-register: every `./passes/*.pass.ts` module exporting `pass` is collected
+// here (adding a pass adds a file; this aggregator never changes).
+
+import type { Document, Layer, Rect } from '../core/document/types.ts';
+import { docToClipMatrix, type Mat3, type Viewport } from '../core/geometry/viewport.ts';
+import { GpuCompositor } from './compositor.ts';
+import { createGlContext, type GlCapabilities, type GlContext } from './gl/context.ts';
+import { createProgram, type Program } from './gl/program.ts';
+import { TexturePool, type PooledTexture } from './gl/textures.ts';
+import {
+  BufferTextures,
+  bufferSpecs,
+  readColour,
+  type BufferMap,
+  type BufferPixels,
+  type CanvasSize,
+} from './pixels.ts';
+import { PRESENT_FRAGMENT_SHADER, PRESENT_VERTEX_SHADER } from './shaders/composite.glsl.ts';
+
+/** What an overlay pass gets to draw with, onto the default framebuffer after the composite. */
+export interface OverlayPassContext {
+  readonly gl: WebGL2RenderingContext;
+  readonly viewport: Viewport;
+  /** Document → clip space for this frame (`docToClipMatrix(viewport)`). */
+  readonly docToClip: Mat3;
+  readonly document: Document | null;
+}
+
+export interface OverlayPass {
+  readonly id: string;
+  /** Lower draws first. */
+  readonly order: number;
+  draw(ctx: OverlayPassContext): void;
+  /** True when the pass needs a redraw even though the document and viewport did not change. */
+  isDirty?(): boolean;
+}
+
+export interface RendererStats {
+  /** GL draw calls issued (composite layers, presentation, overlay passes). */
+  drawCount: number;
+  /** Compositor runs (document composites and `compositeLayers`). */
+  compositeCount: number;
+  /** Buffer uploads to the GPU. */
+  uploadCount: number;
+  /** Frames actually drawn by `render()`. */
+  frameCount: number;
+}
+
+export interface RendererOptions {
+  /** Serve RGBA16F requests with premultiplied RGBA8 even when float targets exist. */
+  forceRgba8?: boolean;
+  /** Overlay passes to use instead of the auto-registered `./passes/*.pass.ts` modules. */
+  passes?: readonly OverlayPass[];
+}
+
+/** Checkerboard greys (#A0A0A0 / #808080) and cell size in screen (CSS) pixels. */
+export const CHECKER_LIGHT = 0xa0;
+export const CHECKER_DARK = 0x80;
+export const CHECKER_CELL_SCREEN_PX = 8;
+
+const COMPOSITE_UNIT = 0;
+
+const passModules = import.meta.glob<{ pass: OverlayPass }>('./passes/*.pass.ts', {
+  eager: true,
+});
+
+/** The auto-registered overlay passes, sorted by `order` (then `id` for a stable order). */
+export function registeredPasses(): OverlayPass[] {
+  return sortPasses(Object.values(passModules).map((module) => module.pass));
+}
+
+function sortPasses(passes: readonly OverlayPass[]): OverlayPass[] {
+  return [...passes].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+}
+
+/** Per-context GL objects; rebuilt on attach and after a context restore. */
+interface GlState {
+  readonly pool: TexturePool;
+  readonly compositor: GpuCompositor;
+  readonly present: Program;
+  readonly quad: WebGLVertexArrayObject;
+}
+
+export class Renderer {
+  readonly stats: RendererStats = {
+    drawCount: 0,
+    compositeCount: 0,
+    uploadCount: 0,
+    frameCount: 0,
+  };
+
+  private readonly passes: readonly OverlayPass[];
+  private readonly forceRgba8: boolean;
+  private context: GlContext | null = null;
+  private state: GlState | null = null;
+  private buffers: BufferTextures | null = null;
+  private doc: Document | null = null;
+  private sources: BufferMap = new Map();
+  private viewport: Viewport | null = null;
+  /** Cached document composite; null when it must be recomputed. */
+  private composite: PooledTexture | null = null;
+  private frameDirty = true;
+
+  constructor(options: RendererOptions = {}) {
+    this.forceRgba8 = options.forceRgba8 ?? false;
+    this.passes = sortPasses(options.passes ?? registeredPasses());
+  }
+
+  /** True when colour targets are premultiplied RGBA8 instead of RGBA16F (status warning). */
+  get floatFallback(): boolean {
+    return this.requireState().pool.floatFallback;
+  }
+
+  get canvas(): HTMLCanvasElement | null {
+    return this.context?.canvas ?? null;
+  }
+
+  /** Creates the GL context on `canvas`. Re-attaching moves every buffer to the new context. */
+  attach(canvas: HTMLCanvasElement): void {
+    if (this.context?.canvas === canvas) return;
+    this.releaseGl(true);
+    this.context = createGlContext(canvas, {
+      onLost: () => this.releaseGl(false),
+      onRestored: (caps) => this.buildGl(caps),
+    });
+    this.buildGl(this.context.caps);
+  }
+
+  /**
+   * Sets the document and the CPU copies of its buffers. Buffers are uploaded only when their
+   * array identity changed (the document model replaces buffers, it never mutates them), and
+   * textures of buffers the document no longer references are released.
+   */
+  setDocument(doc: Document | null, buffers: BufferMap): void {
+    let changed = false;
+    if (this.buffers) {
+      const before = this.buffers.uploads;
+      changed = this.buffers.sync(doc ? bufferSpecs(doc.layers, doc) : new Map(), buffers);
+      this.stats.uploadCount += this.buffers.uploads - before;
+    }
+    this.sources = buffers;
+    if (doc !== this.doc || changed) {
+      this.doc = doc;
+      this.invalidateComposite();
+    }
+  }
+
+  setViewport(viewport: Viewport): void {
+    if (this.viewport && sameViewport(this.viewport, viewport)) return;
+    this.viewport = viewport;
+    this.frameDirty = true;
+  }
+
+  /**
+   * Draws the frame if anything changed since the last one. Returns true when it drew.
+   * Throws the compositor's errors (e.g. `NotYetSupportedError`) for unsupported documents.
+   */
+  render(): boolean {
+    const context = this.context;
+    const state = this.state;
+    const viewport = this.viewport;
+    if (!context || !state || context.isLost() || !viewport) return false;
+    const passDirty = this.passes.some((pass) => pass.isDirty?.() === true);
+    if (!this.frameDirty && !passDirty) return false;
+
+    const { gl, canvas } = context;
+    const width = Math.round(viewport.canvasWidth);
+    const height = Math.round(viewport.canvasHeight);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    if (width === 0 || height === 0) {
+      this.frameDirty = false;
+      return false;
+    }
+
+    const composite = this.doc ? this.documentComposite() : null;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, width, height);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.BLEND);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    const docToClip = docToClipMatrix(viewport);
+    if (this.doc && composite) {
+      this.present(state, composite, this.doc, viewport, docToClip);
+    }
+    const ctx: OverlayPassContext = { gl, viewport, docToClip, document: this.doc };
+    for (const pass of this.passes) {
+      pass.draw(ctx);
+      this.stats.drawCount++;
+    }
+    this.frameDirty = false;
+    this.stats.frameCount++;
+    return true;
+  }
+
+  /**
+   * Replaces the pixels of a buffer the current document references and uploads them now.
+   * The next `setDocument` call is authoritative again for every buffer it lists.
+   */
+  uploadBuffer(id: string, pixels: BufferPixels): void {
+    const textures = this.requireBuffers();
+    const spec = this.doc ? bufferSpecs(this.doc.layers, this.doc).get(id) : undefined;
+    if (!spec) throw new Error(`Buffer ${id} is not referenced by the current document`);
+    textures.set(id, spec, pixels);
+    this.stats.uploadCount++;
+    this.invalidateComposite();
+  }
+
+  /**
+   * Reads a buffer back from its GPU texture, in its own space: straight RGBA8 for pixel
+   * layers (colour under alpha 0 reads as 0), raw 8-bit values for masks.
+   */
+  readBuffer(id: string, rect?: Rect): BufferPixels {
+    this.requireState();
+    return this.requireBuffers().read(id, rect);
+  }
+
+  /** The document composite (or a document-space `rect` of it) as straight RGBA8. */
+  readComposite(rect?: Rect): Uint8ClampedArray {
+    const state = this.requireState();
+    if (!this.doc) throw new Error('No document is set');
+    return readColour(state.pool, this.documentComposite(), rect);
+  }
+
+  /**
+   * Composites an arbitrary flat layer list of the current document's canvas size (merge
+   * down, merge visible, flatten) and returns it as straight RGBA8, document-sized.
+   * `buffers` supplies pixels for buffers the renderer does not hold or holds in another
+   * version; everything else comes from the loaded textures.
+   */
+  compositeLayers(layers: readonly Layer[], buffers?: BufferMap): Uint8ClampedArray {
+    const state = this.requireState();
+    if (!this.doc) throw new Error('No document is set');
+    const textures = this.requireBuffers();
+    const canvas: CanvasSize = { width: this.doc.width, height: this.doc.height };
+    const extra = new BufferTextures(state.pool);
+    try {
+      if (buffers) {
+        const specs = bufferSpecs(layers, canvas);
+        for (const [id, spec] of specs) {
+          const pixels = buffers.get(id);
+          if (pixels !== undefined && textures.sourceOf(id) !== pixels) {
+            extra.set(id, spec, pixels);
+          }
+        }
+        this.stats.uploadCount += extra.uploads;
+      }
+      const result = this.runCompositor(state, layers, canvas, (id) =>
+        extra.has(id) ? extra.texture(id) : textures.texture(id),
+      );
+      try {
+        return readColour(state.pool, result);
+      } finally {
+        state.pool.release(result);
+      }
+    } finally {
+      extra.dispose();
+    }
+  }
+
+  /** Releases every GL resource and detaches from the canvas. */
+  dispose(): void {
+    this.releaseGl(true);
+    this.buffers = null;
+    this.doc = null;
+    this.sources = new Map();
+    this.viewport = null;
+  }
+
+  private documentComposite(): PooledTexture {
+    const state = this.requireState();
+    if (!this.composite) {
+      const doc = this.doc;
+      if (!doc) throw new Error('No document is set');
+      const textures = this.requireBuffers();
+      this.composite = this.runCompositor(state, doc.layers, doc, (id) => textures.texture(id));
+    }
+    return this.composite;
+  }
+
+  private runCompositor(
+    state: GlState,
+    layers: readonly Layer[],
+    canvas: CanvasSize,
+    lookup: (id: string) => PooledTexture | undefined,
+  ): PooledTexture {
+    const textures = this.requireBuffers();
+    const before = textures.uploads;
+    const result = state.compositor.composite(layers, canvas, lookup);
+    // Lazy re-uploads (after a context restore) happen inside the lookup.
+    this.stats.uploadCount += textures.uploads - before;
+    this.stats.compositeCount++;
+    return result;
+  }
+
+  private present(
+    state: GlState,
+    composite: PooledTexture,
+    doc: Document,
+    viewport: Viewport,
+    docToClip: Mat3,
+  ): void {
+    const { gl } = this.requireContext();
+    const { present } = state;
+    present.use();
+    gl.uniformMatrix3fv(present.uniform('u_docToClip'), false, docToClip);
+    gl.uniform2f(present.uniform('u_docSize'), doc.width, doc.height);
+    gl.uniform2i(present.uniform('u_docPixels'), doc.width, doc.height);
+    gl.uniform1f(present.uniform('u_canvasHeight'), Math.round(viewport.canvasHeight));
+    gl.uniform1f(
+      present.uniform('u_checkerSize'),
+      CHECKER_CELL_SCREEN_PX * viewport.devicePixelRatio,
+    );
+    gl.uniform3f(present.uniform('u_checkerLight'), ...grey(CHECKER_LIGHT));
+    gl.uniform3f(present.uniform('u_checkerDark'), ...grey(CHECKER_DARK));
+    gl.uniform1i(present.uniform('u_composite'), COMPOSITE_UNIT);
+    gl.activeTexture(gl.TEXTURE0 + COMPOSITE_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D, composite.texture);
+    gl.bindVertexArray(state.quad);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    this.stats.drawCount++;
+    gl.bindVertexArray(null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.useProgram(null);
+  }
+
+  private buildGl(caps: GlCapabilities): void {
+    const { gl } = this.requireContext();
+    const pool = new TexturePool(gl, caps, { forceRgba8: this.forceRgba8 });
+    const compositor = new GpuCompositor(gl, pool, () => this.stats.drawCount++);
+    const present = createProgram(gl, PRESENT_VERTEX_SHADER, PRESENT_FRAGMENT_SHADER);
+    const quad = gl.createVertexArray();
+    this.state = { pool, compositor, present, quad };
+    if (this.buffers) {
+      // Context restored: same sources, textures come back lazily.
+      this.buffers.rebind(pool);
+    } else {
+      // Fresh attach: upload whatever document was set before (or on another canvas).
+      this.buffers = new BufferTextures(pool);
+      if (this.doc) this.buffers.sync(bufferSpecs(this.doc.layers, this.doc), this.sources);
+      this.stats.uploadCount += this.buffers.uploads;
+    }
+    this.invalidateComposite();
+  }
+
+  /**
+   * Drops the per-context GL state. `destroy` deletes the GL objects (attach/dispose); after a
+   * context loss they are already gone and are only forgotten.
+   */
+  private releaseGl(destroy: boolean): void {
+    const state = this.state;
+    if (state) {
+      if (destroy && this.context && !this.context.isLost()) {
+        const { gl } = this.context;
+        this.buffers?.dispose();
+        this.buffers = null;
+        state.compositor.dispose();
+        state.present.dispose();
+        gl.deleteVertexArray(state.quad);
+        state.pool.dispose();
+      } else {
+        state.pool.invalidate();
+      }
+    }
+    this.state = null;
+    this.composite = null;
+    this.frameDirty = true;
+    if (destroy) {
+      // The document and its CPU sources are kept, so a later attach uploads them again.
+      this.context?.dispose();
+      this.context = null;
+    }
+  }
+
+  private requireContext(): GlContext {
+    if (!this.context) throw new Error('Renderer is not attached to a canvas');
+    return this.context;
+  }
+
+  private requireState(): GlState {
+    const state = this.state;
+    if (!state) throw new Error('Renderer has no live GL context (not attached or context lost)');
+    return state;
+  }
+
+  private requireBuffers(): BufferTextures {
+    this.requireState();
+    const buffers = this.buffers;
+    if (!buffers) throw new Error('Renderer is not attached to a canvas');
+    return buffers;
+  }
+
+  private invalidateComposite(): void {
+    if (this.composite && this.state) this.state.pool.release(this.composite);
+    this.composite = null;
+    this.frameDirty = true;
+  }
+}
+
+function grey(value: number): [number, number, number] {
+  const c = value / 255;
+  return [c, c, c];
+}
+
+function sameViewport(a: Viewport, b: Viewport): boolean {
+  return (
+    a.zoom === b.zoom &&
+    a.panX === b.panX &&
+    a.panY === b.panY &&
+    a.canvasWidth === b.canvasWidth &&
+    a.canvasHeight === b.canvasHeight &&
+    a.devicePixelRatio === b.devicePixelRatio
+  );
+}
