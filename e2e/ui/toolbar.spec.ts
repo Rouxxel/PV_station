@@ -45,6 +45,12 @@ test.describe('in the app', () => {
     await expect(toolButton(page, 'Hand').locator('svg')).toBeVisible();
   });
 
+  test('the eyedropper shows a monoline icon, not a letter', async ({ page }) => {
+    const eyedropper = toolbar(page).locator('button[data-tool="eyedropper"]');
+    await expect(eyedropper.locator('svg.toolbar__icon')).toBeVisible();
+    await expect(eyedropper.locator('.toolbar__letter')).toHaveCount(0);
+  });
+
   test('tool letters switch tools and the latch and options bar follow', async ({ page }) => {
     // The default tool (Move) is not registered yet: nothing is latched.
     expect(await latched(page)).toEqual([]);
