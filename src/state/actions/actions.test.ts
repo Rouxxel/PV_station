@@ -15,6 +15,7 @@ import {
   markClean,
   markDirty,
   newDocument,
+  newDocumentFromPixels,
   setFilePath,
 } from './documents';
 import { commit, redo, undo } from './history';
@@ -126,6 +127,44 @@ describe('newDocument', () => {
       RangeError,
     );
     expect(store.getState().documentOrder).toHaveLength(2);
+  });
+});
+
+describe('newDocumentFromPixels', () => {
+  it('opens decoded pixels as a clean single-layer document named after the file', () => {
+    const store = makeStore();
+    const pixels = new Uint8ClampedArray([1, 2, 3, 4, 5, 6, 7, 8]);
+    const id = newDocumentFromPixels(
+      { name: 'photo', width: 2, height: 1, ppi: 300, pixels },
+      store,
+    );
+    const { doc, dirty, filePath } = entry(store, id);
+    expect(store.getState().activeDocumentId).toBe(id);
+    expect([doc.name, doc.width, doc.height, doc.ppi]).toEqual(['photo', 2, 1, 300]);
+    expect([dirty, filePath]).toEqual([false, null]);
+    expect(doc.layers).toHaveLength(1);
+    const layer = doc.layers[0]!;
+    if (layer.kind !== 'pixel') throw new Error('expected a pixel layer');
+    expect([layer.name, layer.width, layer.height, doc.activeLayerId]).toEqual([
+      'photo',
+      2,
+      1,
+      layer.id,
+    ]);
+    expect(store.getState().bufferStore.get(layer.buffer)).toBe(pixels);
+  });
+
+  it('rejects mismatched pixels or sizes without changing state', () => {
+    const store = makeStore();
+    const pixels = new Uint8ClampedArray(4);
+    expect(() => newDocumentFromPixels({ name: 'a', width: 2, height: 1, pixels }, store)).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      newDocumentFromPixels({ name: 'a', width: 1, height: 1, ppi: 0, pixels }, store),
+    ).toThrow(RangeError);
+    expect(store.getState().documentOrder).toEqual([]);
+    expect(store.getState().bufferStore.size).toBe(0);
   });
 });
 
