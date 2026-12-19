@@ -2,14 +2,17 @@ import type { ReactNode } from 'react';
 import type { Document } from '../../core/document/types';
 import { MIN_ACTIVE_UNDO_STEPS } from '../../core/history/history';
 import { getAppStore, useAppStore } from '../../state/store';
+import { useViewport } from '../canvas/viewportState';
 import { Led } from '../ui/Led.tsx';
 import './StatusBar.css';
 
 /**
- * Zoom shown until the canvas viewport owns a zoom level. Replace with the viewport's zoom
- * selector once it exists; nothing else reads this constant.
+ * Zoom as a percentage with at most two decimals (presets like 1/12 are exact fractions):
+ * `1 / 12` -> `8.33`, `1` -> `100`, `0.125` -> `12.5`.
  */
-const PLACEHOLDER_ZOOM_PERCENT = 100;
+export function formatZoomPercent(zoom: number): string {
+  return String(Math.round(zoom * 10000) / 100);
+}
 
 /** Denominator of the HISTORY counter: the undo steps guaranteed for the active document. */
 const HISTORY_DISPLAY_MAX = MIN_ACTIVE_UNDO_STEPS;
@@ -94,6 +97,7 @@ export function StatusBar() {
   const entry = useAppStore((state) =>
     state.activeDocumentId === null ? null : (state.documents[state.activeDocumentId] ?? null),
   );
+  const viewport = useViewport(activeId);
   const gpu = probeGpu();
 
   const gpuCell = (
@@ -119,7 +123,7 @@ export function StatusBar() {
   return (
     <section className="slot grain statusbar" data-slot="status" aria-label="Status bar">
       <Cell cell="zoom">
-        <span className="num">{PLACEHOLDER_ZOOM_PERCENT}</span>
+        <span className="num">{formatZoomPercent(viewport?.zoom ?? 1)}</span>
         <Unit>%</Unit>
       </Cell>
       <Cell cell="size">

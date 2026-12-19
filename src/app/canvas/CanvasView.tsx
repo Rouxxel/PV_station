@@ -1,11 +1,459 @@
+// The document view: one WebGL canvas on the neutral pasteboard. CanvasView owns the Renderer,
+// keeps the canvas backing store at device-pixel resolution, routes pointer and wheel input to
+// the tools and draws on demand (at most once per animation frame, only when something changed).
+
+import { useEffect, useRef } from 'react';
+import {
+  createViewport,
+  panBy,
+  setCanvasSize,
+  zoomIn,
+  zoomOut,
+  type Viewport,
+} from '../../core/geometry/viewport';
+import { Renderer } from '../../render/renderer';
+import { commit } from '../../state/actions/history';
+import { getAppStore, useAppStore, type AppStore } from '../../state/store';
+import { tool as handTool } from '../../tools/hand';
+import { toToolPointers } from '../../tools/input';
+import { getTool, getToolOptions } from '../../tools/registry';
+import type { Tool, ToolContext } from '../../tools/types';
+import { isMacPlatform } from '../shortcuts';
+import {
+  getViewport,
+  openingViewport,
+  pruneViewports,
+  setViewport,
+  viewportStore,
+} from './viewportState';
+
+/** Dev-only probe for end-to-end tests: draw now (same task) and read the canvas back. */
+export interface CanvasViewProbe {
+  readonly canvas: HTMLCanvasElement;
+  /** Draws a pending frame synchronously; returns true when something was drawn. */
+  flush(): boolean;
+}
+
+declare global {
+  interface Window {
+    __pvCanvas?: CanvasViewProbe;
+  }
+}
+
+/** Wheel distance (px) that counts as one zoom step; a mouse notch is 100 px in Chromium. */
+const WHEEL_STEP_PX = 100;
+const LINE_PX = 16;
+
+function wheelPixels(delta: number, mode: number, pagePx: number): number {
+  if (mode === 1) return delta * LINE_PX;
+  if (mode === 2) return delta * pagePx;
+  return delta;
+}
+
+/** Keydowns with these targets may turn Space into the temporary Hand. */
+function spaceTargetAllowed(target: EventTarget | null, canvas: HTMLCanvasElement): boolean {
+  return target === canvas || target === document.body || target === document.documentElement;
+}
+
 /**
- * Placeholder for the canvas viewport. The pasteboard is a colour-critical zone:
- * flat neutral grey, no grain, no pattern, no accents.
+ * Backing-store size along one axis: the exact device-pixel box when the browser reports one
+ * that matches the ratio (emulated ratios may report CSS sizes there), else CSS size × ratio.
+ */
+function deviceSize(
+  css: number,
+  dpr: number,
+  entry: ResizeObserverEntry,
+  axis: 'inlineSize' | 'blockSize',
+): number {
+  const estimate = Math.round(css * dpr);
+  const exact = entry.devicePixelContentBoxSize?.[0]?.[axis];
+  return exact !== undefined && Math.abs(exact - estimate) <= 1 ? exact : estimate;
+}
+
+interface Gesture {
+  tool: Tool;
+  pointerId: number;
+}
+
+/** The non-React part of the view: renderer, sizing, input and frame scheduling. */
+class CanvasController {
+  private readonly renderer: Renderer | null;
+  private readonly cleanups: (() => void)[] = [];
+  private frame = 0;
+  private deviceWidth = 0;
+  private deviceHeight = 0;
+  private dpr = window.devicePixelRatio || 1;
+  private gesture: Gesture | null = null;
+  private spaceHeld = false;
+  private wheelAccumulator = 0;
+
+  constructor(
+    private readonly canvas: HTMLCanvasElement,
+    private readonly host: HTMLElement,
+    private readonly store: AppStore,
+  ) {
+    let renderer: Renderer | null = new Renderer();
+    try {
+      renderer.attach(canvas);
+    } catch (error) {
+      // No WebGL2: the view still pans and zooms, it just cannot draw (the status bar says so).
+      console.error(error);
+      renderer = null;
+    }
+    this.renderer = renderer;
+    this.observeSize();
+    this.watchDevicePixelRatio();
+    this.listen();
+    this.subscribe();
+    this.updateCursor();
+  }
+
+  dispose(): void {
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    for (const cleanup of this.cleanups.splice(0)) cleanup();
+    this.renderer?.dispose();
+  }
+
+  /** Draws now if anything changed. */
+  flush(): boolean {
+    if (this.frame) cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    return this.draw();
+  }
+
+  private requestFrame(): void {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.draw();
+    });
+  }
+
+  private draw(): boolean {
+    const renderer = this.renderer;
+    if (!renderer) return false;
+    const { doc, viewport } = this.active();
+    renderer.setDocument(doc, this.store.getState().bufferStore);
+    renderer.setViewport(viewport ?? this.blankViewport());
+    try {
+      return renderer.render();
+    } catch (error) {
+      console.error(error);
+      return false;
+    }
+  }
+
+  private blankViewport(): Viewport {
+    return createViewport({
+      canvasWidth: this.deviceWidth,
+      canvasHeight: this.deviceHeight,
+      devicePixelRatio: this.dpr,
+    });
+  }
+
+  private active() {
+    const state = this.store.getState();
+    const id = state.activeDocumentId;
+    const entry = id === null ? undefined : state.documents[id];
+    if (id === null || !entry) return { id: null, doc: null, viewport: undefined } as const;
+    return { id, doc: entry.doc, viewport: getViewport(id) } as const;
+  }
+
+  /**
+   * Brings the active document's viewport in line with the canvas: opens it fitted on first
+   * show, otherwise adopts the current canvas size (keeping the view centre) and pixel ratio.
+   */
+  private syncViewport(): void {
+    const { id, doc, viewport } = this.active();
+    if (id === null || this.deviceWidth === 0 || this.deviceHeight === 0) return;
+    const { deviceWidth: width, deviceHeight: height, dpr } = this;
+    if (!viewport) {
+      const base = createViewport({
+        canvasWidth: width,
+        canvasHeight: height,
+        devicePixelRatio: dpr,
+      });
+      setViewport(id, openingViewport(base, doc));
+      return;
+    }
+    let next = viewport;
+    if (next.devicePixelRatio !== dpr) {
+      const ratio = dpr / next.devicePixelRatio;
+      next = createViewport({
+        zoom: next.zoom,
+        panX: next.panX * ratio,
+        panY: next.panY * ratio,
+        canvasWidth: next.canvasWidth * ratio,
+        canvasHeight: next.canvasHeight * ratio,
+        devicePixelRatio: dpr,
+      });
+    }
+    if (next.canvasWidth !== width || next.canvasHeight !== height) {
+      next = setCanvasSize(next, width, height);
+    }
+    if (next !== viewport) setViewport(id, next);
+  }
+
+  private observeSize(): void {
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      this.dpr = window.devicePixelRatio || 1;
+      this.deviceWidth = deviceSize(entry.contentRect.width, this.dpr, entry, 'inlineSize');
+      this.deviceHeight = deviceSize(entry.contentRect.height, this.dpr, entry, 'blockSize');
+      this.syncViewport();
+      this.requestFrame();
+    });
+    try {
+      observer.observe(this.canvas, { box: 'device-pixel-content-box' });
+    } catch {
+      observer.observe(this.canvas);
+    }
+    this.cleanups.push(() => observer.disconnect());
+  }
+
+  /** Re-arms a `resolution` media query for the current ratio; it fires when the ratio changes. */
+  private watchDevicePixelRatio(): void {
+    let query: MediaQueryList | null = null;
+    const onChange = () => {
+      arm();
+      this.dpr = window.devicePixelRatio || 1;
+      this.syncViewport();
+      this.requestFrame();
+    };
+    const arm = () => {
+      query?.removeEventListener('change', onChange);
+      query = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      query.addEventListener('change', onChange);
+    };
+    arm();
+    this.cleanups.push(() => query?.removeEventListener('change', onChange));
+  }
+
+  private subscribe(): void {
+    this.cleanups.push(
+      this.store.subscribe((state, previous) => {
+        if (state.documents !== previous.documents) pruneViewports(Object.keys(state.documents));
+        if (state.activeDocumentId !== previous.activeDocumentId) this.syncViewport();
+        const id = state.activeDocumentId;
+        if (
+          id !== previous.activeDocumentId ||
+          (id !== null && state.documents[id] !== previous.documents[id]) ||
+          state.bufferStore !== previous.bufferStore
+        ) {
+          this.requestFrame();
+        }
+        if (
+          state.activeToolId !== previous.activeToolId ||
+          state.activeDocumentId !== previous.activeDocumentId
+        ) {
+          this.updateCursor();
+        }
+      }),
+      viewportStore.subscribe((state, previous) => {
+        const id = this.store.getState().activeDocumentId;
+        if (id !== null && state.viewports[id] !== previous.viewports[id]) this.requestFrame();
+      }),
+    );
+  }
+
+  private updateCursor(): void {
+    let cursor = 'default';
+    if (this.active().doc) {
+      if (this.gesture?.tool === handTool) cursor = 'grabbing';
+      else if (this.spaceHeld) cursor = 'grab';
+      else cursor = getTool(this.store.getState().activeToolId)?.cursor ?? 'default';
+    }
+    this.canvas.style.cursor = cursor;
+  }
+
+  private toolContext(tool: Tool): ToolContext | null {
+    const { id, doc, viewport } = this.active();
+    if (id === null || !viewport) return null;
+    const state = this.store.getState();
+    return {
+      doc,
+      viewport,
+      view: {
+        get viewport() {
+          return getViewport(id) ?? viewport;
+        },
+        setViewport: (next) => setViewport(id, next),
+      },
+      renderer: this.renderer ?? {},
+      colors: state.colors,
+      options: getToolOptions(tool.id, this.store),
+      actions: { store: this.store, commit: (command) => commit(command, this.store) },
+    };
+  }
+
+  private on<K extends keyof HTMLElementEventMap>(
+    target: HTMLElement,
+    type: K,
+    listener: (event: HTMLElementEventMap[K]) => void,
+    options?: AddEventListenerOptions,
+  ): void {
+    target.addEventListener(type, listener, options);
+    this.cleanups.push(() => target.removeEventListener(type, listener, options));
+  }
+
+  private onWindow<K extends keyof WindowEventMap>(
+    type: K,
+    listener: (event: WindowEventMap[K]) => void,
+  ): void {
+    window.addEventListener(type, listener);
+    this.cleanups.push(() => window.removeEventListener(type, listener));
+  }
+
+  private listen(): void {
+    this.on(this.canvas, 'pointerdown', (event) => this.pointerDown(event));
+    this.on(this.canvas, 'pointermove', (event) => this.pointerMove(event));
+    this.on(this.canvas, 'pointerup', (event) => this.pointerUp(event));
+    this.on(this.canvas, 'pointercancel', (event) => this.pointerUp(event));
+    // Native and non-passive so Ctrl+wheel can cancel the browser's page zoom.
+    this.on(this.host, 'wheel', (event) => this.wheel(event), { passive: false });
+    this.onWindow('keydown', (event) => {
+      if (event.code !== 'Space' && event.key !== ' ') return;
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      if (!spaceTargetAllowed(event.target, this.canvas)) return;
+      if (this.store.getState().dialog !== null) return;
+      event.preventDefault();
+      if (!this.spaceHeld) {
+        this.spaceHeld = true;
+        this.updateCursor();
+      }
+    });
+    this.onWindow('keyup', (event) => {
+      if (event.code !== 'Space' && event.key !== ' ') return;
+      this.releaseSpace();
+    });
+    this.onWindow('blur', () => this.releaseSpace());
+  }
+
+  private releaseSpace(): void {
+    if (!this.spaceHeld) return;
+    this.spaceHeld = false;
+    this.updateCursor();
+  }
+
+  private pointerDown(event: PointerEvent): void {
+    if (this.gesture) return;
+    const temporaryHand = this.spaceHeld || event.button === 1;
+    if (!temporaryHand && event.button !== 0) return;
+    const tool = temporaryHand ? handTool : getTool(this.store.getState().activeToolId);
+    if (!tool) return;
+    const ctx = this.toolContext(tool);
+    if (!ctx) return;
+    event.preventDefault();
+    this.canvas.focus({ preventScroll: true });
+    this.canvas.setPointerCapture(event.pointerId);
+    this.gesture = { tool, pointerId: event.pointerId };
+    const pointers = toToolPointers(event, ctx.viewport, this.canvas.getBoundingClientRect());
+    const pointer = pointers[pointers.length - 1];
+    if (pointer) tool.onPointerDown?.(pointer, ctx);
+    this.updateCursor();
+  }
+
+  private pointerMove(event: PointerEvent): void {
+    const gesture = this.gesture;
+    if (gesture && gesture.pointerId !== event.pointerId) return;
+    // Without a gesture the active tool sees hover moves (buttons = 0).
+    const tool =
+      gesture?.tool ?? (this.spaceHeld ? null : getTool(this.store.getState().activeToolId));
+    if (!tool?.onPointerMove) return;
+    const ctx = this.toolContext(tool);
+    if (!ctx) return;
+    const rect = this.canvas.getBoundingClientRect();
+    for (const pointer of toToolPointers(event, ctx.viewport, rect)) {
+      tool.onPointerMove(pointer, ctx);
+    }
+  }
+
+  private pointerUp(event: PointerEvent): void {
+    const gesture = this.gesture;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    this.gesture = null;
+    if (this.canvas.hasPointerCapture(event.pointerId)) {
+      this.canvas.releasePointerCapture(event.pointerId);
+    }
+    const ctx = this.toolContext(gesture.tool);
+    if (ctx) {
+      const pointers = toToolPointers(event, ctx.viewport, this.canvas.getBoundingClientRect());
+      const pointer = pointers[pointers.length - 1];
+      if (pointer) gesture.tool.onPointerUp?.(pointer, ctx);
+    }
+    this.updateCursor();
+  }
+
+  private wheel(event: WheelEvent): void {
+    event.preventDefault();
+    const { id, viewport } = this.active();
+    if (id === null || !viewport) return;
+    const pagePx = this.canvas.clientHeight;
+    const dx = wheelPixels(event.deltaX, event.deltaMode, pagePx);
+    const dy = wheelPixels(event.deltaY, event.deltaMode, pagePx);
+    const zoomModifier = isMacPlatform() ? event.metaKey : event.ctrlKey;
+    if (zoomModifier) {
+      // Accumulate small (touchpad) deltas; one preset step per notch.
+      if (Math.sign(dy) !== Math.sign(this.wheelAccumulator)) this.wheelAccumulator = 0;
+      this.wheelAccumulator += dy;
+      if (Math.abs(this.wheelAccumulator) < WHEEL_STEP_PX / 2) return;
+      const steps = Math.max(1, Math.round(Math.abs(this.wheelAccumulator) / WHEEL_STEP_PX));
+      const zoomOutward = this.wheelAccumulator > 0;
+      this.wheelAccumulator = 0;
+      const rect = this.canvas.getBoundingClientRect();
+      const at = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      let next = viewport;
+      for (let i = 0; i < steps; i++) next = zoomOutward ? zoomOut(next, at) : zoomIn(next, at);
+      setViewport(id, next);
+      return;
+    }
+    // Shift turns the wheel horizontal (some platforms already report it in deltaX).
+    const horizontal = event.shiftKey ? dx || dy : dx;
+    const vertical = event.shiftKey ? 0 : dy;
+    if (horizontal === 0 && vertical === 0) return;
+    setViewport(id, panBy(viewport, -horizontal, -vertical));
+  }
+}
+
+const CANVAS_STYLE = {
+  position: 'absolute',
+  inset: 0,
+  width: '100%',
+  height: '100%',
+  display: 'block',
+  outline: 'none',
+  touchAction: 'none',
+} as const;
+
+/**
+ * The canvas slot. The pasteboard is a colour-critical zone: flat neutral grey, no grain, no
+ * pattern, no accents; outside the document the canvas is transparent so it shows through.
  */
 export function CanvasView() {
+  const hostRef = useRef<HTMLElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const hasDocument = useAppStore((state) => state.activeDocumentId !== null);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    const canvas = canvasRef.current;
+    if (!host || !canvas) return;
+    const controller = new CanvasController(canvas, host, getAppStore());
+    if (import.meta.env.DEV) {
+      window.__pvCanvas = { canvas, flush: () => controller.flush() };
+    }
+    return () => {
+      controller.dispose();
+      if (import.meta.env.DEV && window.__pvCanvas?.canvas === canvas) delete window.__pvCanvas;
+    };
+  }, []);
+
   return (
-    <section className="pasteboard" data-slot="canvas" aria-label="Canvas">
-      <span className="caption">CANVAS</span>
+    <section ref={hostRef} className="pasteboard" data-slot="canvas" aria-label="Canvas">
+      {hasDocument ? null : <span className="caption">CANVAS</span>}
+      <canvas ref={canvasRef} data-slot="canvas-surface" tabIndex={-1} style={CANVAS_STYLE} />
     </section>
   );
 }
