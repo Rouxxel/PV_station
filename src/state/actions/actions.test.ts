@@ -12,10 +12,13 @@ import {
 import {
   activateDocument,
   closeDocument,
+  findDocumentByPath,
   markClean,
   markDirty,
+  markSaved,
   newDocument,
   newDocumentFromPixels,
+  openLoadedDocument,
   setFilePath,
 } from './documents';
 import { commit, redo, undo } from './history';
@@ -323,6 +326,71 @@ describe('dirty flag and file path', () => {
     markClean(id, store);
     markDirty('missing', store);
     expect(store.getState()).toBe(before);
+  });
+});
+
+describe('opening loaded projects and saving', () => {
+  function loaded(store: AppStore) {
+    const base = entry(store, newDocument({ width: 2, height: 1, background: 'white' }, store)).doc;
+    const layer = base.layers[0]!;
+    const doc: Document = {
+      ...base,
+      layers: [{ ...layer, mask: { buffer: 'mask-1', enabled: true } }],
+    };
+    const pixelBuffer = layer.kind === 'pixel' ? layer.buffer : '';
+    return { doc, pixelBuffer };
+  }
+
+  it('opens a clean document with its path and buffers, renaming ids only on collision', () => {
+    const store = makeStore();
+    const { doc, pixelBuffer } = loaded(store);
+    const pixels = new Uint8ClampedArray(8).fill(7);
+    const mask = Uint8Array.from([1, 2]);
+    const id = openLoadedDocument(
+      {
+        doc,
+        buffers: new Map<string, Uint8ClampedArray | Uint8Array>([
+          [pixelBuffer, pixels],
+          ['mask-1', mask],
+        ]),
+        name: 'Project',
+        filePath: '/p/project.pvs',
+      },
+      store,
+    );
+    // The document id and its pixel buffer were taken by the document `loaded` created.
+    expect(id).not.toBe(doc.id);
+    const opened = entry(store, id);
+    expect(opened).toMatchObject({ dirty: false, filePath: '/p/project.pvs' });
+    expect(opened.doc.name).toBe('Project');
+    expect(store.getState().activeDocumentId).toBe(id);
+    const layer = opened.doc.layers[0]!;
+    expect(layer.kind === 'pixel' && layer.buffer).not.toBe(pixelBuffer);
+    expect(layer.mask?.buffer).toBe('mask-1');
+    const { bufferStore } = store.getState();
+    expect(layer.kind === 'pixel' && bufferStore.get(layer.buffer)).toBe(pixels);
+    expect(bufferStore.get('mask-1')).toBe(mask);
+    expect(findDocumentByPath('/p/project.pvs', (a, b) => a === b, store)).toBe(id);
+    expect(findDocumentByPath('/p/other.pvs', (a, b) => a === b, store)).toBeNull();
+  });
+
+  it('marks a saved document clean with its new path and name', () => {
+    const store = makeStore();
+    const id = newDocument({ width: 1, height: 1, background: 'white' }, store);
+    markDirty(id, store);
+    const saved = entry(store, id).doc;
+    markSaved(id, saved, '/p/new.pvs', 'new', store);
+    expect(entry(store, id)).toMatchObject({ dirty: false, filePath: '/p/new.pvs' });
+    expect(entry(store, id).doc.name).toBe('new');
+  });
+
+  it('keeps the document dirty when it changed while saving', () => {
+    const store = makeStore();
+    const id = newDocument({ width: 1, height: 1, background: 'white' }, store);
+    const saved = entry(store, id).doc;
+    commit(renameActiveLayer('changed'), store);
+    markSaved(id, saved, '/p/new.pvs', 'new', store);
+    expect(entry(store, id)).toMatchObject({ dirty: true, filePath: '/p/new.pvs' });
   });
 });
 

@@ -8,8 +8,20 @@ import {
   pixelLayer,
   solidRgba,
 } from '../test/fixtures/compositing/builders';
+import { ProjectFormatError } from '../core/project/format';
 import {
+  chooseFileToOpen,
   defaultExportName,
+  defaultProjectName,
+  downscaleRgba,
+  isProjectPath,
+  OPEN_FILE_FILTERS,
+  openProject,
+  projectThumbnail,
+  samePath,
+  saveProject,
+  saveProjectAs,
+  withProjectExtension,
   encodeDocument,
   exportImage,
   failureReason,
@@ -222,5 +234,158 @@ describe('exportImage', () => {
       },
     );
     expect(result).toMatchObject({ status: 'failed', title: 'CANNOT EXPORT "grouped.png"' });
+  });
+});
+
+/** Two pixel layers (one with a mask, non-default opacity and blend) on a 3×2 document. */
+function layeredDocument() {
+  const doc = {
+    ...documentOf(3, 2, [
+      pixelLayer('base', { width: 3, height: 2 }),
+      pixelLayer('top', {
+        width: 2,
+        height: 1,
+        offsetX: 1,
+        offsetY: 1,
+        opacity: 0.5,
+        blendMode: 'multiply',
+        mask: { buffer: 'top-mask', enabled: true },
+      }),
+    ]),
+    name: 'Layers',
+    activeLayerId: 'top',
+    selectedLayerIds: ['top'],
+    guides: [{ id: 'g1', axis: 'y' as const, position: 1 }],
+  };
+  const buffers = buffersOf({
+    'base-pixels': solidRgba(3, 2, [10, 20, 30, 255]),
+    'top-pixels': new Uint8ClampedArray([200, 100, 0, 1, 0, 50, 250, 128]),
+    'top-mask': Uint8Array.from([0, 1, 127, 128, 254, 255]),
+  });
+  return { doc, buffers };
+}
+
+describe('project paths', () => {
+  it('recognises project files and adds the extension', () => {
+    expect(isProjectPath('C:\\work\\a.PVS')).toBe(true);
+    expect(isProjectPath('/x/a.png')).toBe(false);
+    expect(withProjectExtension('/x/a')).toBe('/x/a.pvs');
+    expect(withProjectExtension('/x/a.pvs')).toBe('/x/a.pvs');
+    expect(defaultProjectName('a/b: c')).toBe('a-b- c.pvs');
+  });
+
+  it('compares Windows paths without case and separators, POSIX paths exactly', () => {
+    expect(samePath('C:\\Work\\A.pvs', 'c:/work/a.pvs')).toBe(true);
+    expect(samePath('/virtual/a.pvs', '/virtual/A.pvs')).toBe(false);
+    expect(samePath('/virtual/a.pvs', '/virtual/a.pvs')).toBe(true);
+  });
+});
+
+describe('chooseFileToOpen', () => {
+  it('offers images and projects together first', async () => {
+    const requests = answer('/virtual/a.pvs');
+    expect(await chooseFileToOpen()).toEqual({ status: 'chosen', path: '/virtual/a.pvs' });
+    expect(requests[0]?.filters).toEqual([...OPEN_FILE_FILTERS]);
+    expect(OPEN_FILE_FILTERS[0]?.extensions).toEqual(['png', 'jpg', 'jpeg', 'webp', 'pvs']);
+    answer(null);
+    expect(await chooseFileToOpen()).toEqual({ status: 'cancelled' });
+  });
+});
+
+describe('thumbnails', () => {
+  it('box-filters to the longest side, weighting colour by alpha', () => {
+    const pixels = new Uint8ClampedArray([
+      255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0,
+    ]);
+    const small = downscaleRgba(pixels, 4, 1, 2);
+    expect(small.width).toBe(2);
+    expect(small.height).toBe(1);
+    expect(Array.from(small.pixels)).toEqual([255, 0, 0, 128, 0, 255, 0, 128]);
+    expect(downscaleRgba(pixels, 4, 1, 256).width).toBe(4);
+  });
+
+  it('is skipped for documents the CPU compositor cannot handle yet', () => {
+    const doc = documentOf(2, 2, [groupLayer('g')]);
+    expect(projectThumbnail(doc, buffersOf({}))).toBeUndefined();
+    const big = documentOf(600, 300, [pixelLayer('l', { width: 600, height: 300 })]);
+    const thumb = projectThumbnail(
+      big,
+      buffersOf({ 'l-pixels': solidRgba(600, 300, [1, 2, 3, 255]) }),
+    );
+    expect(thumb).toMatchObject({ width: 256, height: 128 });
+  });
+});
+
+describe('saveProject / openProject', () => {
+  it('round-trips the layer tree and every buffer exactly under the file name', async () => {
+    const { doc, buffers } = layeredDocument();
+    const requests = answer('/virtual/out/Saved');
+    const saved = await saveProject(doc, buffers, null);
+    expect(saved).toEqual({
+      status: 'saved',
+      saved: { path: '/virtual/out/Saved.pvs', name: 'Saved' },
+    });
+    expect(requests[0]).toMatchObject({
+      kind: 'save',
+      defaultPath: 'Layers.pvs',
+      filters: [{ name: 'PV Station project', extensions: ['pvs'] }],
+    });
+
+    const opened = await openProject('/virtual/out/Saved.pvs');
+    if (opened.status !== 'opened') throw new Error(opened.reason);
+    const { project } = opened.opened;
+    expect(opened.opened.name).toBe('Saved');
+    expect(project.doc).toEqual({ ...doc, name: 'Saved', selection: null });
+    expect(project.thumbnail).toMatchObject({ width: 3, height: 2 });
+    for (const [id, pixels] of buffers) {
+      expect(Array.from(project.buffers.get(id) ?? [])).toEqual(Array.from(pixels));
+    }
+  });
+
+  it('writes over a project path without asking, and asks for image paths', async () => {
+    const { doc, buffers } = layeredDocument();
+    const requests = answer('/virtual/b.pvs');
+    expect((await saveProject(doc, buffers, '/virtual/a.pvs')).status).toBe('saved');
+    expect(requests).toHaveLength(0);
+    await readFile('/virtual/a.pvs');
+    expect((await saveProject(doc, buffers, '/virtual/photo.png')).status).toBe('saved');
+    expect(requests).toHaveLength(1);
+    await readFile('/virtual/b.pvs');
+    answer(null);
+    expect(await saveProjectAs(doc, buffers)).toEqual({ status: 'cancelled' });
+  });
+
+  it('saves documents without a CPU composite, with no thumbnail', async () => {
+    const doc = documentOf(2, 2, [groupLayer('g', [pixelLayer('p', { width: 2, height: 2 })])]);
+    const buffers = buffersOf({ 'p-pixels': solidRgba(2, 2, [9, 9, 9, 255]) });
+    expect((await saveProject(doc, buffers, '/virtual/g.pvs')).status).toBe('saved');
+    const opened = await openProject('/virtual/g.pvs');
+    if (opened.status !== 'opened') throw new Error(opened.reason);
+    expect(opened.opened.project.thumbnail).toBeUndefined();
+  });
+
+  it('reports write and format failures with the file name and a fixed reason', async () => {
+    const { doc } = layeredDocument();
+    const missing = await saveProject(doc, buffersOf({}), '/virtual/x.pvs');
+    expect(missing).toMatchObject({ status: 'failed', title: 'CANNOT SAVE "x.pvs"' });
+    expect(failureReason('save', new NativeError('io-error'))).toBe(
+      'The file could not be written.',
+    );
+
+    await writeFileAtomic('/virtual/bad.pvs', new Uint8Array([1, 2, 3]));
+    expect(await openProject('/virtual/bad.pvs')).toEqual({
+      status: 'failed',
+      title: 'CANNOT OPEN "bad.pvs"',
+      reason: 'FILE IS DAMAGED: it is not a readable PV Station project.',
+    });
+    expect(failureReason('open', new ProjectFormatError('UNSUPPORTED_VERSION', 'x'))).toMatch(
+      /^NEWER FILE VERSION/,
+    );
+    expect(failureReason('open', new ProjectFormatError('MISSING_BUFFER', 'x'))).toMatch(
+      /^MISSING LAYER DATA/,
+    );
+    expect(await openProject('/virtual/none.pvs')).toMatchObject({
+      reason: 'The file was not found.',
+    });
   });
 });
