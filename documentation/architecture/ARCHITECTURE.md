@@ -98,7 +98,8 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │       ├── selection.ts  move.ts  fill.ts  transform.ts  guides.ts  adjustments.ts  groups.ts  clipping.ts
 │   ├── io/
 │   │   ├── native.ts            # ONLY place that calls Tauri invoke/dialog; browser fallback for tests
-│   │   ├── imageCodec.ts        # PNG/JPEG/WebP decode/encode via createImageBitmap/OffscreenCanvas
+│   │   ├── imageCodec.ts        # PNG/JPEG/WebP decode (createImageBitmap + WebGL2 readback, byte-exact); own lossless PNG encoder; JPEG via canvas
+│   │   ├── pngCodecAdapter.ts   # PngCodec for .pvs: RGBA layers + 8-bit grey masks, Node-safe decode of simple PNGs
 │   │   ├── ppiMetadata.ts       # writes PPI into PNG pHYs / JPEG JFIF density
 │   │   ├── fileActions.ts       # open/place/save/export flows
 │   │   └── autosave.ts          # 2-min recovery copies in app data dir, recovery index, restore flow
@@ -156,7 +157,7 @@ Allowed dependency direction: `app -> state -> core`, `app -> render -> core`, `
 - **Self-registering modules (to keep features independent):** tools (`src/tools/*.ts`), menu items (`src/app/menu/items/*.ts`), dialogs (`src/app/dialogs/*Dialog.tsx`), overlay passes (`src/render/passes/*.pass.ts`) and test-harness modules (`src/test/harness/*.ts`) are collected with Vite `import.meta.glob` by their aggregator (`registry.ts`, `menuModel.ts`, `DialogHost.tsx`, `renderer.ts`, `harness.html`). Adding a feature adds files; it never edits an aggregator. Shortcuts are declared on the tool or menu item that owns them and collected into the single table by `shortcuts.ts`.
 - **IO (`src/io`):** native dialogs and bytes via Tauri; image codecs in the webview; `fileActions` orchestrates open/place/save/export and error dialogs; `autosave.ts` writes `.pvs` recovery copies every 120 s per dirty document to `<appDataDir>/recovery/<docId>.pvs` plus `recovery/index.json` (doc name, original path, timestamp), deletes them on save or clean close, and drives the Recovery dialog at startup.
 - **UI (`src/app`):** layout, panels, dialogs, menus, shortcuts. Styling: `theme.css` holds only design tokens, base element rules and shared utilities; component styles live in a CSS file next to the component (e.g. `ui/ui.css`, `status/StatusBar.css`) and use tokens only. Menu items are data (`menuModel.ts`: id, label, shortcut id, enabled(state), run(actions)). Every keyboard shortcut lives in `shortcuts.ts` (`{ id, keys, context: 'global' | 'canvas' | 'dialog' | 'text-input' }`); a unit test fails on duplicate keys within one context. The canvas element's backing store is sized to CSS size × `devicePixelRatio` and re-sized on DPR changes.
-- **Rust shell (`src-tauri`):** `tauri-plugin-dialog` for open/save pickers; custom commands `read_file`, `write_file_atomic` (create missing parent folders, write to `<path>.tmp`, fsync, rename), `remove_file` and `list_dir`; the frontend resolves the recovery folder with `appDataDir()` from `@tauri-apps/api/path`. No network plugins; the CSP allows no remote origins.
+- **Rust shell (`src-tauri`):** `tauri-plugin-dialog` for open/save pickers; custom commands `read_file`, `write_file_atomic` (create missing parent folders, write a unique temp file next to the target, fsync, rename), `remove_file` and `list_dir`; the frontend resolves the recovery folder with `appDataDir()` from `@tauri-apps/api/path`. No network plugins; the CSP allows no remote origins.
 
 ## 3. Data Models & API Contracts
 ```ts
@@ -254,12 +255,14 @@ Loading validates the manifest (`validate.ts`) before touching state: a `version
 
 **Rust commands (`src-tauri/src/commands/files.rs`):**
 ```rust
-#[tauri::command] async fn read_file(path: String) -> Result<Vec<u8>, String>;
-#[tauri::command] async fn write_file_atomic(path: String, bytes: Vec<u8>) -> Result<(), String>;
-#[tauri::command] async fn remove_file(path: String) -> Result<(), String>;          // recovery cleanup
-#[tauri::command] async fn list_dir(path: String) -> Result<Vec<String>, String>;    // recovery folder scan
+#[tauri::command] async fn read_file(path: String) -> Result<tauri::ipc::Response, String>;   // raw bytes
+#[tauri::command] async fn write_file_atomic(request: tauri::ipc::Request<'_>) -> Result<(), String>;
+//   body = raw bytes, header `x-path` = encodeURIComponent(path); creates missing parent folders,
+//   writes `<name>.tmp-<16 hex>` in the same folder, fsync, rename over the destination
+#[tauri::command] async fn remove_file(path: String) -> Result<(), String>;
+#[tauri::command] async fn list_dir(path: String) -> Result<Vec<String>, String>;   // regular-file names, sorted
 ```
-Errors are fixed labels (`not-found`, `permission-denied`, `io-error`), never raw OS strings. Bytes cross the IPC boundary as raw binary, not JSON number arrays: `read_file` returns `tauri::ipc::Response`, and `write_file_atomic` receives the bytes as a raw `tauri::ipc::Request` body with the path in a header. The signatures above show intent; the scaffold issue fixes the exact Tauri 2 types.
+Errors are fixed labels (`not-found`, `permission-denied`, `io-error`, and `bad-request` for a missing or malformed `x-path` header / non-raw body), never paths or raw OS strings. Only `src/io/native.ts` calls these commands; outside Tauri it uses an in-memory file system with the same semantics (used by e2e).
 
 **Tool contract (`src/tools/types.ts`):** `ToolContext = { doc; viewport; view: { viewport; setViewport }; renderer; actions: { store; commit(command) }; colors; options }`; `onActivate/onDeactivate` receive a smaller `ToolActivationContext` (document may be null); pointer events carry document-space coordinates, buttons, modifiers and pressure (default 1).
 
