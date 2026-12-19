@@ -12,6 +12,10 @@ import './toolbar.css';
 const ICONS: Record<string, ReactNode> = {
   hand: <path d="M5.5 10.5V4M8 8V2.5M10.5 8V3.5M13 5.5V10.5L11 14.5H6.5L3 10.5L4 9.5L5.5 10.5" />,
   zoom: <path d="M6.5 2A4.5 4.5 0 1 1 6.5 11A4.5 4.5 0 1 1 6.5 2ZM10 10L14.5 14.5" />,
+  brush: (
+    <path d="M14 2L7.5 8.5M7.5 8.5L9.5 10.5M7.5 8.5C5.5 8.5 4.5 9.5 4.5 11.5C4.5 13 3.5 14 2 14C5 14.5 9 14 9.5 10.5" />
+  ),
+  eraser: <path d="M9.5 2.5L14 7L7.5 13.5H4.5L2 11L9.5 2.5ZM5.5 6.5L10 11M7.5 13.5H14.5" />,
 };
 
 function ToolIcon({ tool }: { tool: Tool }) {

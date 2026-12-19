@@ -87,11 +87,13 @@ describe('findConflicts', () => {
 describe('registerShortcutSource', () => {
   it('adds bindings until unregistered', () => {
     const remove = registerShortcutSource(() => [
-      { id: 'tool.brush', keys: 'b', context: 'canvas', run: () => {} },
+      { id: 'test.fake-source', keys: 'b', context: 'canvas', run: () => {} },
     ]);
-    expect(collectShortcuts().some((b) => b.id === 'tool.brush' && b.keys === 'B')).toBe(true);
+    expect(collectShortcuts().some((b) => b.id === 'test.fake-source' && b.keys === 'B')).toBe(
+      true,
+    );
     remove();
-    expect(collectShortcuts().some((b) => b.id === 'tool.brush')).toBe(false);
+    expect(collectShortcuts().some((b) => b.id === 'test.fake-source')).toBe(false);
   });
 });
 

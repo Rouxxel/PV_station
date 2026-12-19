@@ -8,9 +8,16 @@
 //
 // Overlay passes self-register: every `./passes/*.pass.ts` module exporting `pass` is collected
 // here (adding a pass adds a file; this aggregator never changes).
+//
+// Stroke sessions (brush/eraser): `beginStroke` starts a BrushEngine stroke on a loaded layer or
+// mask buffer, `addStrokeDabs` stamps dabs and the next frame composites the in-progress result
+// in place of that buffer, `endStroke` reads the changed rectangle back (straight RGBA8 or raw
+// mask bytes) for the caller to commit. The buffer's own texture is never written.
 
-import type { Document, Layer, Rect } from '../core/document/types.ts';
+import type { Dab } from '../core/brush/dabs.ts';
+import type { BufferId, Document, Layer, Rect } from '../core/document/types.ts';
 import { docToClipMatrix, type Mat3, type Viewport } from '../core/geometry/viewport.ts';
+import { BrushEngine, type StrokeParams } from './brushEngine.ts';
 import { GpuCompositor } from './compositor.ts';
 import { createGlContext, type GlCapabilities, type GlContext } from './gl/context.ts';
 import { createProgram, type Program } from './gl/program.ts';
@@ -81,10 +88,18 @@ function sortPasses(passes: readonly OverlayPass[]): OverlayPass[] {
   return [...passes].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
 }
 
+/** The changed pixels of a finished stroke, in the buffer's own space. */
+export interface StrokeReadback {
+  rect: Rect;
+  /** Straight RGBA8 for pixel layers, raw 8-bit values for masks; `rect`-sized. */
+  pixels: BufferPixels;
+}
+
 /** Per-context GL objects; rebuilt on attach and after a context restore. */
 interface GlState {
   readonly pool: TexturePool;
   readonly compositor: GpuCompositor;
+  readonly brush: BrushEngine;
   readonly present: Program;
   readonly quad: WebGLVertexArrayObject;
 }
@@ -108,6 +123,8 @@ export class Renderer {
   /** Cached document composite; null when it must be recomputed. */
   private composite: PooledTexture | null = null;
   private frameDirty = true;
+  /** The stroke session in progress: its buffer and the CPU array the target came from. */
+  private stroke: { bufferId: BufferId; source: BufferPixels | undefined } | null = null;
 
   constructor(options: RendererOptions = {}) {
     this.forceRgba8 = options.forceRgba8 ?? false;
@@ -145,6 +162,7 @@ export class Renderer {
       const before = this.buffers.uploads;
       changed = this.buffers.sync(doc ? bufferSpecs(doc.layers, doc) : new Map(), buffers);
       this.stats.uploadCount += this.buffers.uploads - before;
+      this.dropStaleStroke();
     }
     this.sources = buffers;
     if (doc !== this.doc || changed) {
@@ -213,6 +231,68 @@ export class Renderer {
     if (!spec) throw new Error(`Buffer ${id} is not referenced by the current document`);
     textures.set(id, spec, pixels);
     this.stats.uploadCount++;
+    this.dropStaleStroke();
+    this.invalidateComposite();
+  }
+
+  /** True while a stroke session is open. */
+  get stroking(): boolean {
+    return this.stroke !== null;
+  }
+
+  /**
+   * Opens a stroke session on a buffer of the current document (pixel layer or mask). Dab
+   * coordinates are that buffer's pixels. Returns false when there is no live GL context or the
+   * buffer is not loaded. An open session is cancelled first.
+   */
+  beginStroke(bufferId: BufferId, params: StrokeParams): boolean {
+    this.cancelStroke();
+    const state = this.state;
+    const buffers = this.buffers;
+    if (!state || !buffers || this.context?.isLost() !== false) return false;
+    const target = buffers.texture(bufferId);
+    if (!target) return false;
+    state.brush.beginStroke(target, params);
+    this.stroke = { bufferId, source: buffers.sourceOf(bufferId) };
+    return true;
+  }
+
+  /** Stamps dabs into the open session; the next `render()` shows them. */
+  addStrokeDabs(dabs: readonly Dab[]): void {
+    const state = this.state;
+    if (!this.stroke || !state || dabs.length === 0) return;
+    state.brush.addDabs(dabs);
+    this.invalidateComposite();
+  }
+
+  /**
+   * Closes the session and reads back the pixels it changed (the stroke's dirty rect), or null
+   * when no dab touched the buffer or the session was lost (context loss, buffer replaced).
+   */
+  endStroke(): StrokeReadback | null {
+    const state = this.state;
+    const stroke = this.stroke;
+    this.stroke = null;
+    if (!stroke || !state || !state.brush.active) return null;
+    const { texture, dirtyRect } = state.brush.endStroke();
+    try {
+      if (!dirtyRect) return null;
+      const pixels =
+        texture.format === 'r8'
+          ? state.pool.readbackMask(texture, dirtyRect)
+          : readColour(state.pool, texture, dirtyRect);
+      return { rect: dirtyRect, pixels };
+    } finally {
+      state.pool.release(texture);
+      this.invalidateComposite();
+    }
+  }
+
+  /** Drops the open session (if any) without reading anything back. */
+  cancelStroke(): void {
+    if (!this.stroke) return;
+    this.stroke = null;
+    this.state?.brush.cancelStroke();
     this.invalidateComposite();
   }
 
@@ -283,7 +363,10 @@ export class Renderer {
       const doc = this.doc;
       if (!doc) throw new Error('No document is set');
       const textures = this.requireBuffers();
-      this.composite = this.runCompositor(state, doc.layers, doc, (id) => textures.texture(id));
+      const stroke = this.stroke;
+      this.composite = this.runCompositor(state, doc.layers, doc, (id) =>
+        stroke?.bufferId === id ? state.brush.previewTexture : textures.texture(id),
+      );
     }
     return this.composite;
   }
@@ -338,9 +421,10 @@ export class Renderer {
     const { gl } = this.requireContext();
     const pool = new TexturePool(gl, caps, { forceRgba8: this.forceRgba8 });
     const compositor = new GpuCompositor(gl, pool, () => this.stats.drawCount++);
+    const brush = new BrushEngine(gl, pool);
     const present = createProgram(gl, PRESENT_VERTEX_SHADER, PRESENT_FRAGMENT_SHADER);
     const quad = gl.createVertexArray();
-    this.state = { pool, compositor, present, quad };
+    this.state = { pool, compositor, brush, present, quad };
     if (this.buffers) {
       // Context restored: same sources, textures come back lazily.
       this.buffers.rebind(pool);
@@ -364,6 +448,7 @@ export class Renderer {
         const { gl } = this.context;
         this.buffers?.dispose();
         this.buffers = null;
+        state.brush.dispose();
         state.compositor.dispose();
         state.present.dispose();
         gl.deleteVertexArray(state.quad);
@@ -374,6 +459,7 @@ export class Renderer {
     }
     this.state = null;
     this.composite = null;
+    this.stroke = null;
     this.frameDirty = true;
     if (destroy) {
       // The document and its CPU sources are kept, so a later attach uploads them again.
@@ -398,6 +484,12 @@ export class Renderer {
     const buffers = this.buffers;
     if (!buffers) throw new Error('Renderer is not attached to a canvas');
     return buffers;
+  }
+
+  /** Cancels the session when its buffer was replaced or dropped under it. */
+  private dropStaleStroke(): void {
+    const stroke = this.stroke;
+    if (stroke && this.buffers?.sourceOf(stroke.bufferId) !== stroke.source) this.cancelStroke();
   }
 
   private invalidateComposite(): void {

@@ -3,7 +3,8 @@
 // history.
 
 import type { Shortcut } from '../app/shortcuts';
-import type { Document } from '../core/document/types';
+import type { BrushParams, Dab } from '../core/brush/dabs';
+import type { BufferId, Document, Rect } from '../core/document/types';
 import type { Viewport } from '../core/geometry/viewport';
 import type { Command } from '../core/history/history';
 import type { AppStore, Colors } from '../state/store';
@@ -72,11 +73,34 @@ export interface ToolPointer {
   pointerId: number;
 }
 
+/** Changed pixels of a finished stroke, in the buffer's own space (see `StrokeRenderer`). */
+export interface StrokeReadback {
+  rect: Rect;
+  /** Straight RGBA8 for pixel layers, raw 8-bit values for masks; `rect`-sized. */
+  pixels: Uint8ClampedArray | Uint8Array;
+}
+
 /**
- * Renderer handle given to tools (previews, overlays). Opaque until the renderer exists; tools
- * must not assume any member yet.
+ * A live stroke session on the view's renderer: dabs are previewed in the composite on the next
+ * frame and the result is read back once at the end. Coordinates are the buffer's own pixels.
  */
-export type ToolRenderer = object;
+export interface StrokeRenderer {
+  /** Opens a session on a buffer of the active document; false when it cannot (no GPU). */
+  beginStroke(bufferId: BufferId, params: StrokeParams): boolean;
+  addStrokeDabs(dabs: readonly Dab[]): void;
+  /** Closes the session; null when nothing was painted or the session was lost. */
+  endStroke(): StrokeReadback | null;
+  cancelStroke(): void;
+}
+
+/** The brush parameters a stroke session needs (`BrushParams` from `core/brush/dabs`). */
+export type StrokeParams = Pick<BrushParams, 'hardness' | 'opacity' | 'mode' | 'color' | 'grey'>;
+
+/**
+ * Renderer handle given to tools. Members are optional: a view without a GPU renderer passes
+ * an empty object, and tools must cope with a missing member.
+ */
+export type ToolRenderer = Partial<StrokeRenderer>;
 
 /** Store actions available to tools. */
 export interface ToolActions {

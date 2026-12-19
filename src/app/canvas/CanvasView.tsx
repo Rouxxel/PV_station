@@ -14,11 +14,12 @@ import {
 import { Renderer } from '../../render/renderer';
 import { commit } from '../../state/actions/history';
 import { getAppStore, useAppStore, type AppStore } from '../../state/store';
+import { PAINT_TOOL_IDS, stepBrushSize } from '../../tools/brush';
 import { tool as handTool } from '../../tools/hand';
 import { toToolPointers } from '../../tools/input';
-import { getTool, getToolOptions } from '../../tools/registry';
-import type { Tool, ToolContext } from '../../tools/types';
-import { isMacPlatform } from '../shortcuts';
+import { getTool, getToolOptions, setToolOption } from '../../tools/registry';
+import type { StrokeRenderer, Tool, ToolContext, ToolRenderer } from '../../tools/types';
+import { isMacPlatform, registerShortcutSource, type ShortcutBinding } from '../shortcuts';
 import {
   getViewport,
   openingViewport,
@@ -75,9 +76,25 @@ interface Gesture {
   pointerId: number;
 }
 
+/** `[` / `]`: step the active paint tool's size (claimed, but inert, for other tools). */
+function brushSizeShortcuts(store: AppStore): ShortcutBinding[] {
+  const isPaintTool = () => PAINT_TOOL_IDS.includes(store.getState().activeToolId);
+  const step = (direction: 1 | -1) => () => {
+    const id = store.getState().activeToolId;
+    const size = Number(getToolOptions(id, store).size);
+    setToolOption(id, 'size', stepBrushSize(size, direction), store);
+  };
+  return [
+    { id: 'brush.size-down', keys: '[', context: 'canvas', enabled: isPaintTool, run: step(-1) },
+    { id: 'brush.size-up', keys: ']', context: 'canvas', enabled: isPaintTool, run: step(1) },
+  ];
+}
+
 /** The non-React part of the view: renderer, sizing, input and frame scheduling. */
 class CanvasController {
   private readonly renderer: Renderer | null;
+  /** Stroke sessions for tools: the renderer's, plus a frame request per change. */
+  private readonly strokes: ToolRenderer;
   private readonly cleanups: (() => void)[] = [];
   private frame = 0;
   private deviceWidth = 0;
@@ -101,6 +118,8 @@ class CanvasController {
       renderer = null;
     }
     this.renderer = renderer;
+    this.strokes = renderer ? this.strokeApi(renderer) : {};
+    this.cleanups.push(registerShortcutSource(() => brushSizeShortcuts(this.store)));
     this.observeSize();
     this.watchDevicePixelRatio();
     this.listen();
@@ -128,6 +147,32 @@ class CanvasController {
       this.frame = 0;
       this.draw();
     });
+  }
+
+  /**
+   * Stroke sessions that start on the current store contents and draw on the next frame after
+   * every change (PRD §4: painted pixels appear no later than the frame after the event).
+   */
+  private strokeApi(renderer: Renderer): StrokeRenderer {
+    return {
+      beginStroke: (bufferId, params) => {
+        renderer.setDocument(this.active().doc, this.store.getState().bufferStore);
+        return renderer.beginStroke(bufferId, params);
+      },
+      addStrokeDabs: (dabs) => {
+        renderer.addStrokeDabs(dabs);
+        this.requestFrame();
+      },
+      endStroke: () => {
+        const result = renderer.endStroke();
+        this.requestFrame();
+        return result;
+      },
+      cancelStroke: () => {
+        renderer.cancelStroke();
+        this.requestFrame();
+      },
+    };
   }
 
   private draw(): boolean {
@@ -281,7 +326,7 @@ class CanvasController {
         },
         setViewport: (next) => setViewport(id, next),
       },
-      renderer: this.renderer ?? {},
+      renderer: this.strokes,
       colors: state.colors,
       options: getToolOptions(tool.id, this.store),
       actions: { store: this.store, commit: (command) => commit(command, this.store) },
