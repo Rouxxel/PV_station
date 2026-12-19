@@ -19,7 +19,7 @@ export interface NewDocumentParams {
 const UNTITLED_PATTERN = /^Untitled-(\d+)$/;
 
 /** Next free "Untitled-N", one above the highest N among the open documents. */
-function nextUntitledName(store: AppStore): string {
+export function nextUntitledName(store: AppStore = getAppStore()): string {
   let highest = 0;
   for (const entry of Object.values(store.getState().documents)) {
     const match = UNTITLED_PATTERN.exec(entry.doc.name);
