@@ -9,6 +9,12 @@
 // - Reselect memory: Deselect remembers the selection it removed, per document. It is keyed by
 //   the document's history stack in a WeakMap (not a store field), so it goes away with the
 //   document.
+// - Quick Mask (Q): entering turns the selection (none = everything masked) into an editable,
+//   document-sized 8-bit buffer; Brush/Eraser strokes paint it (`paint.ts`) and leaving makes it
+//   the selection again. Entering, every stroke and leaving are history steps (`marksDirty:
+//   false`) whose apply/revert switch the mode and the buffer, so undo/redo always land in the
+//   mode the step was made in. The buffer is keyed by the history stack like Reselect memory:
+//   per document, kept while switching documents, gone when the document closes.
 
 import {
   combine,
@@ -28,7 +34,7 @@ import {
   MAX_MODIFY_RADIUS,
   smooth,
 } from '../../core/selection/morphology';
-import type { Document, Selection } from '../../core/document/types';
+import type { BufferId, Document, Rect, Selection } from '../../core/document/types';
 import type { Command, HistoryStack } from '../../core/history/history';
 import { getAppStore, type AppState, type AppStore, type DocumentEntry } from '../store';
 import { commit } from './history';
@@ -285,4 +291,186 @@ export function canInvertSelection(state: AppState): boolean {
 
 export function canModifySelection(state: AppState): boolean {
   return activeSelection(entryOf(state)?.doc) !== null;
+}
+
+// ------------------------------------------------------------------ Quick Mask
+
+/** Buffer id under which the view's renderer holds the Quick Mask buffer (never in `bufferStore`). */
+export const QUICK_MASK_BUFFER_ID: BufferId = 'quick-mask';
+
+/** History step labels of the Quick Mask mode switches. */
+export const ENTER_QUICK_MASK_LABEL = 'Edit in Quick Mask';
+export const EXIT_QUICK_MASK_LABEL = 'Quick Mask';
+
+/** Quick Mask buffer per document (history stack): present = Quick Mask on. Never mutated. */
+const quickMasks = new WeakMap<HistoryStack, Uint8Array>();
+
+function quickMaskOf(entry: DocumentEntry | undefined): Uint8Array | null {
+  if (!entry) return null;
+  const alpha = quickMasks.get(entry.history);
+  return alpha && alpha.length === entry.doc.width * entry.doc.height ? alpha : null;
+}
+
+/** True while the active document is in Quick Mask. */
+export function isQuickMask(store: AppStore = getAppStore()): boolean {
+  return quickMaskOf(entryOf(store.getState())) !== null;
+}
+
+/** Menu check state of Select > Edit in Quick Mask Mode. */
+export function isQuickMaskState(state: AppState): boolean {
+  return quickMaskOf(entryOf(state)) !== null;
+}
+
+export function canToggleQuickMask(state: AppState): boolean {
+  return canSelectAll(state);
+}
+
+/**
+ * The active document's Quick Mask buffer (document-sized coverage, 255 = selected), or null
+ * outside Quick Mask. Replaced, never mutated, by every edit.
+ */
+export function quickMaskAlpha(store: AppStore = getAppStore()): Uint8Array | null {
+  return quickMaskOf(entryOf(store.getState()));
+}
+
+/** The Quick Mask buffer as the view's renderer takes it, or null outside Quick Mask. */
+export function quickMaskBuffer(
+  store: AppStore = getAppStore(),
+): { id: BufferId; pixels: Uint8Array } | null {
+  const pixels = quickMaskAlpha(store);
+  return pixels ? { id: QUICK_MASK_BUFFER_ID, pixels } : null;
+}
+
+/**
+ * Enters Quick Mask on the active document as one step: the selection's coverage (or, without a
+ * selection, an all-zero buffer: everything masked) becomes the Quick Mask buffer. Returns false
+ * without a document or when Quick Mask is already on.
+ */
+export function enterQuickMask(store: AppStore = getAppStore()): boolean {
+  const active = activeEntry(store);
+  if (!active) return false;
+  const { doc, history } = active[1];
+  if (doc.width === 0 || doc.height === 0 || quickMaskOf(active[1])) return false;
+  const selection = activeSelection(doc);
+  const alpha = selection ? selection.alpha : new Uint8Array(doc.width * doc.height);
+  return commit(
+    {
+      label: ENTER_QUICK_MASK_LABEL,
+      // A selection's array is already retained by the step that made it.
+      bytes: selection ? 0 : alpha.byteLength,
+      marksDirty: false,
+      apply: (d) => {
+        quickMasks.set(history, alpha);
+        return d;
+      },
+      revert: (d) => {
+        quickMasks.delete(history);
+        return d;
+      },
+    },
+    store,
+  );
+}
+
+/**
+ * Leaves Quick Mask on the active document as one `Quick Mask` step: the buffer becomes the
+ * selection (an all-zero buffer = no selection). Returns false outside Quick Mask.
+ */
+export function exitQuickMask(store: AppStore = getAppStore()): boolean {
+  const active = activeEntry(store);
+  if (!active) return false;
+  const { doc, history } = active[1];
+  const alpha = quickMaskOf(active[1]);
+  if (!alpha) return false;
+  const before = doc.selection ?? null;
+  const next = selectionFromAlpha(doc.width, doc.height, alpha);
+  const after = isEmpty(next) ? null : next;
+  return commit(
+    {
+      label: EXIT_QUICK_MASK_LABEL,
+      bytes: 0,
+      marksDirty: false,
+      apply: (d) => {
+        quickMasks.delete(history);
+        return { ...d, selection: after };
+      },
+      revert: (d) => {
+        quickMasks.set(history, alpha);
+        return { ...d, selection: before };
+      },
+    },
+    store,
+  );
+}
+
+/** Q: enters or leaves Quick Mask on the active document. */
+export function toggleQuickMask(store: AppStore = getAppStore()): boolean {
+  return isQuickMask(store) ? exitQuickMask(store) : enterQuickMask(store);
+}
+
+function copyRect(source: Uint8Array, width: number, rect: Rect): Uint8Array {
+  const out = new Uint8Array(rect.width * rect.height);
+  for (let y = 0; y < rect.height; y++) {
+    const from = (rect.y + y) * width + rect.x;
+    out.set(source.subarray(from, from + rect.width), y * rect.width);
+  }
+  return out;
+}
+
+function pasteRect(target: Uint8Array, width: number, rect: Rect, pixels: Uint8Array): Uint8Array {
+  const out = target.slice();
+  for (let y = 0; y < rect.height; y++) {
+    out.set(pixels.subarray(y * rect.width, (y + 1) * rect.width), (rect.y + y) * width + rect.x);
+  }
+  return out;
+}
+
+/**
+ * Records a Brush/Eraser stroke on the active document's Quick Mask buffer as one step labelled
+ * `label`: `rect` (buffer px) of `after` replaces the buffer. Only the rect is retained. Returns
+ * false (recording nothing) outside Quick Mask, when `before` is no longer the buffer (it was
+ * replaced meanwhile) or when the sizes do not fit.
+ */
+export function commitQuickMaskStroke(
+  label: string,
+  rect: Rect,
+  before: Uint8Array,
+  after: Uint8Array,
+  store: AppStore = getAppStore(),
+): boolean {
+  const active = activeEntry(store);
+  if (!active) return false;
+  const { doc, history } = active[1];
+  const width = doc.width;
+  if (quickMaskOf(active[1]) !== before || after.length !== before.length) return false;
+  if (
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    rect.x < 0 ||
+    rect.y < 0 ||
+    rect.x + rect.width > width ||
+    rect.y + rect.height > doc.height
+  ) {
+    return false;
+  }
+  const beforeRect = copyRect(before, width, rect);
+  const afterRect = copyRect(after, width, rect);
+  const paste = (pixels: Uint8Array) => (d: Document) => {
+    const current = quickMasks.get(history);
+    if (current && current.length === width * d.height) {
+      quickMasks.set(history, pasteRect(current, width, rect, pixels));
+    }
+    return d;
+  };
+  return commit(
+    {
+      label,
+      bytes: beforeRect.byteLength + afterRect.byteLength,
+      // Quick Mask is part of the selection, which is never saved.
+      marksDirty: false,
+      apply: paste(afterRect),
+      revert: paste(beforeRect),
+    },
+    store,
+  );
 }

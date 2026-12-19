@@ -17,6 +17,9 @@
 // - Selection: with an active selection the stroke is clipped by it (PRD §2.4). Its document-space
 //   coverage is cut out in the target's own pixels (`selectionClip`, layer offset applied; target
 //   pixels outside the document count as unselected) and handed to the renderer as `clip`.
+// - Quick Mask (`selection.ts`): while it is on, every stroke paints the Quick Mask buffer instead
+//   (whatever the layer or paint target; white selects, black masks), is not clipped by the
+//   selection it edits and is recorded by `commitQuickMaskStroke` (never marks the document dirty).
 
 import {
   StrokeState,
@@ -31,7 +34,12 @@ import type { StrokeRenderer } from '../../tools/types';
 import { getAppStore, type AppStore } from '../store';
 import { commitPixelCommand } from './history';
 import { getPaintTarget, type PaintTarget } from './masks';
-import { activeSelection } from './selection';
+import {
+  activeSelection,
+  commitQuickMaskStroke,
+  QUICK_MASK_BUFFER_ID,
+  quickMaskAlpha,
+} from './selection';
 
 export type { PaintTarget } from './masks';
 
@@ -73,6 +81,8 @@ interface ActiveStroke {
   /** The buffer array when the stroke began (its before state). */
   before: Uint8ClampedArray | Uint8Array;
   state: StrokeState;
+  /** True when the stroke paints the Quick Mask buffer. */
+  quickMask: boolean;
 }
 
 let active: ActiveStroke | null = null;
@@ -102,6 +112,18 @@ export function resolveTarget(doc: Document, target: PaintTarget = 'layer'): Res
     channels: 4,
     offsetX: layer.offsetX,
     offsetY: layer.offsetY,
+  };
+}
+
+/** The Quick Mask buffer of `doc` as a stroke target (document-sized, 8-bit, at 0,0). */
+export function quickMaskTarget(doc: Pick<Document, 'width' | 'height'>): ResolvedTarget {
+  return {
+    bufferId: QUICK_MASK_BUFFER_ID,
+    width: doc.width,
+    height: doc.height,
+    channels: 1,
+    offsetX: 0,
+    offsetY: 0,
   };
 }
 
@@ -159,13 +181,17 @@ export function beginStroke(params: BeginStrokeParams): boolean {
   const documentId = state.activeDocumentId;
   const entry = documentId === null ? undefined : state.documents[documentId];
   if (documentId === null || !entry) return false;
-  const target = resolveTarget(entry.doc, params.target ?? getPaintTarget(documentId, entry.doc));
+  const quickMask = quickMaskAlpha(store);
+  const target = quickMask
+    ? quickMaskTarget(entry.doc)
+    : resolveTarget(entry.doc, params.target ?? getPaintTarget(documentId, entry.doc));
   if (!target) return false;
-  const before = state.bufferStore.get(target.bufferId);
+  const before = quickMask ?? state.bufferStore.get(target.bufferId);
   if (!before || before.length !== target.width * target.height * target.channels) return false;
 
   const { brush, mode, color } = params;
-  const selection = activeSelection(entry.doc);
+  // A Quick Mask stroke edits the selection itself, so the selection does not clip it.
+  const selection = quickMask ? null : activeSelection(entry.doc);
   const started = renderer.beginStroke(target.bufferId, {
     hardness: brush.hardness,
     opacity: brush.opacity,
@@ -188,6 +214,7 @@ export function beginStroke(params: BeginStrokeParams): boolean {
       pressureSize: brush.pressureSize,
       pressureOpacity: brush.pressureOpacity,
     }),
+    quickMask: quickMask !== null,
   };
   return true;
 }
@@ -250,17 +277,22 @@ export async function endStroke(): Promise<boolean> {
   if (!readback) return false;
   const { store, target, before } = stroke;
   const state = store.getState();
+  const current = stroke.quickMask ? quickMaskAlpha(store) : state.bufferStore.get(target.bufferId);
   // The stroke belongs to its document and buffer version; anything else was replaced under it.
-  if (
-    state.activeDocumentId !== stroke.documentId ||
-    state.bufferStore.get(target.bufferId) !== before
-  ) {
-    return false;
-  }
+  if (state.activeDocumentId !== stroke.documentId || current !== before) return false;
   const { rect, pixels } = readback;
   if (pixels.length !== rect.width * rect.height * target.channels) return false;
   if (sameRect(before, target.width, target.channels, rect, pixels)) return false;
   const after = pasteRect(before, target.width, target.channels, rect, pixels);
+  if (stroke.quickMask) {
+    return commitQuickMaskStroke(
+      stroke.label,
+      rect,
+      before as Uint8Array,
+      after as Uint8Array,
+      store,
+    );
+  }
   return commitPixelCommand(
     {
       label: stroke.label,

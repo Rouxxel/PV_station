@@ -14,6 +14,7 @@ import {
 import { Renderer } from '../../render/renderer';
 import { commit } from '../../state/actions/history';
 import { maskViewBuffer, subscribeMaskUi } from '../../state/actions/masks';
+import { quickMaskBuffer } from '../../state/actions/selection';
 import { getAppStore, useAppStore, type AppStore } from '../../state/store';
 import { PAINT_TOOL_IDS, stepBrushSize } from '../../tools/brush';
 import { tool as handTool } from '../../tools/hand';
@@ -176,6 +177,7 @@ class CanvasController {
   private strokeApi(renderer: Renderer): StrokeRenderer {
     return {
       beginStroke: (bufferId, params) => {
+        renderer.setQuickMask(quickMaskBuffer(this.store));
         renderer.setDocument(this.active().doc, this.store.getState().bufferStore);
         return renderer.beginStroke(bufferId, params);
       },
@@ -199,6 +201,7 @@ class CanvasController {
     const renderer = this.renderer;
     if (!renderer) return false;
     const { doc, viewport } = this.active();
+    renderer.setQuickMask(quickMaskBuffer(this.store));
     renderer.setDocument(doc, this.store.getState().bufferStore);
     renderer.setMaskView(maskViewBuffer(this.store));
     renderer.setViewport(viewport ?? this.blankViewport());
