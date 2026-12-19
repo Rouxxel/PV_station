@@ -57,6 +57,25 @@ function spaceTargetAllowed(target: EventTarget | null, canvas: HTMLCanvasElemen
   return target === canvas || target === document.body || target === document.documentElement;
 }
 
+/** Whether a field that takes typed text (or a select) has focus: tools never see its keys. */
+function isTextField(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+  if (target instanceof HTMLInputElement) {
+    return !['button', 'checkbox', 'radio', 'range', 'color', 'submit', 'reset', 'file'].includes(
+      target.type,
+    );
+  }
+  return false;
+}
+
+/** Keydowns with these targets go to the active tool: the canvas area or the bare document. */
+function toolKeyTargetAllowed(target: EventTarget | null, host: HTMLElement): boolean {
+  if (target === document.body || target === document.documentElement) return true;
+  return target instanceof Node && host.contains(target) && !isTextField(target);
+}
+
 /**
  * Backing-store size along one axis: the exact device-pixel box when the browser reports one
  * that matches the ratio (emulated ratios may report CSS sizes there), else CSS size × ratio.
@@ -350,9 +369,10 @@ class CanvasController {
   private onWindow<K extends keyof WindowEventMap>(
     type: K,
     listener: (event: WindowEventMap[K]) => void,
+    options?: AddEventListenerOptions,
   ): void {
-    window.addEventListener(type, listener);
-    this.cleanups.push(() => window.removeEventListener(type, listener));
+    window.addEventListener(type, listener, options);
+    this.cleanups.push(() => window.removeEventListener(type, listener, options));
   }
 
   private listen(): void {
@@ -362,6 +382,8 @@ class CanvasController {
     this.on(this.canvas, 'pointercancel', (event) => this.pointerUp(event));
     // Native and non-passive so Ctrl+wheel can cancel the browser's page zoom.
     this.on(this.host, 'wheel', (event) => this.wheel(event), { passive: false });
+    // Capture phase, so a key the tool consumes never reaches the shortcut handler (bubble).
+    this.onWindow('keydown', (event) => this.toolKey(event), { capture: true });
     this.onWindow('keydown', (event) => {
       if (event.code !== 'Space' && event.key !== ' ') return;
       if (event.ctrlKey || event.altKey || event.metaKey) return;
@@ -378,6 +400,27 @@ class CanvasController {
       this.releaseSpace();
     });
     this.onWindow('blur', () => this.releaseSpace());
+  }
+
+  /**
+   * Offers a keydown to the active tool's `onKey` while the canvas area (or the bare document)
+   * has focus, no dialog is open and no text field is focused. When the tool returns true the
+   * key is consumed: default prevented and propagation stopped, so no shortcut runs.
+   */
+  private toolKey(event: KeyboardEvent): void {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (!toolKeyTargetAllowed(event.target, this.host)) return;
+    if (this.store.getState().dialog !== null) return;
+    const tool = getTool(this.store.getState().activeToolId);
+    if (!tool?.onKey) return;
+    // Not during a temporary-Hand pan (Space or middle button).
+    if (this.gesture && this.gesture.tool !== tool) return;
+    const ctx = this.toolContext(tool);
+    if (!ctx) return;
+    if (tool.onKey(event, ctx) === true) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
   }
 
   private releaseSpace(): void {
