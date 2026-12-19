@@ -5,17 +5,7 @@ import tseslint from 'typescript-eslint';
 import { defineConfig, globalIgnores } from 'eslint/config';
 
 export default defineConfig([
-  globalIgnores([
-    'dist',
-    'node_modules',
-    'playwright-report',
-    'test-results',
-    'src-tauri/target',
-    '.factory',
-    '.devin',
-    '.agents',
-    'AGENTS.md',
-  ]),
+  globalIgnores(['dist', 'node_modules', 'playwright-report', 'test-results', 'src-tauri/target']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [
