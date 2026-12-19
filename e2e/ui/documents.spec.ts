@@ -224,3 +224,39 @@ test('the dialog traps focus and returns it to the opener', async ({ page }) => 
   await expect(tab).toBeFocused();
   await expect(tabs(page)).toHaveCount(1);
 });
+
+test('tabs size to their names between 96 and 200px, truncating only beyond that', async ({
+  page,
+}) => {
+  await createViaDialog(page, 'Untitled-1', 16, 16);
+  await createViaDialog(page, 'Untitled-2', 16, 16);
+  const longName = 'L'.repeat(30) + 'o'.repeat(30);
+  expect(longName).toHaveLength(60);
+  await createViaDialog(page, longName, 16, 16);
+  await expect(tabs(page)).toHaveCount(3);
+
+  const measure = (name: string) =>
+    page
+      .locator('.doc-tab', { has: page.getByRole('tab', { name, exact: true }) })
+      .evaluate((tab) => {
+        const text = tab.querySelector<HTMLElement>('.doc-tab__text')!;
+        return {
+          width: tab.getBoundingClientRect().width,
+          scrollWidth: text.scrollWidth,
+          clientWidth: text.clientWidth,
+        };
+      });
+
+  const short = await measure('Untitled-2');
+  expect(short.scrollWidth).toBeLessThanOrEqual(short.clientWidth);
+  expect(short.width).toBeGreaterThanOrEqual(96);
+  expect(short.width).toBeLessThanOrEqual(200);
+
+  const long = await measure(longName);
+  expect(long.width).toBeLessThanOrEqual(200);
+  expect(long.scrollWidth).toBeGreaterThan(long.clientWidth);
+  await expect(page.locator('.doc-tab__text', { hasText: longName })).toHaveCSS(
+    'text-overflow',
+    'ellipsis',
+  );
+});

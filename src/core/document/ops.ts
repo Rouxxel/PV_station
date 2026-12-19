@@ -30,7 +30,8 @@ export interface CreateDocumentOptions {
   id?: string;
 }
 
-function isValidDocumentSize(value: number): boolean {
+/** True for a whole-pixel side length from `MIN_DOCUMENT_SIZE` to `MAX_DOCUMENT_SIZE`. */
+export function isValidDocumentSize(value: number): boolean {
   return Number.isInteger(value) && value >= MIN_DOCUMENT_SIZE && value <= MAX_DOCUMENT_SIZE;
 }
 

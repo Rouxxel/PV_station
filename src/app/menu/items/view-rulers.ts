@@ -1,13 +1,7 @@
 // View > Rulers (Ctrl+R): shows or hides the top and left rulers.
 
-import { getAppStore, type AppStore } from '../../../state/store';
+import { toggleRulers } from '../../../state/actions/ui';
 import type { MenuEntry } from '../menuModel';
-
-/** Flips `ui.rulers`. Kept beside its menu item: nothing else toggles the rulers yet. */
-export function toggleRulers(store: AppStore = getAppStore()): void {
-  const { ui } = store.getState();
-  store.setState({ ui: { ...ui, rulers: !ui.rulers } });
-}
 
 export const items: readonly MenuEntry[] = [
   { type: 'separator', id: 'view.rulers-separator', menu: 'View', order: 1090 },

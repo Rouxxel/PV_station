@@ -9,6 +9,7 @@ import { MenuBar } from './menu/MenuBar.tsx';
 import { StatusBar } from './status/StatusBar.tsx';
 import { OptionsBar } from './toolbar/OptionsBar.tsx';
 import { Toolbar } from './toolbar/Toolbar.tsx';
+import { useAppStore } from '../state/store';
 
 const TOOLBAR_WIDTH = 40;
 const DOCK_DEFAULT = 280;
@@ -26,6 +27,7 @@ function clampDock(width: number): number {
  * feature work edits the slot components, never this layout.
  */
 export function Workspace() {
+  const rulers = useAppStore((state) => state.ui.rulers);
   const [dockWidth, setDockWidth] = useState(DOCK_DEFAULT);
   const [dragging, setDragging] = useState(false);
   const drag = useRef<{ startX: number; startWidth: number } | null>(null);
@@ -77,7 +79,7 @@ export function Workspace() {
       <MenuBar />
       <OptionsBar />
       <Toolbar />
-      <div className="canvas-area" data-slot="canvas-area">
+      <div className="canvas-area" data-slot="canvas-area" data-rulers={rulers ? 'true' : 'false'}>
         <DocumentTabs />
         <div className="ruler-corner" aria-hidden="true" />
         <Rulers orientation="top" />

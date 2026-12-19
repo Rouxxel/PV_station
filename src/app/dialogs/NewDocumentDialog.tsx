@@ -1,9 +1,17 @@
 // File > New: name, size, PPI and background for a new document.
 
 import { useId, useState, type KeyboardEvent } from 'react';
-import { DEFAULT_PPI, MAX_DOCUMENT_SIZE, MIN_DOCUMENT_SIZE } from '../../core/document/ops';
-import { newDocument, type DocumentBackground } from '../../state/actions/documents';
-import { getAppStore } from '../../state/store';
+import {
+  DEFAULT_PPI,
+  isValidDocumentSize,
+  MAX_DOCUMENT_SIZE,
+  MIN_DOCUMENT_SIZE,
+} from '../../core/document/ops';
+import {
+  newDocument,
+  nextUntitledName,
+  type DocumentBackground,
+} from '../../state/actions/documents';
 import { Button } from '../ui/Button';
 import { NumericField, parseValue } from '../ui/NumericField';
 import type { DialogComponentProps, DialogDefinition } from './DialogHost';
@@ -22,27 +30,12 @@ const BACKGROUNDS: readonly { value: DocumentBackground; label: string }[] = [
   { value: 'transparent', label: 'Transparent' },
 ];
 
-/** The next free `Untitled-N`, matching the name `newDocument` picks when none is given. */
-function defaultName(): string {
-  let highest = 0;
-  for (const entry of Object.values(getAppStore().getState().documents)) {
-    const match = /^Untitled-(\d+)$/.exec(entry.doc.name);
-    if (match) highest = Math.max(highest, Number(match[1]));
-  }
-  return `Untitled-${highest + 1}`;
-}
-
 /** A typed side length, or null when it is not a whole number of pixels in range. */
 export function parseDocumentSize(text: string): number | null {
   const trimmed = text.trim();
   if (!/^[+]?\d+(?:[.,]\d+)?$/.test(trimmed)) return null;
   const value = parseValue(trimmed);
-  return value !== null &&
-    Number.isInteger(value) &&
-    value >= MIN_DOCUMENT_SIZE &&
-    value <= MAX_DOCUMENT_SIZE
-    ? value
-    : null;
+  return value !== null && isValidDocumentSize(value) ? value : null;
 }
 
 interface SizeFieldProps {
@@ -106,7 +99,7 @@ function SizeField({ label, value, invalid, errorId, onChange }: SizeFieldProps)
 }
 
 function NewDocumentDialog({ titleId, close }: DialogComponentProps) {
-  const [placeholder] = useState(defaultName);
+  const [placeholder] = useState(() => nextUntitledName());
   const [name, setName] = useState(placeholder);
   const [widthText, setWidthText] = useState(String(DEFAULT_WIDTH));
   const [heightText, setHeightText] = useState(String(DEFAULT_HEIGHT));

@@ -1,4 +1,4 @@
-// Workspace UI state: theme and panel visibility (both persisted by the store) and the open dialog.
+// Workspace UI state: theme, panel and ruler visibility (persisted by the store) and the open dialog.
 
 import { getAppStore, type AppStore, type Theme } from '../store';
 
@@ -12,6 +12,12 @@ export function setTheme(theme: Theme, store: AppStore = getAppStore()): void {
 export function togglePanel(id: string, store: AppStore = getAppStore()): void {
   const { ui } = store.getState();
   store.setState({ ui: { ...ui, panels: { ...ui.panels, [id]: !(ui.panels[id] ?? false) } } });
+}
+
+/** Shows the top and left rulers when hidden, hides them when shown. */
+export function toggleRulers(store: AppStore = getAppStore()): void {
+  const { ui } = store.getState();
+  store.setState({ ui: { ...ui, rulers: !ui.rulers } });
 }
 
 /** Opens the modal dialog registered under `id` (replacing any open one). */
