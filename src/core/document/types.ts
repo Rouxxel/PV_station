@@ -1,0 +1,113 @@
+import type { CurvesParams, ExposureParams, HslParams, LevelsParams } from '../adjustments/types';
+
+export type LayerId = string; // nanoid-style, unique per document
+export type BufferId = string;
+
+export type BlendMode =
+  | 'normal'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'soft-light'
+  | 'hard-light'
+  | 'darken'
+  | 'lighten'
+  | 'color-dodge'
+  | 'color-burn'
+  | 'difference'
+  | 'exclusion';
+
+/** `'pass-through'` is valid on groups only. */
+export type GroupBlendMode = BlendMode | 'pass-through';
+
+/** 8-bit alpha, document-sized. */
+export interface LayerMask {
+  buffer: BufferId;
+  enabled: boolean;
+}
+
+interface LayerBase {
+  id: LayerId;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+  opacity: number; // 0..1
+  mask: LayerMask | null;
+  /** True = clipped to the nearest unclipped sibling below (its base). */
+  clipped: boolean;
+}
+
+export interface PixelLayer extends LayerBase {
+  kind: 'pixel';
+  blendMode: BlendMode;
+  /** RGBA8, straight (non-premultiplied) alpha in storage. */
+  buffer: BufferId;
+  width: number; // buffer size
+  height: number;
+  offsetX: number; // placement in document space
+  offsetY: number;
+}
+
+export type AdjustmentParams =
+  | { type: 'hsl'; params: HslParams }
+  | { type: 'curves'; params: CurvesParams }
+  | { type: 'levels'; params: LevelsParams }
+  | { type: 'exposure'; params: ExposureParams };
+
+export interface AdjustmentLayer extends LayerBase {
+  kind: 'adjustment';
+  blendMode: BlendMode;
+  adjustment: AdjustmentParams;
+}
+
+export interface GroupLayer extends LayerBase {
+  kind: 'group';
+  blendMode: GroupBlendMode; // default 'pass-through'
+  /** Index 0 = bottom; groups nest at most 10 levels deep. */
+  children: Layer[];
+  collapsed: boolean; // UI only
+}
+
+export type Layer = PixelLayer | AdjustmentLayer | GroupLayer;
+
+/** Document px, may be fractional. */
+export interface Guide {
+  id: string;
+  axis: 'x' | 'y';
+  position: number;
+}
+
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Pixel selection: one 8-bit coverage value per document pixel (`alpha.length === width * height`),
+ * with `bounds` the tight rectangle around non-zero coverage.
+ */
+export interface Selection {
+  width: number;
+  height: number;
+  alpha: Uint8Array;
+  bounds: Rect;
+}
+
+export interface Document {
+  id: string;
+  name: string;
+  width: number; // 1..16384
+  height: number; // 1..16384
+  ppi: number; // metadata only, default 72
+  /** Root of the layer tree, index 0 = bottom. */
+  layers: Layer[];
+  activeLayerId: LayerId | null;
+  /** Multi-select in the Layers panel (includes activeLayerId). */
+  selectedLayerIds: LayerId[];
+  selection: Selection | null;
+  guides: Guide[];
+  guidesLocked: boolean;
+  colorSpace: 'srgb-8';
+}
