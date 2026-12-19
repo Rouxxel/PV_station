@@ -1,5 +1,6 @@
 // Undoable changes to the active document. Every document edit goes through `commit` (or
-// `commitPixelCommand` for pixel edits) so it is recorded in history and marks the document dirty.
+// `commitPixelCommand` for pixel edits) so it is recorded in history and marks the document dirty
+// (unless the command sets `marksDirty: false`, e.g. selection changes, which are never saved).
 
 import {
   compressSnapshot,
@@ -59,9 +60,21 @@ function activeEntry(store: AppStore): [string, DocumentEntry] | null {
   return entry ? [activeDocumentId, entry] : null;
 }
 
-function replaceDoc(store: AppStore, id: string, entry: DocumentEntry, doc: DocumentEntry['doc']) {
+/** Replaces document `id`'s doc; marks it dirty unless `marksDirty` is false (flag kept). */
+function replaceDoc(
+  store: AppStore,
+  id: string,
+  entry: DocumentEntry,
+  doc: DocumentEntry['doc'],
+  marksDirty = true,
+) {
   const { documents } = store.getState();
-  store.setState({ documents: { ...documents, [id]: { ...entry, doc, dirty: true } } });
+  const dirty = marksDirty || entry.dirty;
+  store.setState({ documents: { ...documents, [id]: { ...entry, doc, dirty } } });
+}
+
+function commandMarksDirty(command: Command | null): boolean {
+  return command?.marksDirty !== false;
 }
 
 /**
@@ -77,7 +90,8 @@ function refreshEntry(store: AppStore, id: string, stack: HistoryStack): void {
 
 /**
  * Applies `command` to the active document, records it (dropping any redo steps) and marks the
- * document dirty. Returns false when no document is open. If `apply` throws, nothing changes.
+ * document dirty (unless `command.marksDirty` is false). Returns false when no document is open.
+ * If `apply` throws, nothing changes.
  */
 export function commit(command: Command, store: AppStore = getAppStore()): boolean {
   const active = activeEntry(store);
@@ -93,7 +107,7 @@ export function commit(command: Command, store: AppStore = getAppStore()): boole
   } else {
     stack.push(command);
   }
-  replaceDoc(store, id, entry, doc);
+  replaceDoc(store, id, entry, doc, commandMarksDirty(command));
   return true;
 }
 
@@ -104,7 +118,9 @@ function applyStep(store: AppStore, id: string, stack: HistoryStack, step: Step)
   const entry = store.getState().documents[id];
   if (!entry || entry.history !== stack) return false;
   if (step === 'undo' ? !stack.canUndo : !stack.canRedo) return false;
-  replaceDoc(store, id, entry, step === 'undo' ? stack.undo(entry.doc) : stack.redo(entry.doc));
+  const command = step === 'undo' ? stack.peekUndo() : stack.peekRedo();
+  const doc = step === 'undo' ? stack.undo(entry.doc) : stack.redo(entry.doc);
+  replaceDoc(store, id, entry, doc, commandMarksDirty(command));
   return true;
 }
 
