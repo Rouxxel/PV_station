@@ -1,0 +1,242 @@
+/*
+ * Modal dialogs (AESTHETICS.md §5.8): modules with a 0 radius, a hairline-strong frame, a header
+ * strip with the title and a footer strip with the actions right-aligned (primary rightmost).
+ * Tokens come from src/app/theme.css; this file holds component rules only.
+ */
+
+/* Flat backdrop, no blur: black at 50% (Carbon), near-black at 30% (Lab). */
+:root,
+[data-theme='carbon'] {
+  --dialog-backdrop: rgb(0 0 0 / 50%);
+}
+
+[data-theme='lab'] {
+  --dialog-backdrop: rgb(26 26 24 / 30%);
+}
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--dialog-backdrop);
+  /* Appears at full size: opacity only, no scale or slide; closing is instant. */
+  animation: dialog-in var(--dur-panel) var(--ease-snap);
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.dialog {
+  display: flex;
+  flex-direction: column;
+  max-width: calc(100vw - var(--sp-8));
+  max-height: calc(100vh - var(--sp-8));
+  color: var(--text-1);
+  background: var(--surface-1);
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: var(--radius-0);
+  box-shadow: 0 2px 0 var(--shadow-hard);
+}
+
+/* The dialog itself only holds focus when it has no field to focus: no ring around the module. */
+.dialog:focus {
+  outline: none;
+}
+
+.dialog__header,
+.dialog__footer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  min-height: var(--h-strip);
+  padding: 0 var(--sp-2);
+  background: var(--surface-2);
+}
+
+.dialog__header {
+  border-bottom: var(--line) solid var(--hairline);
+}
+
+.dialog__title {
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-ui);
+  font-size: var(--type-heading-size);
+  line-height: var(--type-heading-lh);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialog__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  overflow: auto;
+}
+
+.dialog__text {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  color: var(--text-2);
+}
+
+.dialog__footer {
+  gap: var(--sp-2);
+  padding-top: var(--sp-1);
+  padding-bottom: var(--sp-1);
+  border-top: var(--line) solid var(--hairline);
+}
+
+.dialog__actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: var(--sp-2);
+  margin-left: auto;
+}
+
+.dialog__actions .btn {
+  height: var(--h-large);
+  padding: 0 var(--sp-3);
+}
+
+/* Mono status lines under a field: fault red for errors, amber for cautions. */
+.dialog__message {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-micro);
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.dialog__message--error {
+  color: var(--fault-ink);
+}
+
+.dialog__message--warning {
+  color: var(--warn-ink);
+}
+
+/* ---------------------------------------------------------- form rows */
+
+.dialog-form {
+  display: grid;
+  grid-template-columns: 80px minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--sp-2);
+  row-gap: var(--sp-2);
+}
+
+.dialog-form__label {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.dialog-form__control {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.dialog-form__note {
+  grid-column: 2;
+  margin-top: calc(-1 * var(--sp-1));
+}
+
+/* Recessed text field (AESTHETICS.md §5.5 / §5.7): same body as the numeric field. */
+.dialog-field {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: var(--h-control);
+  padding: 0 var(--sp-1);
+  background: var(--surface-recessed);
+  border: var(--line) solid var(--hairline);
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+  cursor: text;
+}
+
+.dialog-field:focus-within {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+.dialog-field[data-invalid] {
+  border-color: var(--fault-signal);
+}
+
+.dialog-field__input {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-ui);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  color: var(--text-1);
+  background: transparent;
+  border: 0;
+  /* Focus is drawn on .dialog-field (:focus-within). */
+  outline: none;
+}
+
+.dialog-field__input::placeholder {
+  color: var(--text-3);
+}
+
+.dialog-field__input::selection {
+  color: var(--surface-1);
+  background: var(--text-1);
+}
+
+.dialog-field__input--number {
+  font-family: var(--font-mono);
+  font-size: var(--type-value-size);
+  line-height: var(--type-value-lh);
+  font-variant-numeric: tabular-nums slashed-zero;
+  text-align: right;
+}
+
+.dialog-field__unit {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-3);
+  white-space: pre;
+}
+
+.dialog-segmented {
+  display: inline-flex;
+  gap: var(--sp-1);
+}
