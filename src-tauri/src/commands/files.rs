@@ -328,14 +328,31 @@ mod tests {
     }
 
     #[test]
-    fn write_into_missing_directory_is_not_found() {
+    fn write_creates_missing_parent_folders() {
         let dir = TempDir::new("missing-dir");
-        let target = dir.path().join("nope").join("doc.pvs");
+        let target = dir.path().join("a").join("b").join("c").join("file.bin");
+
+        write_atomic(&target, &[1, 2, 3, 254], |_| Ok(())).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), vec![1, 2, 3, 254]);
+        let leaf = target.parent().unwrap();
+        let leaf_entries: Vec<String> = fs::read_dir(leaf)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(leaf_entries, vec!["file.bin".to_owned()]);
+    }
+
+    #[test]
+    fn write_without_a_file_name_is_bad_request_and_creates_nothing() {
+        let dir = TempDir::new("no-file-name");
+        let target = dir.path().join("new").join("..");
 
         assert_eq!(
             write_atomic(&target, b"x", |_| Ok(())),
-            Err(FileError::NotFound)
+            Err(FileError::BadRequest)
         );
+        assert!(dir.entries().is_empty());
     }
 
     #[test]
