@@ -18,9 +18,10 @@
 .doc-tab {
   position: relative;
   display: flex;
-  flex: 0 1 200px;
+  flex: 0 1 auto;
   align-items: center;
-  min-width: 80px;
+  min-width: 96px;
+  max-width: 200px;
   height: 100%;
   border-right: var(--line) solid var(--hairline);
 }
