@@ -7,7 +7,8 @@
 // which is the flow formula `1 − Π(1 − flowAlpha · coverage)`, independent of dab order.
 //
 // Pass 2 (target + mask -> result): a fullscreen pass, scissored to the dirty rect, applies
-// `opacity · mask` to the untouched stroke target (premultiplied colour or r8 grey).
+// `opacity · mask` to the untouched stroke target (premultiplied colour or r8 grey). With a
+// selection clip (`u_useClip`) the effect is further multiplied by the r8 clip texture.
 
 /** Per-instance attribute `a_dab = (x, y, diameter, flowAlpha)` in document px. */
 export const DAB_VERTEX_SHADER = `#version 300 es
@@ -73,12 +74,15 @@ uniform float u_opacity;
 uniform int u_mode;           // APPLY_MODE
 uniform vec3 u_color;         // straight 0..1
 uniform float u_grey;         // 0..1
+uniform sampler2D u_clip;     // selection coverage in .r (r8, target pixels)
+uniform bool u_useClip;
 out vec4 outColor;
 
 void main() {
   ivec2 pixel = ivec2(gl_FragCoord.xy);
   vec4 dst = texelFetch(u_target, pixel, 0);
   float as = u_opacity * clamp(texelFetch(u_mask, pixel, 0).r, 0.0, 1.0);
+  if (u_useClip) as *= texelFetch(u_clip, pixel, 0).r;
   switch (u_mode) {
     case 0: outColor = vec4(u_color * as, as) + dst * (1.0 - as); break;
     case 1: outColor = dst * (1.0 - as); break;

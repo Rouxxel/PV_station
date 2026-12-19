@@ -201,6 +201,60 @@ test('opacity 0.5 caps many overlapping dabs at 0.5 coverage', async ({ page }) 
   }
 });
 
+for (const kind of ['rgba8', 'r8'] as const) {
+  test(`a selection clip on an ${kind} target matches referenceStroke`, async ({ page }) => {
+    const width = 64;
+    const height = 48;
+    // Left third unselected, middle third ramps 0..255, right third fully selected.
+    const clip = Array.from({ length: width * height }, (_, i) => {
+      const x = i % width;
+      if (x < 21) return 0;
+      if (x >= 43) return 255;
+      return Math.round(((x - 21) / 21) * 255);
+    });
+    const pixels =
+      kind === 'r8' ? maskBackground(width, height, 12) : rgbaBackground(width, height, 13);
+    const result = await page.evaluate(
+      (args) => {
+        const harness = window.__harness?.['brush'] as unknown as BrushHarness;
+        return harness.strokeCase({
+          ...args.input,
+          params: { ...args.input.params, clip: new Uint8Array(args.clip) },
+        });
+      },
+      {
+        clip,
+        input: {
+          kind,
+          width,
+          height,
+          pixels,
+          points: [
+            { x: 2, y: 24, pressure: 1 },
+            { x: 62, y: 24, pressure: 1 },
+          ],
+          params: { size: 30, hardness: 0.6, opacity: 0.9, color: [20, 200, 90], grey: 230 },
+          batches: 4,
+        } satisfies StrokeCase,
+      },
+    );
+    const channels = kind === 'r8' ? 1 : 4;
+    expect(mismatches(result.gpu, result.cpu, channels)).toEqual([]);
+    // Unselected pixels are bit-identical to the input; the selected part changed.
+    const changedOutside: number[] = [];
+    let changedInside = 0;
+    for (let i = 0; i < width * height; i++) {
+      const same = Array.from({ length: channels }, (_, k) => i * channels + k).every(
+        (j) => result.gpu[j] === pixels[j],
+      );
+      if (clip[i] === 0 && !same) changedOutside.push(i);
+      if (clip[i] === 255 && !same) changedInside++;
+    }
+    expect(changedOutside).toEqual([]);
+    expect(changedInside).toBeGreaterThan(100);
+  });
+}
+
 test('the brush engine restores the GL state it touches', async ({ page }) => {
   const changed = await page.evaluate(() =>
     (window.__harness?.['brush'] as unknown as BrushHarness).stateIsolation(),

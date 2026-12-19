@@ -7,12 +7,15 @@
 // src/render/shaders/brush.glsl.ts. Dab coordinates are target pixels (a layer with an offset
 // translates them before calling).
 //
+// Selection clip: `params.clip` (target-sized coverage bytes) is uploaded as an r8 texture for
+// the stroke and multiplies the applied effect, so unselected pixels keep their exact value.
+//
 // Precision: the stroke mask is R16F (11 significant bits) when float render targets exist,
 // so a stroke matches the CPU reference within 1-2/255; without them it falls back to R8 and
 // every overlapping dab re-quantises the mask to 8 bits.
 //
 // GL state: every public method restores the bindings and the fixed-function state it touches
-// (framebuffers, viewport, program, texture units 0-1, VAO, array buffer, blend, scissor, clear
+// (framebuffers, viewport, program, texture units 0-2, VAO, array buffer, blend, scissor, clear
 // colour), so the engine can run between renderer passes.
 
 import {
@@ -20,8 +23,8 @@ import {
   dabRect,
   maskGrey,
   unionRect,
-  type BrushParams,
   type Dab,
+  type StrokeApplyParams,
 } from '../core/brush/dabs.ts';
 import type { Rect } from '../core/document/types.ts';
 import { createProgram, drawFullscreenTriangle, FULLSCREEN_VERTEX_SHADER } from './gl/program.ts';
@@ -34,7 +37,7 @@ import {
   DAB_VERTEX_SHADER,
 } from './shaders/brush.glsl.ts';
 
-export type StrokeParams = Pick<BrushParams, 'hardness' | 'opacity' | 'mode' | 'color' | 'grey'>;
+export type StrokeParams = StrokeApplyParams;
 
 export interface StrokeResult {
   /** Target with the stroke applied; owned by the caller (release it to the pool). */
@@ -54,6 +57,8 @@ interface ActiveStroke {
   target: PooledTexture;
   result: PooledTexture;
   params: StrokeParams;
+  /** Selection clip texture (r8, target-sized), or null without a selection. */
+  clip: PooledTexture | null;
   dirty: Rect | null;
   /** Area whose result is older than the mask. */
   stale: Rect | null;
@@ -61,6 +66,8 @@ interface ActiveStroke {
 
 const TARGET_UNIT = 0;
 const MASK_UNIT = 1;
+const CLIP_UNIT = 2;
+const UNITS = [TARGET_UNIT, MASK_UNIT, CLIP_UNIT];
 const FLOATS_PER_DAB = 4;
 
 export class BrushEngine {
@@ -104,11 +111,23 @@ export class BrushEngine {
       throw new Error('A stroke is already in progress; end or cancel it first.');
     }
     const { gl } = this;
+    const clipData = params.clip ?? null;
+    if (clipData && clipData.length !== target.width * target.height) {
+      throw new RangeError(
+        `Stroke clip must have ${target.width * target.height} values, got ${clipData.length}.`,
+      );
+    }
     const mask = this.maskFor(target.width, target.height);
     let result: PooledTexture | undefined;
+    let clip: PooledTexture | null = null;
     withSavedState(gl, () => {
       // Allocating a pooled texture rebinds the framebuffer, so it happens inside the guard.
       result = this.pool.acquire(target.requestedFormat, target.width, target.height);
+      if (clipData) {
+        // Uploads bind on the active unit: use the clip's own unit, restored by the guard.
+        gl.activeTexture(gl.TEXTURE0 + CLIP_UNIT);
+        clip = this.pool.uploadMask(clipData, target.width, target.height);
+      }
       gl.disable(gl.SCISSOR_TEST);
       gl.colorMask(true, true, true, true);
       gl.bindFramebuffer(gl.FRAMEBUFFER, mask.framebuffer);
@@ -121,7 +140,7 @@ export class BrushEngine {
       gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     });
     if (!result) throw new Error('Stroke result texture was not allocated.');
-    this.stroke = { target, result, params: { ...params }, dirty: null, stale: null };
+    this.stroke = { target, result, params: { ...params }, clip, dirty: null, stale: null };
   }
 
   /** Stamps dabs into the stroke mask; the result texture follows on the next preview/end. */
@@ -172,6 +191,7 @@ export class BrushEngine {
     const stroke = this.requireStroke();
     this.applyStale(stroke);
     this.stroke = null;
+    if (stroke.clip) this.pool.release(stroke.clip);
     return { texture: stroke.result, dirtyRect: stroke.dirty };
   }
 
@@ -179,6 +199,7 @@ export class BrushEngine {
   cancelStroke(): void {
     if (!this.stroke) return;
     this.pool.release(this.stroke.result);
+    if (this.stroke.clip) this.pool.release(this.stroke.clip);
     this.stroke = null;
   }
 
@@ -231,6 +252,10 @@ export class BrushEngine {
         params.color[2] / 255,
       );
       gl.uniform1f(program.uniform('u_grey'), maskGrey(params) / 255);
+      gl.activeTexture(gl.TEXTURE0 + CLIP_UNIT);
+      gl.bindTexture(gl.TEXTURE_2D, stroke.clip?.texture ?? null);
+      gl.uniform1i(program.uniform('u_clip'), CLIP_UNIT);
+      gl.uniform1i(program.uniform('u_useClip'), stroke.clip ? 1 : 0);
       drawFullscreenTriangle(gl);
     });
     stroke.stale = null;
@@ -287,7 +312,7 @@ function withSavedState(gl: WebGL2RenderingContext, draw: () => void): void {
   const viewport = gl.getParameter(gl.VIEWPORT) as Int32Array;
   const program = gl.getParameter(gl.CURRENT_PROGRAM) as WebGLProgram | null;
   const activeTexture = gl.getParameter(gl.ACTIVE_TEXTURE) as number;
-  const textures = [TARGET_UNIT, MASK_UNIT].map((unit) => {
+  const textures = UNITS.map((unit) => {
     gl.activeTexture(gl.TEXTURE0 + unit);
     return gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null;
   });
@@ -315,7 +340,7 @@ function withSavedState(gl: WebGL2RenderingContext, draw: () => void): void {
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFramebuffer);
     gl.viewport(viewport[0] ?? 0, viewport[1] ?? 0, viewport[2] ?? 0, viewport[3] ?? 0);
     gl.useProgram(program);
-    [TARGET_UNIT, MASK_UNIT].forEach((unit, i) => {
+    UNITS.forEach((unit, i) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, textures[i] ?? null);
     });

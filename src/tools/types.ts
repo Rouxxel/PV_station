@@ -3,7 +3,7 @@
 // history.
 
 import type { Shortcut } from '../app/shortcuts';
-import type { BrushParams, Dab } from '../core/brush/dabs';
+import type { Dab, StrokeApplyParams } from '../core/brush/dabs';
 import type { BufferId, Document, Rect } from '../core/document/types';
 import type { Viewport } from '../core/geometry/viewport';
 import type { Command } from '../core/history/history';
@@ -93,8 +93,11 @@ export interface StrokeRenderer {
   cancelStroke(): void;
 }
 
-/** The brush parameters a stroke session needs (`BrushParams` from `core/brush/dabs`). */
-export type StrokeParams = Pick<BrushParams, 'hardness' | 'opacity' | 'mode' | 'color' | 'grey'>;
+/**
+ * The brush parameters a stroke session needs (`BrushParams` from `core/brush/dabs`), including
+ * the optional selection `clip` in the buffer's pixels.
+ */
+export type StrokeParams = StrokeApplyParams;
 
 /**
  * Renderer handle given to tools. Members are optional: a view without a GPU renderer passes
