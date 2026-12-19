@@ -1,0 +1,52 @@
+/*
+ * Status bar (AESTHETICS.md §4.5, §6.3): mono --type-label compartments separated by 1px
+ * full-height hairline seams. Tokens only.
+ */
+
+.statusbar.slot {
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.statusbar__cell {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 100%;
+  padding: 0 var(--sp-2);
+  white-space: nowrap;
+  border-left: var(--line) solid var(--hairline);
+}
+
+.statusbar__cell:first-child {
+  border-left: none;
+}
+
+.statusbar__cell .num {
+  color: var(--text-1);
+}
+
+.statusbar__unit {
+  color: var(--text-3);
+}
+
+.statusbar__cell[data-tone='warn'] {
+  color: var(--warn-ink);
+}
+
+.statusbar__cell[data-tone='fault'] {
+  color: var(--fault-ink);
+}
+
+.statusbar__spacer {
+  flex: 1 1 auto;
+  align-self: stretch;
+  border-left: var(--line) solid var(--hairline);
+}
