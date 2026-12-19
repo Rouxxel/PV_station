@@ -299,6 +299,7 @@ class CanvasController {
         }
       }),
       subscribeMaskUi(() => this.requestFrame()),
+      this.renderer?.subscribePasses(() => this.requestFrame()) ?? (() => {}),
       viewportStore.subscribe((state, previous) => {
         const id = this.store.getState().activeDocumentId;
         if (id !== null && state.viewports[id] !== previous.viewports[id]) this.requestFrame();

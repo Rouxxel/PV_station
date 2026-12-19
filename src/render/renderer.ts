@@ -51,6 +51,11 @@ export interface OverlayPass {
   draw(ctx: OverlayPassContext): void;
   /** True when the pass needs a redraw even though the document and viewport did not change. */
   isDirty?(): boolean;
+  /**
+   * Registers a listener called when the pass wants a new frame by itself (an animation step, a
+   * preview change); returns the unsubscribe function.
+   */
+  subscribe?(onChange: () => void): () => void;
 }
 
 export interface RendererStats {
@@ -143,6 +148,14 @@ export class Renderer {
 
   get canvas(): HTMLCanvasElement | null {
     return this.context?.canvas ?? null;
+  }
+
+  /** Calls `listener` whenever an overlay pass asks for a new frame; returns the unsubscribe. */
+  subscribePasses(listener: () => void): () => void {
+    const unsubscribes = this.passes.map((pass) => pass.subscribe?.(listener));
+    return () => {
+      for (const unsubscribe of unsubscribes) unsubscribe?.();
+    };
   }
 
   /** Creates the GL context on `canvas`. Re-attaching moves every buffer to the new context. */
