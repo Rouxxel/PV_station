@@ -33,8 +33,6 @@ test('slots have their specified sizes at 1280x800', async ({ page }) => {
   expectNear((await box(page, 'tabs')).height, 24);
   expectNear((await box(page, 'dock')).width, 280);
   expectNear((await box(page, 'status')).height, 22);
-  expectNear((await box(page, 'ruler-top')).height, 16);
-  expectNear((await box(page, 'ruler-left')).width, 16);
 
   // 1px chassis seams between regions; the grid fills the viewport exactly.
   const menu = await box(page, 'menu');
@@ -49,6 +47,40 @@ test('slots have their specified sizes at 1280x800', async ({ page }) => {
   expect(properties.y).toBeLessThan(layers.y);
   expectNear(layers.y - (properties.y + properties.height), 1);
   await expect(page.locator('[data-slot="layers"] .caption')).toHaveText('LAYERS');
+});
+
+test('ruler tracks are 16px when shown and collapse when hidden', async ({ page }) => {
+  const area = await box(page, 'canvas-area');
+  const tabs = await box(page, 'tabs');
+
+  // Hidden (the default): no ruler tracks, the pasteboard fills the area under the tabs.
+  await expect(page.locator('[data-slot="ruler-top"]')).toBeHidden();
+  await expect(page.locator('[data-slot="ruler-left"]')).toBeHidden();
+  let canvas = await box(page, 'canvas');
+  expectNear(canvas.x, area.x);
+  expectNear(canvas.width, area.width);
+  expectNear(canvas.y - (tabs.y + tabs.height), 1);
+  expectNear(canvas.y + canvas.height, area.y + area.height);
+
+  // Shown: 16px rulers top and left with 1px seams, the pasteboard gives up exactly that room.
+  await page.keyboard.press('Control+r');
+  await expect(page.locator('[data-slot="ruler-top"]')).toBeVisible();
+  const top = await box(page, 'ruler-top');
+  const left = await box(page, 'ruler-left');
+  expectNear(top.height, 16);
+  expectNear(left.width, 16);
+  canvas = await box(page, 'canvas');
+  expectNear(canvas.x, area.x + 16 + 1);
+  expectNear(canvas.y, tabs.y + tabs.height + 1 + 16 + 1);
+  expectNear(canvas.x + canvas.width, area.x + area.width);
+  expectNear(canvas.y + canvas.height, area.y + area.height);
+
+  // Hidden again: the tracks collapse back.
+  await page.keyboard.press('Control+r');
+  await expect(page.locator('[data-slot="ruler-top"]')).toBeHidden();
+  canvas = await box(page, 'canvas');
+  expectNear(canvas.x, area.x);
+  expectNear(canvas.y - (tabs.y + tabs.height), 1);
 });
 
 for (const theme of ['carbon', 'lab'] as const) {

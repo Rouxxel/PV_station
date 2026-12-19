@@ -304,7 +304,7 @@ input[type='number'],
   background: var(--surface-2);
 }
 
-/* Canvas area: tabs on top, 16px rulers top/left, pasteboard fills the rest. */
+/* Canvas area: tabs on top, 16px rulers top/left when shown, pasteboard fills the rest. */
 .canvas-area {
   display: grid;
   min-width: 0;
@@ -337,6 +337,21 @@ input[type='number'],
 
 .canvas-area > [data-slot='canvas'] {
   grid-area: canvas;
+}
+
+/* Rulers hidden: their tracks collapse and the pasteboard takes the whole area under the tabs. */
+.canvas-area[data-rulers='false'] {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 24px minmax(0, 1fr);
+  grid-template-areas:
+    'tabs'
+    'canvas';
+}
+
+.canvas-area[data-rulers='false'] > .ruler-corner,
+.canvas-area[data-rulers='false'] > [data-slot='ruler-top'],
+.canvas-area[data-rulers='false'] > [data-slot='ruler-left'] {
+  display: none;
 }
 
 /* Colour-critical zone: flat neutral pasteboard, no grain, no pattern, no accents. */
