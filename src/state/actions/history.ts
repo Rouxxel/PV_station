@@ -1,8 +1,48 @@
-// Undoable changes to the active document. Every document edit goes through `commit` so it is
-// recorded in history and marks the document dirty.
+// Undoable changes to the active document. Every document edit goes through `commit` (or
+// `commitPixelCommand` for pixel edits) so it is recorded in history and marks the document dirty.
 
-import type { Command } from '../../core/history/history';
+import {
+  compressSnapshot,
+  extractRect,
+  restoreSnapshot,
+  type BufferLayout,
+  type PixelArray,
+  type PixelRect,
+  type PixelSnapshot,
+} from '../../core/history/compress';
+import type { Command, HistoryStack } from '../../core/history/history';
+import type { BufferId, Document, Layer } from '../../core/document/types';
+import { compressInWorker } from '../historyWorker';
 import { getAppStore, type AppStore, type DocumentEntry } from '../store';
+
+// Pixel commands compress their snapshots asynchronously, so their push lands a little after the
+// edit. Pushes are queued per stack to keep history in edit order: while a stack has a queued
+// push, `commit` queues its push behind it, and `undo`/`redo` refuse (returning false) so they
+// never step over an edit that is not recorded yet.
+const tails = new WeakMap<HistoryStack, Promise<void>>();
+const inFlight = new Set<Promise<void>>();
+
+function enqueuePush(stack: HistoryStack, task: () => Promise<void> | void): Promise<void> {
+  const run = (tails.get(stack) ?? Promise.resolve()).then(task);
+  const tail: Promise<void> = run
+    .catch(() => undefined)
+    .finally(() => {
+      inFlight.delete(tail);
+      if (tails.get(stack) === tail) tails.delete(stack);
+    });
+  tails.set(stack, tail);
+  inFlight.add(tail);
+  return run;
+}
+
+function hasQueuedPush(stack: HistoryStack): boolean {
+  return tails.has(stack);
+}
+
+/** Resolves once every queued history push (pixel snapshot compression) has landed. */
+export async function historySettled(): Promise<void> {
+  while (inFlight.size > 0) await Promise.all(inFlight);
+}
 
 function activeEntry(store: AppStore): [string, DocumentEntry] | null {
   const { activeDocumentId, documents } = store.getState();
@@ -25,25 +65,182 @@ export function commit(command: Command, store: AppStore = getAppStore()): boole
   if (!active) return false;
   const [id, entry] = active;
   const doc = command.apply(entry.doc);
-  entry.history.push(command);
+  const stack = entry.history;
+  if (hasQueuedPush(stack)) void enqueuePush(stack, () => stack.push(command)).catch(() => {});
+  else stack.push(command);
   replaceDoc(store, id, entry, doc);
   return true;
 }
 
-/** Reverts the active document's newest step. Returns false when there is nothing to undo. */
+/**
+ * Reverts the active document's newest step. Returns false when there is nothing to undo, or
+ * while a pixel edit is still being recorded (see `historySettled`).
+ */
 export function undo(store: AppStore = getAppStore()): boolean {
   const active = activeEntry(store);
-  if (!active || !active[1].history.canUndo) return false;
+  if (!active || hasQueuedPush(active[1].history) || !active[1].history.canUndo) return false;
   const [id, entry] = active;
   replaceDoc(store, id, entry, entry.history.undo(entry.doc));
   return true;
 }
 
-/** Re-applies the active document's next redo step. Returns false when there is none. */
+/**
+ * Re-applies the active document's next redo step. Returns false when there is none, or while a
+ * pixel edit is still being recorded.
+ */
 export function redo(store: AppStore = getAppStore()): boolean {
   const active = activeEntry(store);
-  if (!active || !active[1].history.canRedo) return false;
+  if (!active || hasQueuedPush(active[1].history) || !active[1].history.canRedo) return false;
   const [id, entry] = active;
   replaceDoc(store, id, entry, entry.history.redo(entry.doc));
+  return true;
+}
+
+/** A document change that travels with a pixel edit (e.g. adding the layer that is painted). */
+export interface DocChange {
+  apply(doc: Document): Document;
+  revert(doc: Document): Document;
+}
+
+export interface PixelCommandInput {
+  label: string;
+  bufferId: BufferId;
+  /** Dirty rectangle in buffer pixels; only this part of `before`/`after` is retained. */
+  rect: PixelRect;
+  /** The whole buffer before the edit (left untouched). */
+  before: PixelArray;
+  /** The whole buffer after the edit; it becomes the buffer's array in `bufferStore`. */
+  after: PixelArray;
+  docChange?: DocChange;
+  /** Buffer width and channels; looked up in the document (after `docChange`) when omitted. */
+  layout?: BufferLayout;
+}
+
+/** Row width and channels of `bufferId` in `doc`: pixel layers are RGBA, masks document-sized. */
+export function bufferLayoutOf(doc: Document, bufferId: BufferId): BufferLayout | null {
+  const visit = (layers: readonly Layer[]): BufferLayout | null => {
+    for (const layer of layers) {
+      if (layer.kind === 'pixel' && layer.buffer === bufferId) {
+        return { width: layer.width, channels: 4 };
+      }
+      if (layer.mask?.buffer === bufferId) return { width: doc.width, channels: 1 };
+      if (layer.kind === 'group') {
+        const found = visit(layer.children);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  return visit(doc.layers);
+}
+
+/** Replaces `bufferId`'s array (and the `bufferStore` map) so subscribers see the change. */
+function setBuffer(store: AppStore, bufferId: BufferId, pixels: PixelArray): void {
+  const { bufferStore } = store.getState();
+  store.setState({ bufferStore: new Map(bufferStore).set(bufferId, pixels) });
+}
+
+function pasteSnapshot(store: AppStore, width: number, snapshot: PixelSnapshot): void {
+  const current = store.getState().bufferStore.get(snapshot.bufferId);
+  if (!current) throw new Error(`Buffer ${snapshot.bufferId} is not in the buffer store`);
+  setBuffer(store, snapshot.bufferId, restoreSnapshot(current, width, snapshot));
+}
+
+/**
+ * A command that pastes the after/before snapshot into a fresh copy of the buffer. `bytes` is
+ * the compressed size of both snapshots.
+ */
+function pixelCommand(
+  store: AppStore,
+  label: string,
+  width: number,
+  before: PixelSnapshot,
+  after: PixelSnapshot,
+  docChange: DocChange | undefined,
+): Command {
+  return {
+    label,
+    bytes: before.data.byteLength + after.data.byteLength,
+    apply(doc) {
+      const next = docChange ? docChange.apply(doc) : doc;
+      pasteSnapshot(store, width, after);
+      return next;
+    },
+    revert(doc) {
+      const next = docChange ? docChange.revert(doc) : doc;
+      pasteSnapshot(store, width, before);
+      return next;
+    },
+  };
+}
+
+/** Compresses `raw` in the worker; if the worker fails, recompresses `rect` of `buffer` here. */
+async function compressRect(
+  raw: Uint8Array,
+  buffer: PixelArray,
+  layout: BufferLayout,
+  rect: PixelRect,
+): Promise<Uint8Array> {
+  try {
+    return await compressInWorker(raw);
+  } catch {
+    return compressSnapshot(extractRect(buffer, layout, rect));
+  }
+}
+
+/**
+ * Records a pixel edit of the active document. The store is updated at once (`after` becomes the
+ * buffer's array, `docChange` is applied, the document is marked dirty) so painting feels
+ * instant; the before/after dirty rects are then compressed off the main thread and the command
+ * is pushed once they are ready. Resolves to false (changing nothing) when no document is open.
+ * Throws, changing nothing, if the buffers or rect do not fit the buffer layout.
+ */
+export async function commitPixelCommand(
+  input: PixelCommandInput,
+  store: AppStore = getAppStore(),
+): Promise<boolean> {
+  const active = activeEntry(store);
+  if (!active) return false;
+  const [id, entry] = active;
+  const { label, bufferId, rect, before, after, docChange } = input;
+  if (before.length !== after.length) {
+    throw new RangeError(`before (${before.length}) and after (${after.length}) sizes differ`);
+  }
+  const doc = docChange ? docChange.apply(entry.doc) : entry.doc;
+  const layout = input.layout ?? bufferLayoutOf(doc, bufferId);
+  if (!layout) throw new Error(`Buffer ${bufferId} is not used by the active document`);
+  const snapshotRect = { ...rect };
+  const rawBefore = extractRect(before, layout, snapshotRect);
+  const rawAfter = extractRect(after, layout, snapshotRect);
+
+  const { documents, bufferStore } = store.getState();
+  store.setState({
+    bufferStore: new Map(bufferStore).set(bufferId, after),
+    documents: { ...documents, [id]: { ...entry, doc, dirty: true } },
+  });
+
+  const stack = entry.history;
+  await enqueuePush(stack, async () => {
+    const [beforeData, afterData] = await Promise.all([
+      compressRect(rawBefore, before, layout, snapshotRect),
+      compressRect(rawAfter, after, layout, snapshotRect),
+    ]);
+    const snapshot = (data: Uint8Array): PixelSnapshot => ({
+      bufferId,
+      rect: snapshotRect,
+      channels: layout.channels,
+      data,
+    });
+    stack.push(
+      pixelCommand(
+        store,
+        label,
+        layout.width,
+        snapshot(beforeData),
+        snapshot(afterData),
+        docChange,
+      ),
+    );
+  });
   return true;
 }
