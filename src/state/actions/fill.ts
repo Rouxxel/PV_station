@@ -32,9 +32,14 @@
 
 //   neither a layer fill nor a selection-shaped stroke would be what the user sees.
 
+// - Gradient (the Gradient tool): `applyGradient` runs the same pipeline with a gradient source
+//   (`src/core/fill/gradient.ts`): coverage = the selection (or the whole target), one `Gradient`
+//   step, disabled in Quick Mask like Fill. Its points arrive in document px and are moved into
+//   the target's pixels (layer offset) before the engine runs; the block origin goes with them.
+
 import { findLayer } from '../../core/document/ops';
 
-import type { BlendMode, Document, Selection } from '../../core/document/types';
+import type { BlendMode, Document, Rect, Selection } from '../../core/document/types';
 
 import { parseHex } from '../../core/color/convert';
 
@@ -50,6 +55,16 @@ import {
   type SolidFill,
   type StrokeLocation,
 } from '../../core/fill/fillReference';
+
+import {
+  gradientBlockReference,
+  gradientStops,
+  isGradientFill,
+  type BlockFill,
+  type GradientColors,
+  type GradientPoint,
+  type GradientShape,
+} from '../../core/fill/gradient';
 
 import { getAppStore, type AppState, type AppStore, type Colors } from '../store';
 
@@ -78,6 +93,19 @@ export interface FillOptions {
 
   opacity: number;
 
+  blendMode: BlendMode;
+}
+
+/** Options of the Gradient tool's `applyGradient`. */
+export interface GradientOptions {
+  shape: GradientShape;
+  colors: GradientColors;
+  reverse: boolean;
+  /** Document px (fractional). */
+  start: GradientPoint;
+  end: GradientPoint;
+  /** 0–1. */
+  opacity: number;
   blendMode: BlendMode;
 }
 
@@ -112,7 +140,7 @@ export type FillEngine = (
 
   coverage: Uint8Array | null,
 
-  fill: SolidFill,
+  fill: BlockFill,
 ) => Uint8Array | Uint8ClampedArray | null;
 
 let engine: FillEngine | null = null;
@@ -234,19 +262,45 @@ function keepUncovered(
 }
 
 /**
-
- * Fills the active target through document-sized `coverage` (null = the whole target) and
-
- * records one pixel command labelled `label`. Resolves to false when nothing was recorded.
-
+ * `fill` placed on a block at `rect` of a target at (`offsetX`, `offsetY`) in the document:
+ * gradient points move from document px into target px and carry the block origin.
  */
+function placeFill(fill: BlockFill, offsetX: number, offsetY: number, rect: Rect): BlockFill {
+  if (!isGradientFill(fill)) return fill;
+  const { start, end } = fill.gradient;
+  return {
+    ...fill,
+    gradient: {
+      ...fill.gradient,
+      start: { x: start.x - offsetX, y: start.y - offsetY },
+      end: { x: end.x - offsetX, y: end.y - offsetY },
+    },
+    origin: { x: rect.x, y: rect.y },
+  };
+}
 
+/** The CPU reference for any block fill. */
+export function blockFillReference(
+  block: FillBlock,
+  coverage: Uint8Array | null,
+  fill: BlockFill,
+): Uint8Array | Uint8ClampedArray {
+  return isGradientFill(fill)
+    ? gradientBlockReference(block, coverage, fill)
+    : fillBlockReference(block, coverage, fill);
+}
+
+/**
+ * Fills the active target through document-sized `coverage` (null = the whole target) and
+ * records one pixel command labelled `label`. Gradient points in `docFill` are document px.
+ * Resolves to false when nothing was recorded.
+ */
 async function fillTarget(
   label: string,
 
   coverage: Uint8Array | null,
 
-  fill: SolidFill,
+  docFill: BlockFill,
 
   store: AppStore,
 
@@ -310,6 +364,8 @@ async function fillTarget(
 
   const blockCoverage = clip ? extractBlock(clip, width, 1, rect) : null;
 
+  const fill = placeFill(docFill, target.offsetX, target.offsetY, rect);
+
   let filled: Uint8Array | Uint8ClampedArray | null = null;
 
   if (fillEngine) {
@@ -325,7 +381,7 @@ async function fillTarget(
   if (filled && filled.length === block.pixels.length) {
     keepUncovered(filled, block, blockCoverage);
   } else {
-    filled = fillBlockReference(block, blockCoverage, fill);
+    filled = blockFillReference(block, blockCoverage, fill);
   }
 
   if (sameBytes(filled, block.pixels)) return false;
@@ -464,4 +520,36 @@ export async function fillRegion(
   const selection = activeSelection(doc);
   const region = selection ? multiplyCoverage(coverage, selection.alpha) : coverage;
   return fillTarget(label, region, fill, store, fillEngine);
+}
+
+/**
+ * The Gradient tool: fills the selection (or the whole layer/mask without one) with a linear or
+ * radial gradient from the foreground colour to the background colour or to transparent, as
+ * one `Gradient` step. Resolves to false (changing nothing) on a refusing target, in Quick Mask,
+ * for invalid colours or when no pixel would change.
+ */
+export async function applyGradient(
+  options: GradientOptions,
+  store: AppStore = getAppStore(),
+  fillEngine: FillEngine | null = engine,
+): Promise<boolean> {
+  const state = store.getState();
+  const active = activeDoc(state);
+  if (!active) return false;
+  const fg = hexRgb(state.colors.fg);
+  const bg = hexRgb(state.colors.bg);
+  if (!fg || !bg) return false;
+  const [from, to] = gradientStops(fg, bg, options.colors, options.reverse);
+  const selection = activeSelection(active[1]);
+  return fillTarget(
+    'Gradient',
+    selection?.alpha ?? null,
+    {
+      gradient: { shape: options.shape, start: options.start, end: options.end, from, to },
+      opacity: options.opacity,
+      blendMode: options.blendMode,
+    },
+    store,
+    fillEngine,
+  );
 }

@@ -74,6 +74,70 @@ function checkBlock(block: FillBlock, coverage: Uint8Array | null): void {
 }
 
 /**
+ * Straight colour (0–1) and alpha (0–1) of a fill source at a block pixel, plus the grey (0–1)
+ * it paints on masks. `x`, `y` are block pixel indices; the source writes into `out`.
+ */
+export type FillSourceSampler = (x: number, y: number, out: FillSourceSample) => void;
+
+/** `[r, g, b, a, grey]`, all 0–1 (see `FillSourceSampler`). */
+export type FillSourceSample = Float64Array;
+
+/**
+ * The block with a per-pixel source composited through `coverage` (block-sized bytes, null =
+ * everywhere) at `opacity` (0–1) with `blendMode`; a new array of the block's type. Pixels whose
+ * effective alpha (opacity · source alpha · coverage) is 0 keep their exact bytes. Shared by
+ * solid fills and gradients (`gradient.ts`); the GPU fill pass mirrors it.
+ */
+export function compositeBlock(
+  block: FillBlock,
+  coverage: Uint8Array | null,
+  opacity: number,
+  blendMode: BlendMode,
+  source: FillSourceSampler,
+): Uint8Array | Uint8ClampedArray {
+  checkBlock(block, coverage);
+  const { pixels, width, height, channels } = block;
+  const out = pixels.slice();
+  const op = clamp01(opacity);
+  if (op === 0) return out;
+  const blend = BLEND_FUNCTIONS[blendMode];
+  const sample: FillSourceSample = new Float64Array(5);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      const cov = coverage ? coverage[i]! : 255;
+      if (cov === 0) continue;
+      source(x, y, sample);
+      const as = (op * sample[3]! * cov) / 255;
+      if (as <= 0) continue;
+      if (channels === 1) {
+        const v = pixels[i]! / 255;
+        const grey = sample[4]!;
+        out[i] = Math.round(255 * clamp01(v + as * (blend(v, grey) - v)));
+        continue;
+      }
+      const o = i * 4;
+      const ab = pixels[o + 3]! / 255;
+      const ao = as + ab * (1 - as);
+      const alpha = Math.round(ao * 255);
+      out[o + 3] = alpha;
+      for (let c = 0; c < 3; c++) {
+        if (alpha === 0) {
+          out[o + c] = 0;
+          continue;
+        }
+        const cb = pixels[o + c]! / 255;
+        const s = sample[c]!;
+        const co = s * as * (1 - ab) + cb * ab * (1 - as) + as * ab * blend(cb, s);
+        out[o + c] = Math.round(255 * clamp01(co / ao));
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * The block with `fill` composited through `coverage` (block-sized bytes, null = everywhere);
  * a new array of the block's type.
  */
@@ -82,48 +146,16 @@ export function fillBlockReference(
   coverage: Uint8Array | null,
   fill: SolidFill,
 ): Uint8Array | Uint8ClampedArray {
-  checkBlock(block, coverage);
-  const { pixels, width, height, channels } = block;
-  const out = pixels.slice();
-  const opacity = clamp01(fill.opacity);
-  if (opacity === 0) return out;
-  const blend = BLEND_FUNCTIONS[fill.blendMode];
-  const count = width * height;
-
-  if (channels === 1) {
-    const grey = fillGrey(fill.color) / 255;
-    for (let i = 0; i < count; i++) {
-      const cov = coverage ? coverage[i]! : 255;
-      if (cov === 0) continue;
-      const as = (opacity * cov) / 255;
-      const v = pixels[i]! / 255;
-      out[i] = Math.round(255 * clamp01(v + as * (blend(v, grey) - v)));
-    }
-    return out;
-  }
-
-  const cs = fill.color.map((c) => c / 255) as unknown as [number, number, number];
-  for (let i = 0; i < count; i++) {
-    const cov = coverage ? coverage[i]! : 255;
-    if (cov === 0) continue;
-    const as = (opacity * cov) / 255;
-    const o = i * 4;
-    const ab = pixels[o + 3]! / 255;
-    const ao = as + ab * (1 - as);
-    const alpha = Math.round(ao * 255);
-    out[o + 3] = alpha;
-    for (let c = 0; c < 3; c++) {
-      if (alpha === 0) {
-        out[o + c] = 0;
-        continue;
-      }
-      const cb = pixels[o + c]! / 255;
-      const s = cs[c]!;
-      const co = s * as * (1 - ab) + cb * ab * (1 - as) + as * ab * blend(cb, s);
-      out[o + c] = Math.round(255 * clamp01(co / ao));
-    }
-  }
-  return out;
+  const [r, g, b] = fill.color;
+  const grey = fillGrey(fill.color) / 255;
+  const cs = [r / 255, g / 255, b / 255];
+  return compositeBlock(block, coverage, fill.opacity, fill.blendMode, (_x, _y, out) => {
+    out[0] = cs[0]!;
+    out[1] = cs[1]!;
+    out[2] = cs[2]!;
+    out[3] = 1;
+    out[4] = grey;
+  });
 }
 
 /** Bounds of the non-zero coverage (`width × height` bytes), or null when nothing is covered. */

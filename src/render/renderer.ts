@@ -24,11 +24,14 @@
 //
 // Fills: `fillPixels(block, coverage, fill)` runs the fill pass (`shaders/fill.glsl.ts`) on a
 // block of CPU pixels (straight RGBA8 or mask bytes) and returns the filled block. It needs no
-// document, so a headless renderer can serve Edit > Fill / Stroke.
+// document, so a headless renderer can serve Edit > Fill / Stroke and the Gradient tool (a
+// `GradientFill` selects the linear/radial source; its points are in target pixels and its
+// `origin` places the block in the target).
 
 import type { Dab } from '../core/brush/dabs.ts';
 import type { BufferId, Document, Layer, Rect } from '../core/document/types.ts';
-import { fillGrey, type FillBlock, type SolidFill } from '../core/fill/fillReference.ts';
+import { fillGrey, type FillBlock } from '../core/fill/fillReference.ts';
+import { isGradientFill, type BlockFill } from '../core/fill/gradient.ts';
 import { docToClipMatrix, type Mat3, type Viewport } from '../core/geometry/viewport.ts';
 import { BrushEngine, type StrokeParams } from './brushEngine.ts';
 import { GpuCompositor } from './compositor.ts';
@@ -449,7 +452,7 @@ export class Renderer {
    * ±2/255 (exact for uncovered pixels on float targets; callers that need byte-exact untouched
    * pixels keep their own bytes where coverage is 0).
    */
-  fillPixels(block: FillBlock, coverage: Uint8Array | null, fill: SolidFill): BufferPixels | null {
+  fillPixels(block: FillBlock, coverage: Uint8Array | null, fill: BlockFill): BufferPixels | null {
     const state = this.state;
     if (!state || this.context?.isLost() !== false) return null;
     const { gl } = this.requireContext();
@@ -491,16 +494,41 @@ export class Renderer {
       gl.uniform1i(program.uniform('u_useCoverage'), cover ? 1 : 0);
       gl.uniform1i(program.uniform('u_isMask'), isMask ? 1 : 0);
       gl.uniform1i(program.uniform('u_mode'), BLEND_MODE_INDEX[fill.blendMode]);
-      gl.uniform1i(program.uniform('u_source'), FILL_SOURCE.solid);
-      gl.uniform3f(
-        program.uniform('u_color'),
-        fill.color[0] / 255,
-        fill.color[1] / 255,
-        fill.color[2] / 255,
-      );
-      gl.uniform1f(program.uniform('u_grey'), fillGrey(fill.color) / 255);
+      if (isGradientFill(fill)) {
+        const { shape, start, end, from, to } = fill.gradient;
+        gl.uniform1i(
+          program.uniform('u_source'),
+          shape === 'linear' ? FILL_SOURCE.gradientLinear : FILL_SOURCE.gradientRadial,
+        );
+        gl.uniform2f(program.uniform('u_gradStart'), start.x, start.y);
+        gl.uniform2f(program.uniform('u_gradEnd'), end.x, end.y);
+        gl.uniform4f(
+          program.uniform('u_color0'),
+          from[0] / 255,
+          from[1] / 255,
+          from[2] / 255,
+          from[3] / 255,
+        );
+        gl.uniform4f(
+          program.uniform('u_color1'),
+          to[0] / 255,
+          to[1] / 255,
+          to[2] / 255,
+          to[3] / 255,
+        );
+        gl.uniform2i(program.uniform('u_origin'), fill.origin?.x ?? 0, fill.origin?.y ?? 0);
+      } else {
+        gl.uniform1i(program.uniform('u_source'), FILL_SOURCE.solid);
+        gl.uniform3f(
+          program.uniform('u_color'),
+          fill.color[0] / 255,
+          fill.color[1] / 255,
+          fill.color[2] / 255,
+        );
+        gl.uniform1f(program.uniform('u_grey'), fillGrey(fill.color) / 255);
+        gl.uniform2i(program.uniform('u_origin'), 0, 0);
+      }
       gl.uniform1f(program.uniform('u_opacity'), Math.min(1, Math.max(0, fill.opacity)));
-      gl.uniform2i(program.uniform('u_origin'), 0, 0);
       drawFullscreenTriangle(gl);
       this.stats.drawCount++;
       gl.bindTexture(gl.TEXTURE_2D, null);
