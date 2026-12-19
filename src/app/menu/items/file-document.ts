@@ -22,7 +22,7 @@ export function requestCloseDocument(id: string): void {
     return;
   }
   openConfirm({
-    title: `SAVE CHANGES TO "${entry.doc.name}"?`,
+    title: { label: 'SAVE CHANGES TO', name: entry.doc.name, suffix: '?' },
     message: 'Changes made since the document was opened are lost if it closes without saving.',
     actions: [
       { label: "Don't Save", variant: 'destructive', run: () => closeDocument(id) },

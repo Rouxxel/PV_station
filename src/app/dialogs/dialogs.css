@@ -79,6 +79,12 @@
   white-space: nowrap;
 }
 
+/* A file or document name inside a title is human text: real case, no tracking (§3.5). */
+.dialog__name {
+  letter-spacing: 0;
+  text-transform: none;
+}
+
 .dialog__body {
   display: flex;
   flex-direction: column;

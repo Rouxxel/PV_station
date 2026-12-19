@@ -94,7 +94,7 @@ describe('file names', () => {
 
 describe('failure copy', () => {
   it('names the file in the title, or the action alone', () => {
-    expect(failureTitle('open', 'photo.png')).toBe('CANNOT OPEN "photo.png"');
+    expect(failureTitle('open', 'Photo.png')).toEqual({ label: 'CANNOT OPEN', name: 'Photo.png' });
     expect(failureTitle('export', null)).toBe('CANNOT EXPORT FILE');
   });
 
@@ -160,7 +160,7 @@ describe('openImage', () => {
     answer('C:\\pics\\broken.png');
     expect(await openImage()).toEqual({
       status: 'failed',
-      title: 'CANNOT OPEN "broken.png"',
+      title: { label: 'CANNOT OPEN', name: 'broken.png' },
       reason: 'The image data is damaged or incomplete.',
     });
   });
@@ -170,13 +170,13 @@ describe('openImage', () => {
     answer('/docs/notes.txt');
     expect(await openImage()).toMatchObject({
       status: 'failed',
-      title: 'CANNOT OPEN "notes.txt"',
+      title: { label: 'CANNOT OPEN', name: 'notes.txt' },
       reason: 'The file is not a PNG, JPEG or WebP image.',
     });
     answer('/docs/gone.png');
     expect(await openImage()).toMatchObject({
       status: 'failed',
-      title: 'CANNOT OPEN "gone.png"',
+      title: { label: 'CANNOT OPEN', name: 'gone.png' },
       reason: 'The file was not found.',
     });
   });
@@ -214,7 +214,7 @@ describe('exportImage', () => {
     answer('/out/taken.png');
     expect(await exportImage(doc, buffers, { format: 'png', quality: 90 })).toEqual({
       status: 'failed',
-      title: 'CANNOT EXPORT "taken.png"',
+      title: { label: 'CANNOT EXPORT', name: 'taken.png' },
       reason: 'Access to the file was denied.',
     });
   });
@@ -233,7 +233,10 @@ describe('exportImage', () => {
         quality: 90,
       },
     );
-    expect(result).toMatchObject({ status: 'failed', title: 'CANNOT EXPORT "grouped.png"' });
+    expect(result).toMatchObject({
+      status: 'failed',
+      title: { label: 'CANNOT EXPORT', name: 'grouped.png' },
+    });
   });
 });
 
@@ -367,7 +370,10 @@ describe('saveProject / openProject', () => {
   it('reports write and format failures with the file name and a fixed reason', async () => {
     const { doc } = layeredDocument();
     const missing = await saveProject(doc, buffersOf({}), '/virtual/x.pvs');
-    expect(missing).toMatchObject({ status: 'failed', title: 'CANNOT SAVE "x.pvs"' });
+    expect(missing).toMatchObject({
+      status: 'failed',
+      title: { label: 'CANNOT SAVE', name: 'x.pvs' },
+    });
     expect(failureReason('save', new NativeError('io-error'))).toBe(
       'The file could not be written.',
     );
@@ -375,7 +381,7 @@ describe('saveProject / openProject', () => {
     await writeFileAtomic('/virtual/bad.pvs', new Uint8Array([1, 2, 3]));
     expect(await openProject('/virtual/bad.pvs')).toEqual({
       status: 'failed',
-      title: 'CANNOT OPEN "bad.pvs"',
+      title: { label: 'CANNOT OPEN', name: 'bad.pvs' },
       reason: 'FILE IS DAMAGED: it is not a readable PV Station project.',
     });
     expect(failureReason('open', new ProjectFormatError('UNSUPPORTED_VERSION', 'x'))).toMatch(
