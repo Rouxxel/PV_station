@@ -1,0 +1,255 @@
+/* Toolbar, options bar, colour swatches and tooltips (AESTHETICS.md §4.5, §5.1, §5.7). Tokens only. */
+
+/* ------------------------------------------------------------- toolbar */
+
+.slot.toolbar {
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-1) 0;
+}
+
+.toolbar__tools {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: 0;
+}
+
+.toolbar__button {
+  flex: 0 0 auto;
+}
+
+.toolbar__icon {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+
+.toolbar__letter {
+  font-family: var(--font-mono);
+  font-size: var(--type-value-size);
+  line-height: var(--type-value-lh);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: uppercase;
+}
+
+/* -------------------------------------------------------------- swatches */
+
+.swatches {
+  position: relative;
+  flex: 0 0 auto;
+  width: var(--sp-8);
+  height: var(--sp-8);
+  margin-top: auto;
+}
+
+.swatches__swatch {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: 0;
+  /* Inner ring keeps a black or white swatch readable against the module surface. */
+  box-shadow: inset 0 0 0 1px var(--surface-1);
+  cursor: pointer;
+}
+
+.swatches__swatch--fg {
+  top: 0;
+  left: 0;
+  z-index: 1;
+}
+
+.swatches__swatch--bg {
+  top: var(--sp-3);
+  left: var(--sp-3);
+}
+
+.swatches__mini {
+  position: absolute;
+  width: var(--sp-3);
+  height: var(--sp-3);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+  background: transparent;
+  cursor: pointer;
+}
+
+.swatches__mini:hover {
+  color: var(--text-1);
+}
+
+.swatches__mini:active {
+  color: var(--accent-ink);
+}
+
+.swatches__mini svg {
+  display: block;
+  width: var(--sp-3);
+  height: var(--sp-3);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+
+.swatches__mini--swap {
+  top: 0;
+  right: 0;
+}
+
+.swatches__mini--reset {
+  bottom: 0;
+  left: 0;
+}
+
+.swatches__swatch:focus-visible,
+.swatches__mini:focus-visible,
+.options-bar__swatch:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+  z-index: 2;
+}
+
+/* ----------------------------------------------------------- options bar */
+
+.slot.options-bar {
+  gap: var(--sp-3);
+}
+
+.options-bar__tool {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  flex: 0 0 auto;
+  padding-right: var(--sp-3);
+  border-right: var(--line) solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 600;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-1);
+  white-space: nowrap;
+}
+
+.options-bar__fields {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.options-bar__field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex: 0 0 auto;
+}
+
+.options-bar__label {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.options-bar__swatch {
+  width: var(--sp-4);
+  height: var(--sp-4);
+  margin: 0;
+  padding: 0;
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: 0;
+  box-shadow: inset 0 0 0 1px var(--surface-1);
+  cursor: pointer;
+}
+
+/* Recessed select (§5.7): looks like a numeric field, mono caret. */
+.select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: var(--h-control);
+  background: var(--surface-recessed);
+  border: var(--line) solid var(--hairline);
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+}
+
+.select:focus-within {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+.select__input {
+  height: 100%;
+  margin: 0;
+  padding: 0 var(--sp-6) 0 var(--sp-1);
+  font-family: var(--font-mono);
+  font-size: var(--type-value-size);
+  line-height: var(--type-value-lh);
+  font-weight: 500;
+  color: var(--text-1);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-control);
+  outline: none;
+  appearance: none;
+  cursor: pointer;
+}
+
+.select__input option {
+  color: var(--text-1);
+  background: var(--surface-1);
+}
+
+.select__caret {
+  position: absolute;
+  right: var(--sp-1);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  color: var(--text-2);
+  pointer-events: none;
+}
+
+/* --------------------------------------------------------------- tooltip */
+
+.tooltip {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  height: var(--h-strip);
+  padding: 0 var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-1);
+  white-space: nowrap;
+  background: var(--surface-2);
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: 0;
+  pointer-events: none;
+}
