@@ -181,6 +181,9 @@ describe('menu model', () => {
     expect(edit.nodes.map((n) => (n.type === 'item' ? n.item.label : n.type))).toEqual([
       'Undo',
       'Redo',
+      'separator',
+      'Fill…',
+      'Stroke…',
     ]);
     const view = menus.find((m) => m.name === 'View')!;
     expect(view.nodes[0]).toMatchObject({ type: 'submenu', label: 'Theme' });

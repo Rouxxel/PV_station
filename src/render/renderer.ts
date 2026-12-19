@@ -21,14 +21,24 @@
 // of the layer tree as a paintable mask buffer under `id` (stroke sessions accept it like a layer
 // mask). It never enters the composite: overlay passes get its texture (the in-progress stroke
 // result while one is open) as `quickMask`, and the selection is hidden from them meanwhile.
+//
+// Fills: `fillPixels(block, coverage, fill)` runs the fill pass (`shaders/fill.glsl.ts`) on a
+// block of CPU pixels (straight RGBA8 or mask bytes) and returns the filled block. It needs no
+// document, so a headless renderer can serve Edit > Fill / Stroke.
 
 import type { Dab } from '../core/brush/dabs.ts';
 import type { BufferId, Document, Layer, Rect } from '../core/document/types.ts';
+import { fillGrey, type FillBlock, type SolidFill } from '../core/fill/fillReference.ts';
 import { docToClipMatrix, type Mat3, type Viewport } from '../core/geometry/viewport.ts';
 import { BrushEngine, type StrokeParams } from './brushEngine.ts';
 import { GpuCompositor } from './compositor.ts';
 import { createGlContext, type GlCapabilities, type GlContext } from './gl/context.ts';
-import { createProgram, type Program } from './gl/program.ts';
+import {
+  createProgram,
+  drawFullscreenTriangle,
+  FULLSCREEN_VERTEX_SHADER,
+  type Program,
+} from './gl/program.ts';
 import { TexturePool, type PooledTexture } from './gl/textures.ts';
 import {
   BufferTextures,
@@ -40,6 +50,7 @@ import {
   type CanvasSize,
 } from './pixels.ts';
 import { PRESENT_FRAGMENT_SHADER, PRESENT_VERTEX_SHADER } from './shaders/composite.glsl.ts';
+import { BLEND_MODE_INDEX, FILL_FRAGMENT_SHADER, FILL_SOURCE } from './shaders/fill.glsl.ts';
 
 /** What an overlay pass gets to draw with, onto the default framebuffer after the composite. */
 export interface OverlayPassContext {
@@ -155,6 +166,8 @@ export class Renderer {
   private maskView: BufferId | null = null;
   /** The Quick Mask buffer, or null outside Quick Mask. */
   private quickMask: QuickMaskBuffer | null = null;
+  /** Fill pass program, compiled on first use (per context). */
+  private fillProgram: Program | null = null;
 
   constructor(options: RendererOptions = {}) {
     this.forceRgba8 = options.forceRgba8 ?? false;
@@ -429,6 +442,80 @@ export class Renderer {
     }
   }
 
+  /**
+   * Composites `fill` onto a block of pixels (straight RGBA8 or 8-bit mask values) through
+   * `coverage` (block-sized bytes, null = everywhere) with the fill pass and returns the filled
+   * block (same layout), or null without a live GL context. Matches `fillBlockReference` within
+   * ±2/255 (exact for uncovered pixels on float targets; callers that need byte-exact untouched
+   * pixels keep their own bytes where coverage is 0).
+   */
+  fillPixels(block: FillBlock, coverage: Uint8Array | null, fill: SolidFill): BufferPixels | null {
+    const state = this.state;
+    if (!state || this.context?.isLost() !== false) return null;
+    const { gl } = this.requireContext();
+    const { pixels, width, height, channels } = block;
+    if (pixels.length !== width * height * channels) {
+      throw new RangeError(
+        `fill block has ${pixels.length} values, expected ${width * height * channels}`,
+      );
+    }
+    if (coverage && coverage.length !== width * height) {
+      throw new RangeError(`coverage has ${coverage.length} values, expected ${width * height}`);
+    }
+    const isMask = channels === 1;
+    this.fillProgram ??= createProgram(gl, FULLSCREEN_VERTEX_SHADER, FILL_FRAGMENT_SHADER);
+    const program = this.fillProgram;
+    const { pool } = state;
+    // Uploads and allocations rebind the active unit and the framebuffer: do them all first.
+    gl.activeTexture(gl.TEXTURE0 + FILL_TARGET_UNIT);
+    const target = isMask
+      ? pool.uploadMask(pixels, width, height)
+      : pool.upload(pixels, width, height);
+    gl.activeTexture(gl.TEXTURE0 + FILL_COVERAGE_UNIT);
+    const cover = coverage ? pool.uploadMask(coverage, width, height) : null;
+    const result = pool.acquire(target.requestedFormat, width, height);
+    this.stats.uploadCount += cover ? 2 : 1;
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, result.framebuffer);
+      gl.viewport(0, 0, width, height);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND);
+      gl.colorMask(true, true, true, true);
+      program.use();
+      gl.activeTexture(gl.TEXTURE0 + FILL_TARGET_UNIT);
+      gl.bindTexture(gl.TEXTURE_2D, target.texture);
+      gl.activeTexture(gl.TEXTURE0 + FILL_COVERAGE_UNIT);
+      gl.bindTexture(gl.TEXTURE_2D, cover?.texture ?? null);
+      gl.uniform1i(program.uniform('u_target'), FILL_TARGET_UNIT);
+      gl.uniform1i(program.uniform('u_coverage'), FILL_COVERAGE_UNIT);
+      gl.uniform1i(program.uniform('u_useCoverage'), cover ? 1 : 0);
+      gl.uniform1i(program.uniform('u_isMask'), isMask ? 1 : 0);
+      gl.uniform1i(program.uniform('u_mode'), BLEND_MODE_INDEX[fill.blendMode]);
+      gl.uniform1i(program.uniform('u_source'), FILL_SOURCE.solid);
+      gl.uniform3f(
+        program.uniform('u_color'),
+        fill.color[0] / 255,
+        fill.color[1] / 255,
+        fill.color[2] / 255,
+      );
+      gl.uniform1f(program.uniform('u_grey'), fillGrey(fill.color) / 255);
+      gl.uniform1f(program.uniform('u_opacity'), Math.min(1, Math.max(0, fill.opacity)));
+      gl.uniform2i(program.uniform('u_origin'), 0, 0);
+      drawFullscreenTriangle(gl);
+      this.stats.drawCount++;
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0 + FILL_TARGET_UNIT);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.useProgram(null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return isMask ? pool.readbackMask(result) : pool.readback(result);
+    } finally {
+      pool.release(result);
+      pool.release(target);
+      if (cover) pool.release(cover);
+    }
+  }
+
   /** Releases every GL resource and detaches from the canvas. */
   dispose(): void {
     this.releaseGl(true);
@@ -541,6 +628,7 @@ export class Renderer {
         state.brush.dispose();
         state.compositor.dispose();
         state.present.dispose();
+        this.fillProgram?.dispose();
         gl.deleteVertexArray(state.quad);
         state.pool.dispose();
       } else {
@@ -548,6 +636,7 @@ export class Renderer {
       }
     }
     this.state = null;
+    this.fillProgram = null;
     this.composite = null;
     this.stroke = null;
     this.frameDirty = true;
@@ -597,6 +686,10 @@ export class Renderer {
     this.frameDirty = true;
   }
 }
+
+/** Texture units of the fill pass. */
+const FILL_TARGET_UNIT = 0;
+const FILL_COVERAGE_UNIT = 1;
 
 function grey(value: number): [number, number, number] {
   const c = value / 255;
