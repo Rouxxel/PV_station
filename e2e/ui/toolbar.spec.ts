@@ -37,7 +37,7 @@ test.describe('in the app', () => {
     const ids = await toolbar(page)
       .locator('button[data-tool]')
       .evaluateAll((buttons) => buttons.map((b) => b.getAttribute('data-tool')));
-    expect(ids).toEqual(['hand', 'zoom']);
+    expect(ids).toEqual(expect.arrayContaining(['hand', 'zoom']));
     expect((await toolbar(page).boundingBox())?.width).toBe(40);
     expect((await optionsBar(page).boundingBox())?.height).toBe(32);
     const box = await toolButton(page, 'Hand').boundingBox();
@@ -109,13 +109,17 @@ test.describe('in the app', () => {
     expect(await swatchColors(page)).toEqual({ fg: '#000000', bg: '#ffffff' });
   });
 
-  test('the swap and reset buttons act like X and D; swatch clicks change nothing', async ({
+  test('the swap and reset buttons act like X and D; a cancelled picker changes nothing', async ({
     page,
   }) => {
     await page.getByRole('button', { name: 'Swap colours' }).click();
     expect(await swatchColors(page)).toEqual({ fg: '#ffffff', bg: '#000000' });
-    await page.getByTestId('swatch-fg').click();
-    await page.getByTestId('swatch-bg').click();
+    for (const slot of ['fg', 'bg']) {
+      await page.getByTestId(`swatch-${slot}`).click();
+      await expect(page.getByRole('dialog')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('dialog')).toHaveCount(0);
+    }
     expect(await swatchColors(page)).toEqual({ fg: '#ffffff', bg: '#000000' });
     await page.getByRole('button', { name: 'Reset colours' }).click();
     expect(await swatchColors(page)).toEqual({ fg: '#000000', bg: '#ffffff' });

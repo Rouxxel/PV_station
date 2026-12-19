@@ -1,0 +1,148 @@
+/*
+ * Colour picker (AESTHETICS.md §2.4): a colour-critical zone. The field, hue strip and swatches
+ * sit on the flat neutral pasteboard grey (R=G=B): no grain, no pattern, no tint, no accent near
+ * the colours. Markers are neutral black/white rings.
+ */
+
+:root,
+[data-theme='carbon'] {
+  --picker-caption: #c8c8c8;
+}
+
+[data-theme='lab'] {
+  --picker-caption: #333333;
+}
+
+/* Beside each other: the colour well left, comparison and fields right. */
+.dialog__body.color-picker {
+  flex-direction: row;
+  align-items: flex-start;
+}
+
+.color-picker__well {
+  display: flex;
+  flex: 0 0 auto;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  background: var(--pasteboard);
+  border: var(--line) solid var(--hairline);
+}
+
+.color-picker__field,
+.color-picker__strip {
+  position: relative;
+  flex: 0 0 auto;
+  overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.color-picker__field:focus-visible,
+.color-picker__strip:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 2px;
+}
+
+.color-picker__canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* 10px ring centred on the colour: white inside, black outside, readable on any colour. */
+.color-picker__ring {
+  position: absolute;
+  top: -5px;
+  left: -5px;
+  width: 11px;
+  height: 11px;
+  border: 1px solid #ffffff;
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px #000000,
+    inset 0 0 0 1px #000000;
+  pointer-events: none;
+}
+
+.color-picker__notch {
+  position: absolute;
+  top: -2px;
+  left: 0;
+  width: 100%;
+  height: 5px;
+  border: 1px solid #ffffff;
+  box-shadow: 0 0 0 1px #000000;
+  pointer-events: none;
+}
+
+.color-picker__side {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.color-picker__compare {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: max-content;
+  padding: var(--sp-2);
+  background: var(--pasteboard);
+  border: var(--line) solid var(--hairline);
+}
+
+.color-picker__swatch {
+  display: block;
+  width: 64px;
+  height: 32px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-0);
+}
+
+.color-picker__swatch--previous {
+  cursor: pointer;
+}
+
+.color-picker__swatch--previous:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 2px;
+}
+
+.color-picker__caption {
+  padding: 2px 0;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-micro);
+  text-transform: uppercase;
+  /* Neutral captions: no warm ink inside the colour-critical well. */
+  color: var(--picker-caption);
+}
+
+.color-picker__fields {
+  display: grid;
+  grid-template-columns: 16px max-content;
+  align-items: center;
+  column-gap: var(--sp-2);
+  row-gap: var(--sp-1);
+}
+
+.color-picker__channel {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.color-picker__gap {
+  grid-column: 1 / -1;
+  height: var(--sp-1);
+}
