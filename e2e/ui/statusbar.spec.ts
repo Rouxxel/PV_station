@@ -45,7 +45,8 @@ test('shows NO DOCUMENT and hides document cells when nothing is open', async ({
 test('reflects a store-injected document', async ({ page }) => {
   await openDocument(page);
   await expect(cell(page, 'document')).toHaveCount(0);
-  await expect(cell(page, 'zoom')).toHaveText('100\u2009%');
+  // A 3840 × 2160 document does not fit the window, so it opens fitted (below 100 %).
+  await expect(cell(page, 'zoom')).toHaveText(/^\d{1,2}(\.\d{1,2})?\u2009%$/);
   await expect(cell(page, 'size')).toHaveText('3840 × 2160\u2009PX');
   await expect(cell(page, 'ppi')).toHaveText('300\u2009PPI');
   await expect(cell(page, 'color-mode')).toHaveText('8-BIT SRGB');

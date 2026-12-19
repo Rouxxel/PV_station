@@ -98,10 +98,19 @@ export interface ToolActivationContext extends ToolBaseContext {
   doc: Document | null;
 }
 
+/** The document view a tool acts on: its live viewport and a way to change it (pan, zoom). */
+export interface ToolView {
+  /** The view's current viewport (reflects `setViewport` calls made during the gesture). */
+  readonly viewport: Viewport;
+  setViewport(viewport: Viewport): void;
+}
+
 /** Context of pointer and key handlers, which only run on a document view. */
 export interface ToolContext extends ToolBaseContext {
   doc: Document;
+  /** The viewport when the event arrived (the one its pointer coordinates were computed with). */
   viewport: Viewport;
+  view: ToolView;
   renderer: ToolRenderer;
 }
 
