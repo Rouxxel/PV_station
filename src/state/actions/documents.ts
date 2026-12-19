@@ -45,20 +45,20 @@ function backgroundBuffer(
   return buffer;
 }
 
-/**
- * Opens a new document with one document-sized pixel layer named "Background" (filled, or fully
- * transparent), makes it the active tab and registers its history with the shared budget.
- * Returns the new document id. Throws `RangeError` for an invalid size or ppi.
- */
-export function newDocument(params: NewDocumentParams, store: AppStore = getAppStore()): string {
-  const { width, height, ppi, background } = params;
-  const name = params.name ?? nextUntitledName(store);
+/** Adds a document holding one document-sized pixel layer, makes it active, returns its id. */
+function openSingleLayerDocument(
+  store: AppStore,
+  options: { name: string; width: number; height: number; ppi?: number },
+  layerName: string,
+  pixels: Uint8ClampedArray,
+): string {
+  const { name, width, height, ppi } = options;
   const empty = createDocument({ name, width, height, ...(ppi === undefined ? {} : { ppi }) });
 
   const layer: PixelLayer = {
     id: createId(),
     kind: 'pixel',
-    name: 'Background',
+    name: layerName,
     visible: true,
     locked: false,
     opacity: 1,
@@ -79,7 +79,7 @@ export function newDocument(params: NewDocumentParams, store: AppStore = getAppS
 
   const entry: DocumentEntry = { doc, history: new HistoryStack(), dirty: false, filePath: null };
   const state = store.getState();
-  state.bufferStore.set(layer.buffer, backgroundBuffer(width, height, background));
+  state.bufferStore.set(layer.buffer, pixels);
   store.historyBudget.register(doc.id, entry.history);
   store.historyBudget.setActive(doc.id);
   store.setState({
@@ -88,6 +88,56 @@ export function newDocument(params: NewDocumentParams, store: AppStore = getAppS
     activeDocumentId: doc.id,
   });
   return doc.id;
+}
+
+/**
+ * Opens a new document with one document-sized pixel layer named "Background" (filled, or fully
+ * transparent), makes it the active tab and registers its history with the shared budget.
+ * Returns the new document id. Throws `RangeError` for an invalid size or ppi.
+ */
+export function newDocument(params: NewDocumentParams, store: AppStore = getAppStore()): string {
+  const { width, height, ppi, background } = params;
+  const name = params.name ?? nextUntitledName(store);
+  return openSingleLayerDocument(
+    store,
+    { name, width, height, ...(ppi === undefined ? {} : { ppi }) },
+    'Background',
+    backgroundBuffer(width, height, background),
+  );
+}
+
+export interface DocumentFromPixelsParams {
+  /** Document name; also the name of its single layer. */
+  name: string;
+  width: number;
+  height: number;
+  ppi?: number;
+  /** Straight RGBA8, `width * height * 4` bytes, rows top to bottom. Owned by the document. */
+  pixels: Uint8ClampedArray;
+}
+
+/**
+ * Opens decoded image pixels as a new clean document with one pixel layer named like the
+ * document (File > Open), and makes it the active tab. Returns the new document id. Throws
+ * `RangeError` for an invalid size or ppi, or when `pixels` does not match the size; the store
+ * is unchanged then.
+ */
+export function newDocumentFromPixels(
+  params: DocumentFromPixelsParams,
+  store: AppStore = getAppStore(),
+): string {
+  const { name, width, height, ppi, pixels } = params;
+  if (pixels.length !== width * height * 4) {
+    throw new RangeError(
+      `Expected ${width}x${height} RGBA pixels (${width * height * 4} bytes), got ${pixels.length}`,
+    );
+  }
+  return openSingleLayerDocument(
+    store,
+    { name, width, height, ...(ppi === undefined ? {} : { ppi }) },
+    name,
+    pixels,
+  );
 }
 
 /**
