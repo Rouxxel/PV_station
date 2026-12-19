@@ -8,8 +8,15 @@ import {
 } from 'react';
 import type { AdjustmentLayer, Layer, PixelLayer } from '../../core/document/types';
 import { CHECKER_DARK, CHECKER_LIGHT } from '../../render/renderer';
-import { normalizeLayerName } from '../../state/actions/layers';
-import type { BufferStore } from '../../state/store';
+import { normalizeLayerName, selectLayer } from '../../state/actions/layers';
+import {
+  effectiveMaskUi,
+  setPaintTarget,
+  toggleMaskEnabled,
+  toggleMaskView,
+  useMaskUiEntry,
+} from '../../state/actions/masks';
+import { useAppStore, type BufferStore } from '../../state/store';
 
 /** Thumbnail box side in CSS px (AESTHETICS §5.9). */
 export const THUMB_SIZE = 20;
@@ -116,6 +123,102 @@ export function drawThumbnail(
   ctx.putImageData(out, x0, y0);
 }
 
+/**
+ * Draws a document-sized 8-bit mask fitted into the thumbnail box as opaque greyscale (each
+ * thumbnail pixel averages a few strided samples), on the checkerboard outside the document's
+ * aspect box.
+ */
+export function drawMaskThumbnail(
+  canvas: HTMLCanvasElement,
+  pixels: Uint8ClampedArray | Uint8Array | undefined,
+  docWidth: number,
+  docHeight: number,
+  dpr: number,
+): void {
+  const side = Math.max(1, Math.round(THUMB_SIZE * dpr));
+  if (canvas.width !== side) canvas.width = side;
+  if (canvas.height !== side) canvas.height = side;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const scale = Math.min(side / docWidth, side / docHeight);
+  const w = Math.max(1, Math.round(docWidth * scale));
+  const h = Math.max(1, Math.round(docHeight * scale));
+  const x0 = Math.floor((side - w) / 2);
+  const y0 = Math.floor((side - h) / 2);
+  const out = ctx.createImageData(w, h);
+  const data = out.data;
+  const valid = pixels !== undefined && pixels.length === docWidth * docHeight;
+  const stepX = docWidth / w;
+  const stepY = docHeight / h;
+  const samplesX = Math.min(MAX_SAMPLES, Math.max(1, Math.floor(stepX)));
+  const samplesY = Math.min(MAX_SAMPLES, Math.max(1, Math.floor(stepY)));
+  for (let ty = 0; ty < h; ty++) {
+    for (let tx = 0; tx < w; tx++) {
+      let sum = 0;
+      if (valid) {
+        for (let sy = 0; sy < samplesY; sy++) {
+          const y = Math.min(docHeight - 1, Math.floor((ty + (sy + 0.5) / samplesY) * stepY));
+          for (let sx = 0; sx < samplesX; sx++) {
+            const x = Math.min(docWidth - 1, Math.floor((tx + (sx + 0.5) / samplesX) * stepX));
+            sum += pixels[y * docWidth + x]!;
+          }
+        }
+      }
+      const v = Math.round(sum / (samplesX * samplesY));
+      const o = (ty * w + tx) * 4;
+      data[o] = v;
+      data[o + 1] = v;
+      data[o + 2] = v;
+      data[o + 3] = 255;
+    }
+  }
+  // Outside the aspect box: the same neutral checker as layer thumbnails.
+  const cell = Math.max(1, Math.round(THUMB_CHECKER * dpr));
+  for (let y = 0; y < side; y += cell) {
+    for (let x = 0; x < side; x += cell) {
+      const light = (Math.floor(x / cell) + Math.floor(y / cell)) % 2 === 0;
+      ctx.fillStyle = light
+        ? `rgb(${CHECKER_LIGHT},${CHECKER_LIGHT},${CHECKER_LIGHT})`
+        : `rgb(${CHECKER_DARK},${CHECKER_DARK},${CHECKER_DARK})`;
+      ctx.fillRect(x, y, cell, cell);
+    }
+  }
+  ctx.putImageData(out, x0, y0);
+}
+
+function MaskThumbnail({
+  pixels,
+  docWidth,
+  docHeight,
+}: {
+  pixels: Uint8ClampedArray | Uint8Array | undefined;
+  docWidth: number;
+  docHeight: number;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    drawMaskThumbnail(canvas, pixels, docWidth, docHeight, window.devicePixelRatio || 1);
+  }, [pixels, docWidth, docHeight]);
+  return <canvas ref={ref} className="layer-row__thumb" aria-hidden="true" />;
+}
+
+/** Disabled mask indicator: a cross in the signal colour over the mask thumbnail. */
+function DisabledCross() {
+  return (
+    <svg
+      className="layer-row__mask-off"
+      width="20"
+      height="20"
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+    >
+      <path d="M2 2l16 16M18 2l-16 16" />
+    </svg>
+  );
+}
+
 interface ThumbnailProps {
   layer: PixelLayer;
   pixels: Uint8ClampedArray | Uint8Array | undefined;
@@ -201,11 +304,52 @@ export interface LayerRowProps {
   onFinishRename(layer: Layer, name: string | null): boolean;
 }
 
-/** One Layers-panel row: eye, thumbnail or kind glyph, name (inline rename), hints and lock. */
+/**
+ * One Layers-panel row: eye, thumbnail or kind glyph, mask thumbnail, name (inline rename),
+ * hints and lock.
+ */
 export function LayerRow(props: LayerRowProps) {
   const { layer, depth, active, selected, editing, docWidth, docHeight, buffers } = props;
   const hint = blendHint(layer);
   const pixels = layer.kind === 'pixel' ? buffers.get(layer.buffer) : undefined;
+  const mask = layer.mask;
+  const maskPixels = mask ? buffers.get(mask.buffer) : undefined;
+  const docId = useAppStore((state) => state.activeDocumentId);
+  const doc = useAppStore((state) => (docId === null ? undefined : state.documents[docId]?.doc));
+  const maskUi = effectiveMaskUi(useMaskUiEntry(docId), doc);
+  const ownUi = active && maskUi?.layerId === layer.id ? maskUi : null;
+  const target = ownUi?.target ?? 'layer';
+  // The target outline only means something when there is a choice (a mask) on the active row.
+  const layerTargeted = active && mask !== null && target === 'layer';
+  const maskTargeted = active && mask !== null && target === 'mask';
+
+  /** Layer thumbnail: plain click targets the layer (the row handles selection). */
+  const onLayerThumbDown = (event: MouseEvent) => {
+    if (event.button !== 0 || editing || !mask) return;
+    if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+    // Runs before the row selects the layer; the target applies once the layer is active.
+    if (active) setPaintTarget('layer');
+    else queueMicrotask(() => setPaintTarget('layer'));
+  };
+
+  /** Mask thumbnail: click targets the mask, Alt-click shows it alone, Shift-click disables it. */
+  const onMaskThumbDown = (event: MouseEvent) => {
+    if (event.button !== 0 || editing || !mask) return;
+    if (event.shiftKey) {
+      event.stopPropagation();
+      toggleMaskEnabled(layer.id);
+      return;
+    }
+    if (event.altKey) {
+      event.stopPropagation();
+      selectLayer(layer.id);
+      toggleMaskView();
+      return;
+    }
+    if (event.ctrlKey || event.metaKey) return;
+    if (active) setPaintTarget('mask');
+    else queueMicrotask(() => setPaintTarget('mask'));
+  };
 
   return (
     <div
@@ -237,13 +381,32 @@ export function LayerRow(props: LayerRowProps) {
         {layer.visible ? <EyeIcon /> : null}
       </button>
       <span className="layer-row__indent" style={{ width: depth * 12 }} aria-hidden="true" />
-      <span className="layer-row__visual">
+      <span
+        className="layer-row__visual"
+        data-part="layer"
+        data-targeted={layerTargeted ? '' : undefined}
+        onMouseDown={onLayerThumbDown}
+      >
         {layer.kind === 'pixel' ? (
           <Thumbnail layer={layer} pixels={pixels} docWidth={docWidth} docHeight={docHeight} />
         ) : (
           <KindGlyph layer={layer} />
         )}
       </span>
+      {mask ? (
+        <span
+          className="layer-row__visual layer-row__mask"
+          data-part="mask"
+          data-targeted={maskTargeted ? '' : undefined}
+          data-disabled={mask.enabled ? undefined : ''}
+          data-mask-view={ownUi?.maskView ? '' : undefined}
+          title="Layer mask"
+          onMouseDown={onMaskThumbDown}
+        >
+          <MaskThumbnail pixels={maskPixels} docWidth={docWidth} docHeight={docHeight} />
+          {mask.enabled ? null : <DisabledCross />}
+        </span>
+      ) : null}
       {editing ? (
         <RenameField layer={layer} onFinish={(name) => props.onFinishRename(layer, name)} />
       ) : (

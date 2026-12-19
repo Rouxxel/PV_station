@@ -11,8 +11,9 @@
 // - Refusals: a locked, hidden or non-pixel active layer (or no layer, no document, no GPU)
 //   makes `beginStroke` return false and do nothing else. There is no status line for messages
 //   yet, so refusing quietly (and without console output) is the documented behaviour.
-// - Targets: the target is resolved by `resolveTarget`; only `'layer'` exists until masks get a
-//   paint target (mask buffers are document-sized 8-bit, which the renderer already supports).
+// - Targets: `resolveTarget` turns the paint target (`masks.ts`, `'layer'` or `'mask'`) into a
+//   buffer. Mask targets are the document-sized 8-bit mask of the active layer: the Brush paints
+//   the colour's luminance (black hides, white reveals), the Eraser paints black (PRD §2.5).
 
 import {
   StrokeState,
@@ -26,9 +27,9 @@ import type { BufferId, Document, Rect } from '../../core/document/types';
 import type { StrokeRenderer } from '../../tools/types';
 import { getAppStore, type AppStore } from '../store';
 import { commitPixelCommand } from './history';
+import { getPaintTarget, type PaintTarget } from './masks';
 
-/** What a stroke paints into. Masks arrive with mask paint targets. */
-export type PaintTarget = 'layer';
+export type { PaintTarget } from './masks';
 
 /** Brush options in model units: size in px, the rest 0..1. */
 export type StrokeBrush = Pick<
@@ -44,6 +45,7 @@ export interface BeginStrokeParams {
   brush: StrokeBrush;
   /** Paint colour (the foreground colour for the Brush). Ignored when erasing. */
   color: Rgb8;
+  /** Defaults to the document's paint target (`masks.ts`). */
   target?: PaintTarget;
   store?: AppStore;
 }
@@ -71,11 +73,24 @@ interface ActiveStroke {
 
 let active: ActiveStroke | null = null;
 
-/** The pixels a stroke on `doc`'s active layer paints into, or null when it may not paint. */
+/** The pixels (or mask) a stroke on `doc`'s active layer paints into, or null when it may not paint. */
 export function resolveTarget(doc: Document, target: PaintTarget = 'layer'): ResolvedTarget | null {
-  if (target !== 'layer' || doc.activeLayerId === null) return null;
+  if (doc.activeLayerId === null) return null;
   const layer = findLayer(doc.layers, doc.activeLayerId);
-  if (!layer || layer.kind !== 'pixel' || layer.locked || !layer.visible) return null;
+  if (!layer || layer.locked || !layer.visible) return null;
+  if (target === 'mask') {
+    // Masks of any layer kind are document-sized and painted even while disabled.
+    if (!layer.mask) return null;
+    return {
+      bufferId: layer.mask.buffer,
+      width: doc.width,
+      height: doc.height,
+      channels: 1,
+      offsetX: 0,
+      offsetY: 0,
+    };
+  }
+  if (layer.kind !== 'pixel') return null;
   return {
     bufferId: layer.buffer,
     width: layer.width,
@@ -114,7 +129,7 @@ export function beginStroke(params: BeginStrokeParams): boolean {
   const documentId = state.activeDocumentId;
   const entry = documentId === null ? undefined : state.documents[documentId];
   if (documentId === null || !entry) return false;
-  const target = resolveTarget(entry.doc, params.target);
+  const target = resolveTarget(entry.doc, params.target ?? getPaintTarget(documentId, entry.doc));
   if (!target) return false;
   const before = state.bufferStore.get(target.bufferId);
   if (!before || before.length !== target.width * target.height * target.channels) return false;

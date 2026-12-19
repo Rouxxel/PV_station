@@ -13,6 +13,7 @@ import {
 } from '../../core/geometry/viewport';
 import { Renderer } from '../../render/renderer';
 import { commit } from '../../state/actions/history';
+import { maskViewBuffer, subscribeMaskUi } from '../../state/actions/masks';
 import { getAppStore, useAppStore, type AppStore } from '../../state/store';
 import { PAINT_TOOL_IDS, stepBrushSize } from '../../tools/brush';
 import { tool as handTool } from '../../tools/hand';
@@ -180,6 +181,7 @@ class CanvasController {
     if (!renderer) return false;
     const { doc, viewport } = this.active();
     renderer.setDocument(doc, this.store.getState().bufferStore);
+    renderer.setMaskView(maskViewBuffer(this.store));
     renderer.setViewport(viewport ?? this.blankViewport());
     try {
       return renderer.render();
@@ -296,6 +298,7 @@ class CanvasController {
           this.updateCursor();
         }
       }),
+      subscribeMaskUi(() => this.requestFrame()),
       viewportStore.subscribe((state, previous) => {
         const id = this.store.getState().activeDocumentId;
         if (id !== null && state.viewports[id] !== previous.viewports[id]) this.requestFrame();

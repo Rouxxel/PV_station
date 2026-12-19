@@ -13,6 +13,9 @@
 // mask buffer, `addStrokeDabs` stamps dabs and the next frame composites the in-progress result
 // in place of that buffer, `endStroke` reads the changed rectangle back (straight RGBA8 or raw
 // mask bytes) for the caller to commit. The buffer's own texture is never written.
+//
+// Mask view: `setMaskView(bufferId)` replaces the document composite with that mask as greyscale
+// (a preview mode, not part of the document); a stroke on the mask shows in it live.
 
 import type { Dab } from '../core/brush/dabs.ts';
 import type { BufferId, Document, Layer, Rect } from '../core/document/types.ts';
@@ -125,6 +128,8 @@ export class Renderer {
   private frameDirty = true;
   /** The stroke session in progress: its buffer and the CPU array the target came from. */
   private stroke: { bufferId: BufferId; source: BufferPixels | undefined } | null = null;
+  /** Mask shown alone instead of the composite (mask view), or null. */
+  private maskView: BufferId | null = null;
 
   constructor(options: RendererOptions = {}) {
     this.forceRgba8 = options.forceRgba8 ?? false;
@@ -169,6 +174,16 @@ export class Renderer {
       this.doc = doc;
       this.invalidateComposite();
     }
+  }
+
+  /**
+   * Shows the mask buffer `bufferId` alone, as greyscale, instead of the document composite
+   * (null = normal view). Ignored while the current document has no such mask.
+   */
+  setMaskView(bufferId: BufferId | null): void {
+    if (this.maskView === bufferId) return;
+    this.maskView = bufferId;
+    this.invalidateComposite();
   }
 
   setViewport(viewport: Viewport): void {
@@ -364,9 +379,19 @@ export class Renderer {
       if (!doc) throw new Error('No document is set');
       const textures = this.requireBuffers();
       const stroke = this.stroke;
-      this.composite = this.runCompositor(state, doc.layers, doc, (id) =>
-        stroke?.bufferId === id ? state.brush.previewTexture : textures.texture(id),
-      );
+      const lookup = (id: string) =>
+        stroke?.bufferId === id ? state.brush.previewTexture : textures.texture(id);
+      const maskView = this.maskView;
+      const mask =
+        maskView !== null && bufferSpecs(doc.layers, doc).get(maskView)?.kind === 'mask'
+          ? lookup(maskView)
+          : undefined;
+      if (mask) {
+        this.composite = state.compositor.maskView(mask, doc);
+        this.stats.compositeCount++;
+      } else {
+        this.composite = this.runCompositor(state, doc.layers, doc, lookup);
+      }
     }
     return this.composite;
   }
