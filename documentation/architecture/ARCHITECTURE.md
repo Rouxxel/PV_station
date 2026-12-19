@@ -94,7 +94,7 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │   ├── store.ts             # zustand store: open docs, active doc, active tool, tool options, colours, UI flags, dialogs
 │   │   ├── historyWorker.ts     # Web Worker: compresses/decompresses history snapshots
 │   │   └── actions/             # one module per feature area; each wraps core ops + history push
-│   │       ├── documents.ts  history.ts  colors.ts  layers.ts  layerMerge.ts  paint.ts  masks.ts
+│   │       ├── documents.ts  history.ts  ui.ts  colors.ts  layers.ts  layerMerge.ts  paint.ts  masks.ts
 │   │       ├── selection.ts  move.ts  fill.ts  transform.ts  guides.ts  adjustments.ts  groups.ts  clipping.ts
 │   ├── io/
 │   │   ├── native.ts            # ONLY place that calls Tauri invoke/dialog; browser fallback for tests
@@ -105,7 +105,8 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   ├── app/                     # React UI
 │   │   ├── Workspace.tsx        # layout grid with fixed slots; each slot is its own component file
 │   │   ├── ui/                  # tactile primitives per AESTHETICS.md §5: Button, Switch, Led, Lcd,
-│   │   │                        #   NumericField, Fader, Knob; Gallery.tsx (dev-only page, gallery.html)
+│   │   │                        #   NumericField (also the shared value-control helpers), Fader, Knob;
+│   │   │                        #   ui.css (their styles); Gallery.tsx (dev-only page, gallery.html)
 │   │   ├── menu/MenuBar.tsx  menu/menuModel.ts   # menuModel aggregates menu/items/*.ts via import.meta.glob
 │   │   ├── menu/items/*.ts      # one module per feature: menu items (menu, order, label, shortcut, enabled, run)
 │   │   ├── toolbar/Toolbar.tsx  toolbar/OptionsBar.tsx  toolbar/ColorSwatches.tsx
@@ -115,7 +116,7 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │   ├── dialogs/DialogHost.tsx  # renders the open dialog; dialogs register via import.meta.glob
 │   │   ├── dialogs/*Dialog.tsx  # NewDocument, Confirm, Export, ImageSize, CanvasSize, Fill, Stroke,
 │   │   │                        #   SelectModify, ColorPicker, Recovery
-│   │   ├── status/StatusBar.tsx
+│   │   ├── status/StatusBar.tsx  status/StatusBar.css
 │   │   └── theme.css            # design tokens (AESTHETICS.md §11), data-theme="carbon"|"lab"
 │   └── test/
 │       ├── fixtures/            # small deterministic images + manifests
@@ -152,7 +153,7 @@ Allowed dependency direction: `app -> state -> core`, `app -> render -> core`, `
 - **State (`src/state`):** a single zustand store (`store.ts` defines every top-level field once, including a generic `toolOptions: Record<toolId, unknown>` and the open dialog). Feature logic lives in `state/actions/<feature>.ts`; action modules are the only place that combines core ops with history pushes and dirty flags.
 - **Self-registering modules (to keep features independent):** tools (`src/tools/*.ts`), menu items (`src/app/menu/items/*.ts`), dialogs (`src/app/dialogs/*Dialog.tsx`), overlay passes (`src/render/passes/*.pass.ts`) and test-harness modules (`src/test/harness/*.ts`) are collected with Vite `import.meta.glob` by their aggregator (`registry.ts`, `menuModel.ts`, `DialogHost.tsx`, `renderer.ts`, `harness.html`). Adding a feature adds files; it never edits an aggregator. Shortcuts are declared on the tool or menu item that owns them and collected into the single table by `shortcuts.ts`.
 - **IO (`src/io`):** native dialogs and bytes via Tauri; image codecs in the webview; `fileActions` orchestrates open/place/save/export and error dialogs; `autosave.ts` writes `.pvs` recovery copies every 120 s per dirty document to `<appDataDir>/recovery/<docId>.pvs` plus `recovery/index.json` (doc name, original path, timestamp), deletes them on save or clean close, and drives the Recovery dialog at startup.
-- **UI (`src/app`):** layout, panels, dialogs, menus, shortcuts. Menu items are data (`menuModel.ts`: id, label, shortcut id, enabled(state), run(actions)). Every keyboard shortcut lives in `shortcuts.ts` (`{ id, keys, context: 'global' | 'canvas' | 'dialog' | 'text-input' }`); a unit test fails on duplicate keys within one context. The canvas element's backing store is sized to CSS size × `devicePixelRatio` and re-sized on DPR changes.
+- **UI (`src/app`):** layout, panels, dialogs, menus, shortcuts. Styling: `theme.css` holds only design tokens, base element rules and shared utilities; component styles live in a CSS file next to the component (e.g. `ui/ui.css`, `status/StatusBar.css`) and use tokens only. Menu items are data (`menuModel.ts`: id, label, shortcut id, enabled(state), run(actions)). Every keyboard shortcut lives in `shortcuts.ts` (`{ id, keys, context: 'global' | 'canvas' | 'dialog' | 'text-input' }`); a unit test fails on duplicate keys within one context. The canvas element's backing store is sized to CSS size × `devicePixelRatio` and re-sized on DPR changes.
 - **Rust shell (`src-tauri`):** `tauri-plugin-dialog` for open/save pickers; custom commands `read_file`, `write_file_atomic` (write to `<path>.tmp`, fsync, rename), `remove_file` and `list_dir`; the frontend resolves the recovery folder with `appDataDir()` from `@tauri-apps/api/path`. No network plugins; the CSP allows no remote origins.
 
 ## 3. Data Models & API Contracts
@@ -262,7 +263,7 @@ Errors are fixed labels (`not-found`, `permission-denied`, `io-error`), never ra
 
 ## 4. Shared / High-Contention Files
 Edit these serially, or touch only the symbols your issue owns:
-- `package.json`, `package-lock.json`: dependency and script changes (one issue at a time).
+- `package.json`, `package-lock.json`: dependency and script changes (one issue at a time). `lint` and `format` scripts list project paths explicitly (`src e2e "*.ts" ...`); a new top-level source folder must be added to them.
 - `src/core/document/types.ts`: the central model; extend only in dedicated issues.
 - `src/state/store.ts`: top-level fields are defined once by the store issue; later features keep their state in `toolOptions` or in the document.
 - `src/state/actions/<feature>.ts`, `src/app/menu/items/<feature>.ts`: owned by the feature that creates them; later edits are scheduled against that feature.
