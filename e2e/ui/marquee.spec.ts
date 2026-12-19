@@ -30,6 +30,8 @@ interface Point {
 
 const surface = (page: Page) => page.locator('[data-slot="canvas-surface"]');
 const optionsBar = (page: Page) => page.locator('[data-slot="options"]');
+const saveCell = (page: Page) => page.locator('[data-slot="status"] [data-cell="save"]');
+const tabs = (page: Page) => page.getByRole('tab');
 
 /** Opens a W×H document with one opaque layer at 1000 %, pan 40 px. */
 async function openFixture(page: Page): Promise<string> {
@@ -238,6 +240,25 @@ test.describe('Marquee tools', () => {
     expect(await selectionAlpha(page)).toBeNull();
     await page.keyboard.press('Control+Shift+z');
     expect(await selectionAlpha(page)).toEqual(expected);
+  });
+
+  test('selecting, undoing and redoing on a clean document keeps it saved', async ({ page }) => {
+    const id = await openFixture(page);
+    await expect(saveCell(page)).toHaveText('SAVED');
+    await expect(tabs(page).first()).toHaveAccessibleName('Marquee');
+    await page.keyboard.press('m');
+    await drag(page, id, { x: 5, y: 4 }, { x: 20, y: 15 });
+    expect(await selectionAlpha(page)).not.toBeNull();
+    await expect(saveCell(page)).toHaveText('SAVED');
+    await page.keyboard.press('Control+z');
+    expect(await selectionAlpha(page)).toBeNull();
+    await expect(saveCell(page)).toHaveText('SAVED');
+    await expect(tabs(page).first()).toHaveAccessibleName('Marquee');
+    await page.keyboard.press('Control+Shift+z');
+    expect(await selectionAlpha(page)).not.toBeNull();
+    await expect(saveCell(page)).toHaveText('SAVED');
+    await expect(tabs(page).first()).toHaveAccessibleName('Marquee');
+    await expect(tabs(page).first()).not.toContainText('*');
   });
 
   test('an elliptical drag equals the rasterized ellipse with the same anti-alias flag', async ({

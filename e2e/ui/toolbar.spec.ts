@@ -51,6 +51,12 @@ test.describe('in the app', () => {
     await expect(eyedropper.locator('.toolbar__letter')).toHaveCount(0);
   });
 
+  test('the magic wand shows a monoline icon, not a letter', async ({ page }) => {
+    const wand = toolbar(page).locator('button[data-tool="magic-wand"]');
+    await expect(wand.locator('svg.toolbar__icon')).toBeVisible();
+    await expect(wand.locator('.toolbar__letter')).toHaveCount(0);
+  });
+
   test('tool letters switch tools and the latch and options bar follow', async ({ page }) => {
     // The default tool is Move.
     expect(await latched(page)).toEqual(['move']);
