@@ -26,6 +26,7 @@ const ICONS: Record<string, ReactNode> = {
     <path d="M8 2.5C11.6 2.5 14 4.3 14 6.5S11.6 10.5 8 10.5S2 8.7 2 6.5S4.4 2.5 8 2.5ZM4.5 9.5L4 11.5C3.8 12.6 4.6 13.5 5.7 13.5H6.5" />
   ),
   'lasso-polygon': <path d="M2.5 9L5 2.5L13.5 4.5L11 11L7 9ZM7 9L5.5 13.5" />,
+  'magic-wand': <path d="M2.5 13.5L8.5 7.5M11.5 1.5V2.5M11.5 6.5V7.5M8.5 4.5H9.5M13.5 4.5H14.5" />,
   eyedropper: (
     <path d="M8 5L3 10V12H5L10 7M7 4L12 9M9 6L11.5 3.5A1.414 1.414 0 0 1 13.5 5.5L11 8M3 12L2 13" />
   ),
