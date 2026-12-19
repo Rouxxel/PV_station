@@ -1,0 +1,9 @@
+dist
+node_modules
+playwright-report
+test-results
+src-tauri/target
+package-lock.json
+
+# Prose docs are hand-formatted
+*.md
