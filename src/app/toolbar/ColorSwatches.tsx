@@ -1,23 +1,25 @@
 import { useStore } from 'zustand';
 import { resetColors, swapColors } from '../../state/actions/colors';
 import { getAppStore, type AppStore } from '../../state/store';
+import { openColorPicker } from '../dialogs/ColorPickerDialog.tsx';
 import { useTooltip } from './tooltip.tsx';
 
 export type ColorSlot = 'fg' | 'bg';
 
 export interface ColorSwatchesProps {
   store?: AppStore;
-  /** Called when a swatch is clicked; the colour picker hooks in here later. */
+  /** Called when a swatch is clicked. Default: opens the colour picker on that colour. */
   onPick?: (slot: ColorSlot) => void;
 }
-
-const noPick = () => {};
 
 /**
  * Foreground/background swatches in the Photoshop layout: foreground square overlapping the
  * background square, swap in the top-right corner, reset to black/white in the bottom-left.
  */
-export function ColorSwatches({ store = getAppStore(), onPick = noPick }: ColorSwatchesProps) {
+export function ColorSwatches({
+  store = getAppStore(),
+  onPick = (slot) => openColorPicker(slot, store),
+}: ColorSwatchesProps) {
   const colors = useStore(store, (state) => state.colors);
   const { trigger, tooltip } = useTooltip();
 
