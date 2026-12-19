@@ -5,7 +5,20 @@ import { createAppStore, type AppStore } from '../store';
 import { openLoadedDocument } from './documents';
 import { redo, undo } from './history';
 import {
+  addLayer,
+  arrangeLayers,
+  cancelLayerPreview,
+  deleteLayers,
+  duplicateLayers,
   layerRows,
+  nextLayerName,
+  previewBlendMode,
+  previewOpacity,
+  reorderLayer,
+  setBlendMode,
+  setOpacity,
+  subscribeLayerNotices,
+  topSelectedLayers,
   rangeSelect,
   renameLayer,
   selectLayer,
@@ -195,5 +208,281 @@ describe('layer property commands', () => {
     selectLayer('d', store);
     undo(store);
     expect(current(store).doc.activeLayerId).toBe('d');
+  });
+});
+
+/** Tree as nested ids, bottom -> top: `['a', ['g', ['b', 'c']], 'd']`. */
+function shape(layers: readonly Layer[]): unknown[] {
+  return layers.map((layer) =>
+    layer.kind === 'group' ? [layer.id, shape(layer.children)] : layer.id,
+  );
+}
+
+function select(store: AppStore, ids: string[], active = ids.at(-1)!) {
+  const state = store.getState();
+  const id = state.activeDocumentId!;
+  const entry = state.documents[id]!;
+  store.setState({
+    documents: {
+      ...state.documents,
+      [id]: { ...entry, doc: { ...entry.doc, selectedLayerIds: ids, activeLayerId: active } },
+    },
+  });
+}
+
+function notices(): { list: string[]; stop(): void } {
+  const list: string[] = [];
+  const stop = subscribeLayerNotices((notice) => list.push(notice));
+  return { list, stop: () => void stop() };
+}
+
+describe('addLayer', () => {
+  it('adds a transparent document-sized layer above the active one and undoes it', () => {
+    const store = setup();
+    expect(nextLayerName(current(store).doc.layers)).toBe('Layer 1');
+    expect(addLayer(store)).toBe(true);
+    const entry = current(store);
+    const added = entry.doc.layers[1] as PixelLayer;
+    expect(added).toMatchObject({ name: 'Layer 1', kind: 'pixel', width: 1, height: 1 });
+    expect(entry.doc.activeLayerId).toBe(added.id);
+    expect(entry.doc.selectedLayerIds).toEqual([added.id]);
+    const pixels = store.getState().bufferStore.get(added.buffer)!;
+    expect([...pixels]).toEqual([0, 0, 0, 0]);
+    expect(entry.history.undoLabels()).toEqual(['New Layer']);
+    addLayer(store);
+    expect(current(store).doc.layers[2]!.name).toBe('Layer 2');
+
+    undo(store);
+    undo(store);
+    expect(shape(current(store).doc.layers)).toEqual(['a', ['g', ['b', 'c']], 'd']);
+    expect(current(store).doc.activeLayerId).toBe('a');
+    expect(store.getState().bufferStore.has(added.buffer)).toBe(false);
+    redo(store);
+    expect(store.getState().bufferStore.get(added.buffer)).toBe(pixels);
+    expect(current(store).doc.activeLayerId).toBe(added.id);
+  });
+
+  it("adds inside the active layer's group", () => {
+    const store = setup();
+    selectLayer('b', store);
+    addLayer(store);
+    const g = current(store).doc.layers[1] as GroupLayer;
+    expect(g.children.map((layer) => layer.name)).toEqual(['b', 'Layer 1', 'c']);
+  });
+});
+
+describe('duplicateLayers', () => {
+  it('copies each selected layer above itself with copied buffers and masks', () => {
+    const store = setup();
+    const state = current(store);
+    const mask = { buffer: 'mask-a', enabled: true };
+    store.getState().bufferStore.set('mask-a', new Uint8Array([7]));
+    store.getState().bufferStore.set('buf-a', new Uint8ClampedArray([1, 2, 3, 4]));
+    store.setState({
+      documents: {
+        ...store.getState().documents,
+        [store.getState().activeDocumentId!]: {
+          ...state,
+          doc: {
+            ...state.doc,
+            layers: [{ ...state.doc.layers[0]!, mask, locked: true }, ...state.doc.layers.slice(1)],
+          },
+        },
+      },
+    });
+    select(store, ['a', 'd'], 'a');
+    expect(duplicateLayers(store)).toBe(true);
+    const doc = current(store).doc;
+    expect(doc.layers.map((layer) => layer.name)).toEqual(['a', 'a copy', 'g', 'd', 'd copy']);
+    const copy = doc.layers[1] as PixelLayer;
+    expect(copy.locked).toBe(true);
+    expect(copy.buffer).not.toBe('buf-a');
+    expect(copy.mask!.buffer).not.toBe('mask-a');
+    const buffers = store.getState().bufferStore;
+    expect([...buffers.get(copy.buffer)!]).toEqual([1, 2, 3, 4]);
+    expect(buffers.get(copy.buffer)).not.toBe(buffers.get('buf-a'));
+    expect([...buffers.get(copy.mask!.buffer)!]).toEqual([7]);
+    expect(doc.selectedLayerIds).toEqual([copy.id, doc.layers[4]!.id]);
+    expect(doc.activeLayerId).toBe(copy.id);
+    expect(current(store).history.undoLabels()).toEqual(['Duplicate Layers']);
+
+    undo(store);
+    expect(current(store).doc.layers).toHaveLength(3);
+    expect(store.getState().bufferStore.has(copy.buffer)).toBe(false);
+    redo(store);
+    expect(current(store).doc.layers).toHaveLength(5);
+  });
+
+  it('duplicates a group with its children under fresh ids', () => {
+    const store = setup();
+    select(store, ['g', 'b']);
+    duplicateLayers(store);
+    const doc = current(store).doc;
+    const copy = doc.layers[2] as GroupLayer;
+    expect(copy.name).toBe('g copy');
+    expect(copy.children.map((layer) => layer.name)).toEqual(['b', 'c']);
+    expect(copy.children.every((layer) => !['b', 'c'].includes(layer.id))).toBe(true);
+    expect(doc.selectedLayerIds).toEqual([copy.id]);
+  });
+});
+
+describe('deleteLayers', () => {
+  it('removes the selected layers, keeping their buffers in the command for undo', () => {
+    const store = setup();
+    const pixels = store.getState().bufferStore.get('buf-d')!;
+    select(store, ['d', 'b']);
+    expect(deleteLayers(store)).toBe(true);
+    expect(shape(current(store).doc.layers)).toEqual(['a', ['g', ['c']]]);
+    expect(store.getState().bufferStore.has('buf-d')).toBe(false);
+    expect(store.getState().bufferStore.has('buf-b')).toBe(false);
+    expect(current(store).history.undoLabels()).toEqual(['Delete Layers']);
+
+    undo(store);
+    expect(shape(current(store).doc.layers)).toEqual(['a', ['g', ['b', 'c']], 'd']);
+    expect(store.getState().bufferStore.get('buf-d')).toBe(pixels);
+    expect(current(store).doc.selectedLayerIds).toEqual(['d', 'b']);
+    redo(store);
+    expect(store.getState().bufferStore.has('buf-d')).toBe(false);
+  });
+
+  it('refuses locked layers and deleting the last layer', () => {
+    const store = setup();
+    const seen = notices();
+    setLocked('d', true, store);
+    select(store, ['d']);
+    expect(deleteLayers(store)).toBe(false);
+    select(store, ['a', 'g', 'b']);
+    expect(deleteLayers(store)).toBe(true);
+    setLocked('d', false, store);
+    select(store, ['d']);
+    expect(deleteLayers(store)).toBe(false);
+    seen.stop();
+    expect(seen.list).toEqual(['LAYER LOCKED', 'CANNOT DELETE THE LAST LAYER']);
+    expect(shape(current(store).doc.layers)).toEqual(['d']);
+  });
+});
+
+describe('reorderLayer', () => {
+  it('moves the selection above or below a target, keeping its order', () => {
+    const store = setup();
+    select(store, ['a', 'd']);
+    expect(topSelectedLayers(current(store).doc).map((layer) => layer.id)).toEqual(['a', 'd']);
+    expect(reorderLayer('c', 'above', store)).toBe(true);
+    expect(shape(current(store).doc.layers)).toEqual([['g', ['b', 'c', 'a', 'd']]]);
+    expect(current(store).history.undoLabels()).toEqual(['Move Layers']);
+    undo(store);
+    expect(shape(current(store).doc.layers)).toEqual(['a', ['g', ['b', 'c']], 'd']);
+    expect(reorderLayer('g', 'below', store)).toBe(true);
+    expect(shape(current(store).doc.layers)).toEqual(['a', 'd', ['g', ['b', 'c']]]);
+  });
+
+  it('places layers next to a group target, never inside it', () => {
+    const store = setup();
+    selectLayer('a', store);
+    reorderLayer('g', 'above', store);
+    expect(shape(current(store).doc.layers)).toEqual([['g', ['b', 'c']], 'a', 'd']);
+  });
+
+  it('refuses no-op moves, moves onto itself and locked layers', () => {
+    const store = setup();
+    const seen = notices();
+    selectLayer('d', store);
+    expect(reorderLayer('g', 'above', store)).toBe(false);
+    expect(reorderLayer('d', 'below', store)).toBe(false);
+    select(store, ['g']);
+    expect(reorderLayer('b', 'above', store)).toBe(false);
+    setLocked('a', true, store);
+    selectLayer('a', store);
+    expect(reorderLayer('d', 'above', store)).toBe(false);
+    seen.stop();
+    expect(seen.list).toEqual(['LAYER LOCKED']);
+    expect(current(store).history.undoLabels()).toEqual(['Lock Layer']);
+  });
+});
+
+describe('arrangeLayers', () => {
+  it('brings forward, sends backward, to front and to back within the parent', () => {
+    const store = setup();
+    selectLayer('a', store);
+    arrangeLayers('forward', store);
+    expect(shape(current(store).doc.layers)).toEqual([['g', ['b', 'c']], 'a', 'd']);
+    arrangeLayers('front', store);
+    expect(shape(current(store).doc.layers)).toEqual([['g', ['b', 'c']], 'd', 'a']);
+    expect(arrangeLayers('front', store)).toBe(false);
+    arrangeLayers('back', store);
+    expect(shape(current(store).doc.layers)).toEqual(['a', ['g', ['b', 'c']], 'd']);
+    selectLayer('c', store);
+    arrangeLayers('backward', store);
+    expect(shape(current(store).doc.layers)).toEqual(['a', ['g', ['c', 'b']], 'd']);
+    expect(current(store).history.undoLabels()).toEqual([
+      'Move Layers',
+      'Move Layers',
+      'Move Layers',
+      'Move Layers',
+    ]);
+  });
+
+  it('moves a multi-selection as a block', () => {
+    const store = setup();
+    select(store, ['a', 'g']);
+    arrangeLayers('forward', store);
+    expect(shape(current(store).doc.layers)).toEqual(['d', 'a', ['g', ['b', 'c']]]);
+  });
+});
+
+describe('opacity and blend mode', () => {
+  it('previews live and commits one step per gesture for every selected layer', () => {
+    const store = setup();
+    select(store, ['a', 'd']);
+    previewOpacity(0.8, store);
+    previewOpacity(0.5, store);
+    const live = current(store);
+    expect(live.doc.layers[0]!.opacity).toBe(0.5);
+    expect(live.history.canUndo).toBe(false);
+    expect(live.dirty).toBe(false);
+    expect(setOpacity(0.4, store)).toBe(true);
+    const entry = current(store);
+    expect(entry.history.undoLabels()).toEqual(['Opacity']);
+    expect([entry.doc.layers[0]!.opacity, entry.doc.layers[2]!.opacity]).toEqual([0.4, 0.4]);
+    undo(store);
+    const reverted = current(store).doc.layers;
+    expect([reverted[0]!.opacity, reverted[2]!.opacity]).toEqual([1, 1]);
+    redo(store);
+    expect(current(store).doc.layers[2]!.opacity).toBe(0.4);
+  });
+
+  it('previews blend modes on hover and restores them on cancel', () => {
+    const store = setup();
+    previewBlendMode('multiply', store);
+    previewBlendMode('screen', store);
+    expect(current(store).doc.layers[0]!.blendMode).toBe('screen');
+    expect(cancelLayerPreview(store)).toBe(true);
+    expect(current(store).doc.layers[0]!.blendMode).toBe('normal');
+    previewBlendMode('overlay', store);
+    expect(setBlendMode('overlay', store)).toBe(true);
+    expect(current(store).history.undoLabels()).toEqual(['Blend Mode']);
+    undo(store);
+    expect(current(store).doc.layers[0]!.blendMode).toBe('normal');
+    expect(setBlendMode('normal', store)).toBe(false);
+  });
+
+  it('applies Pass Through to groups only and refuses locked layers', () => {
+    const store = setup();
+    select(store, ['a', 'g']);
+    setBlendMode('multiply', store);
+    setBlendMode('pass-through', store);
+    const doc = current(store).doc;
+    expect(doc.layers[0]!.blendMode).toBe('multiply');
+    expect(doc.layers[1]!.blendMode).toBe('pass-through');
+
+    const seen = notices();
+    setLocked('d', true, store);
+    selectLayer('d', store);
+    expect(previewOpacity(0.2, store)).toBe(false);
+    expect(setOpacity(0.2, store)).toBe(false);
+    expect(setBlendMode('screen', store)).toBe(false);
+    seen.stop();
+    expect(seen.list).toEqual(['LAYER LOCKED', 'LAYER LOCKED', 'LAYER LOCKED']);
+    expect(current(store).doc.layers[2]).toMatchObject({ opacity: 1, blendMode: 'normal' });
   });
 });
