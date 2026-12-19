@@ -2,10 +2,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createDocument, findLayer } from '../../core/document/ops';
 import type { Document, PixelLayer } from '../../core/document/types';
 import { selectionFromAlpha } from '../../core/selection/selection';
-import { dragDelta, nudgeDelta } from '../../tools/move';
+import { dragDelta, nudgeDelta, tool } from '../../tools/move';
 import { createAppStore, type AppStore } from '../store';
 import { openLoadedDocument } from './documents';
-import { historySettled, redo, undo } from './history';
+import { commit, historySettled, redo, undo } from './history';
 import { subscribeLayerNotices } from './layers';
 import {
   beginMove,
@@ -228,6 +228,133 @@ describe('moving selected pixels', () => {
     expect(px(buffer(store), 2, 0)).toEqual([0, 0, 7, 255]);
     expect(px(buffer(store), 0, 0)).toEqual([0, 0, 0, 0]);
     expect(doc(store).selection?.bounds).toEqual({ x: 2, y: 0, width: 1, height: 1 });
+  });
+});
+
+describe('floating selected pixels', () => {
+  function history(store: AppStore) {
+    return store.getState().documents[store.getState().activeDocumentId!]!.history;
+  }
+
+  it('keeps pixels covered by one nudge intact when the next nudge moves away', async () => {
+    const store = setup({}, rectSelection(1, 1, 3, 3));
+    const original = Array.from(buffer(store));
+    expect(await nudge(1, 0, store)).toBe(true);
+    expect(await nudge(-1, 0, store)).toBe(true);
+    await historySettled();
+    // Column 3 was covered by the first nudge only: it shows its own pixels again.
+    expect(px(buffer(store), 3, 1)).toEqual(px(original, 3, 1));
+    expect(px(buffer(store), 3, 2)).toEqual(px(original, 3, 2));
+    expect(Array.from(buffer(store))).toEqual(original);
+    // Back at its origin the float commits to nothing.
+    expect(await commitMove()).toBe(false);
+    expect(Array.from(buffer(store))).toEqual(original);
+    expect(history(store).canUndo).toBe(false);
+  });
+
+  it('records a float of several nudges and drags as one undo step', async () => {
+    const store = setup({}, rectSelection(1, 1, 3, 3));
+    const original = buffer(store);
+    const selection = doc(store).selection;
+    await nudge(1, 0, store);
+    await nudge(1, 0, store);
+    expect(beginMove(store)).toBe(true);
+    moveTo(0, 2);
+    expect(await endMove()).toBe(true);
+    await nudge(-1, 0, store);
+    await historySettled();
+    expect(history(store).canUndo).toBe(false);
+    expect(isMoving()).toBe(true);
+    expect(await commitMove()).toBe(true);
+    await historySettled();
+    expect(isMoving()).toBe(false);
+    const after = buffer(store);
+    // Net offset (1, 2): columns 1..2, rows 1..2 land on columns 2..3, rows 3..4.
+    expect(px(after, 1, 1)).toEqual([0, 0, 0, 0]);
+    expect(px(after, 2, 3)).toEqual(px(original, 1, 1));
+    expect(px(after, 3, 4)).toEqual(px(original, 2, 2));
+    // Covered by intermediate positions only: untouched.
+    expect(px(after, 4, 1)).toEqual(px(original, 4, 1));
+    expect(px(after, 3, 1)).toEqual(px(original, 3, 1));
+    expect(doc(store).selection?.bounds).toEqual({ x: 2, y: 3, width: 2, height: 2 });
+    expect(history(store).undoLabel).toBe('Move Selection');
+
+    expect(undo(store)).toBe(true);
+    expect(Array.from(buffer(store))).toEqual(Array.from(original));
+    expect(doc(store).selection?.bounds).toEqual(selection?.bounds);
+    expect(history(store).canUndo).toBe(false);
+  });
+
+  it('cancel restores the original pixels and selection without history', async () => {
+    const store = setup({}, rectSelection(1, 1, 3, 3));
+    const original = buffer(store);
+    const selection = doc(store).selection;
+    await nudge(1, 0, store);
+    await nudge(0, 1, store);
+    beginMove(store);
+    moveTo(2, 2);
+    cancelMove();
+    await historySettled();
+    expect(isMoving()).toBe(false);
+    expect(buffer(store)).toBe(original);
+    expect(doc(store).selection).toBe(selection);
+    expect(history(store).canUndo).toBe(false);
+  });
+
+  it('commits the float when the move tool is switched away', async () => {
+    const store = setup({}, rectSelection(1, 1, 3, 3));
+    const original = buffer(store);
+    await nudge(2, 0, store);
+    await nudge(0, 1, store);
+    await historySettled();
+    expect(history(store).canUndo).toBe(false);
+    tool.onDeactivate?.({ store } as never);
+    await historySettled();
+    expect(history(store).undoLabel).toBe('Move Selection');
+    expect(px(buffer(store), 3, 2)).toEqual(px(original, 1, 1));
+    expect(undo(store)).toBe(true);
+    expect(Array.from(buffer(store))).toEqual(Array.from(original));
+    expect(history(store).canUndo).toBe(false);
+  });
+
+  it('commits before a forwarded shortcut such as Ctrl+Z, which then undoes the move', async () => {
+    const store = setup({}, rectSelection(1, 1, 3, 3));
+    const original = buffer(store);
+    await nudge(3, 0, store);
+    await nudge(0, 2, store);
+    const key = { type: 'keydown', key: 'z', ctrlKey: true, altKey: false, metaKey: false };
+    const consumed = tool.onKey?.(key as KeyboardEvent, { actions: { store } } as never);
+    expect(consumed).toBe(false);
+    expect(isMoving()).toBe(false);
+    expect(undo(store)).toBe(true);
+    await historySettled();
+    expect(Array.from(buffer(store))).toEqual(Array.from(original));
+    expect(history(store).canUndo).toBe(false);
+  });
+
+  it('commits the float when the document changes outside the move module', async () => {
+    const store = setup({}, rectSelection(1, 1, 3, 3));
+    const original = buffer(store);
+    await nudge(2, 0, store);
+    await historySettled();
+    expect(history(store).canUndo).toBe(false);
+    commit(
+      {
+        label: 'Rename',
+        bytes: 0,
+        apply: (d) => ({ ...d, name: 'Renamed' }),
+        revert: (d) => ({ ...d, name: 'T' }),
+      },
+      store,
+    );
+    await historySettled();
+    expect(isMoving()).toBe(false);
+    expect(doc(store).name).toBe('Renamed');
+    expect(history(store).undoLabel).toBe('Move Selection');
+    expect(px(buffer(store), 3, 1)).toEqual(px(original, 1, 1));
+    expect(undo(store)).toBe(true);
+    expect(Array.from(buffer(store))).toEqual(Array.from(original));
+    expect(history(store).undoLabel).toBe('Rename');
   });
 });
 
