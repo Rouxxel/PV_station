@@ -1,0 +1,113 @@
+/*
+ * Document tabs (AESTHETICS.md §4.5): a 24px strip on --surface-2, tabs separated by 1px seams.
+ * The active tab lifts to --surface-1 with a 2px orange bar on its left edge (the latched
+ * pattern of the Layers rows, §5.9). Tokens only.
+ */
+
+.doc-tabs {
+  align-items: stretch;
+  padding: 0;
+}
+
+.doc-tabs__list {
+  display: flex;
+  min-width: 0;
+  height: 100%;
+}
+
+.doc-tab {
+  position: relative;
+  display: flex;
+  flex: 0 1 200px;
+  align-items: center;
+  min-width: 80px;
+  height: 100%;
+  border-right: var(--line) solid var(--hairline);
+}
+
+.doc-tab[data-active] {
+  background: var(--surface-1);
+  box-shadow: inset 2px 0 0 var(--accent-signal);
+}
+
+.doc-tab__name {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 var(--sp-1) 0 var(--sp-2);
+  font-family: var(--font-ui);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  color: var(--text-2);
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-0);
+  cursor: default;
+}
+
+.doc-tab__name:hover {
+  color: var(--text-1);
+}
+
+.doc-tab[data-active] .doc-tab__name {
+  color: var(--text-1);
+}
+
+.doc-tab__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Unsaved changes: amber ink (§2.3). */
+.doc-tab__dirty {
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  color: var(--warn-ink);
+}
+
+.doc-tab__close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin: 0 var(--sp-1) 0 0;
+  padding: 0;
+  color: var(--text-3);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-control);
+  cursor: default;
+}
+
+.doc-tab__close svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+
+.doc-tab__close:hover,
+.doc-tab[data-active] .doc-tab__close {
+  color: var(--text-1);
+}
+
+.doc-tab__close:hover {
+  background: var(--surface-raised-hover);
+}
+
+.doc-tab__name:focus-visible,
+.doc-tab__close:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: -1px;
+}
