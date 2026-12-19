@@ -98,7 +98,8 @@ PV Station Phase 1 is a single Tauri 2 desktop app. Almost all logic lives in th
 │   │       ├── selection.ts  move.ts  fill.ts  transform.ts  guides.ts  adjustments.ts  groups.ts  clipping.ts
 │   ├── io/
 │   │   ├── native.ts            # ONLY place that calls Tauri invoke/dialog; browser fallback for tests
-│   │   ├── imageCodec.ts        # PNG/JPEG/WebP decode/encode via createImageBitmap/OffscreenCanvas
+│   │   ├── imageCodec.ts        # PNG/JPEG/WebP decode (createImageBitmap + WebGL2 readback, byte-exact); own lossless PNG encoder; JPEG via canvas
+│   │   ├── pngCodecAdapter.ts   # PngCodec for .pvs: RGBA layers + 8-bit grey masks, Node-safe decode of simple PNGs
 │   │   ├── ppiMetadata.ts       # writes PPI into PNG pHYs / JPEG JFIF density
 │   │   ├── fileActions.ts       # open/place/save/export flows
 │   │   └── autosave.ts          # 2-min recovery copies in app data dir, recovery index, restore flow
@@ -254,12 +255,14 @@ Loading validates the manifest (`validate.ts`) before touching state: a `version
 
 **Rust commands (`src-tauri/src/commands/files.rs`):**
 ```rust
-#[tauri::command] async fn read_file(path: String) -> Result<Vec<u8>, String>;
-#[tauri::command] async fn write_file_atomic(path: String, bytes: Vec<u8>) -> Result<(), String>;
-#[tauri::command] async fn remove_file(path: String) -> Result<(), String>;          // recovery cleanup
-#[tauri::command] async fn list_dir(path: String) -> Result<Vec<String>, String>;    // recovery folder scan
+#[tauri::command] async fn read_file(path: String) -> Result<tauri::ipc::Response, String>;   // raw bytes
+#[tauri::command] async fn write_file_atomic(request: tauri::ipc::Request<'_>) -> Result<(), String>;
+//   body = raw bytes, header `x-path` = encodeURIComponent(path); creates missing parent folders,
+//   writes `<name>.tmp-<16 hex>` in the same folder, fsync, rename over the destination
+#[tauri::command] async fn remove_file(path: String) -> Result<(), String>;
+#[tauri::command] async fn list_dir(path: String) -> Result<Vec<String>, String>;   // regular-file names, sorted
 ```
-Errors are fixed labels (`not-found`, `permission-denied`, `io-error`), never raw OS strings. Bytes cross the IPC boundary as raw binary, not JSON number arrays: `read_file` returns `tauri::ipc::Response`, and `write_file_atomic` receives the bytes as a raw `tauri::ipc::Request` body with the path in a header. The signatures above show intent; the scaffold issue fixes the exact Tauri 2 types.
+Errors are fixed labels (`not-found`, `permission-denied`, `io-error`, and `bad-request` for a missing or malformed `x-path` header / non-raw body), never paths or raw OS strings. Only `src/io/native.ts` calls these commands; outside Tauri it uses an in-memory file system with the same semantics (used by e2e).
 
 **Tool contract (`src/tools/types.ts`):** `ToolContext = { doc; viewport; view: { viewport; setViewport }; renderer; actions: { store; commit(command) }; colors; options }`; `onActivate/onDeactivate` receive a smaller `ToolActivationContext` (document may be null); pointer events carry document-space coordinates, buttons, modifiers and pressure (default 1).
 
