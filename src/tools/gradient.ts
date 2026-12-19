@@ -1,8 +1,8 @@
 // Gradient (G, group `gradient`, shared with the Paint Bucket; Shift+G cycles): a drag from the
 // start to the end point (document px) fills the selection, or the whole layer/mask without one,
 // with a linear or radial gradient through `applyGradient` (state/actions/fill.ts): one
-// undoable `Gradient` step per drag, masks get grey, locked/hidden targets refuse and the tool
-// does nothing while Quick Mask is on.
+// undoable `Gradient` step per drag, masks get grey, locked/hidden targets refuse and in Quick
+// Mask the drag paints the Quick Mask buffer (grey levels, PRD §2.6).
 //
 // While dragging, the selection overlay shows the start→end line (a two-point path preview);
 // pixels change only on release. Shift constrains the line to 45° steps
@@ -18,7 +18,6 @@ import {
 } from '../core/fill/gradient';
 import { setSelectionPreview } from '../render/passes/selection.pass';
 import { applyGradient } from '../state/actions/fill';
-import { isQuickMask } from '../state/actions/selection';
 import type { Tool, ToolOption, ToolOptionValues, ToolPointer } from './types';
 
 const BLEND_MODE_CHOICES: readonly { value: BlendMode; label: string }[] = [
@@ -123,8 +122,8 @@ function createGradientTool(): Tool {
     icon: 'gradient',
     optionsSchema: OPTIONS,
     onDeactivate: cancel,
-    onPointerDown(p, ctx) {
-      if (drag || isQuickMask(ctx.actions.store)) return;
+    onPointerDown(p) {
+      if (drag) return;
       drag = { pointerId: p.pointerId, start: { x: p.docX, y: p.docY } };
     },
     onPointerMove(p) {

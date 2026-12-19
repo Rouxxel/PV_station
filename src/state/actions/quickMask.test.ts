@@ -6,6 +6,14 @@ import type { StrokeParams, StrokeReadback, StrokeRenderer } from '../../tools/t
 import { createAppStore, type AppStore } from '../store';
 import { activateDocument, closeDocument, openLoadedDocument } from './documents';
 import { redo, undo } from './history';
+import {
+  applyGradient,
+  canFill,
+  canStroke,
+  fillRegion,
+  fillSelection,
+  strokeSelection,
+} from './fill';
 import { beginStroke, endStroke, strokeTo, type StrokeBrush } from './paint';
 import {
   applySelectionShape,
@@ -258,5 +266,72 @@ describe('selection commands in Quick Mask', () => {
     expect(exitQuickMask(store)).toBe(true);
     expect(entry(store).doc.selection?.bounds).toEqual({ x: 0, y: 0, width: W, height: H });
     expect(entry(store).dirty).toBe(false);
+  });
+});
+
+describe('Fill and Gradient in Quick Mask', () => {
+  it('paint grey levels into the whole buffer as clean steps; Stroke and the bucket refuse', async () => {
+    const store = setup();
+    const alpha = new Uint8Array(W * H);
+    alpha[0] = 255;
+    setSelection(selectionFromAlpha(W, H, alpha), 'Set Selection', store);
+    expect(canFill(store.getState())).toBe(false);
+    enterQuickMask(store);
+    expect(canFill(store.getState())).toBe(true);
+    expect(canStroke(store.getState())).toBe(false);
+
+    // No selection clip: the whole buffer turns 50 % grey.
+    expect(
+      await fillSelection({ contents: 'grey', opacity: 1, blendMode: 'normal' }, store, null),
+    ).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(new Array(W * H).fill(128));
+    expect(entry(store).history.undoLabel).toBe('Fill');
+    expect(entry(store).dirty).toBe(false);
+
+    const everything = new Uint8Array(W * H).fill(255);
+    expect(
+      await fillRegion(
+        'Paint Bucket',
+        everything,
+        { color: [255, 255, 255], opacity: 1, blendMode: 'normal' },
+        store,
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      await strokeSelection(
+        { width: 1, location: 'inside', color: '#ffffff', opacity: 1, blendMode: 'normal' },
+        store,
+        null,
+      ),
+    ).toBe(false);
+
+    // Black (fg) → white (bg) from left to right.
+    expect(
+      await applyGradient(
+        {
+          shape: 'linear',
+          colors: 'fg-bg',
+          reverse: false,
+          start: { x: 0, y: 0 },
+          end: { x: W, y: 0 },
+          opacity: 1,
+          blendMode: 'normal',
+        },
+        store,
+        null,
+      ),
+    ).toBe(true);
+    expect(entry(store).history.undoLabel).toBe('Gradient');
+    const ramp = quickMaskAlpha(store)!;
+    for (let x = 1; x < W; x++) expect(ramp[x]!).toBeGreaterThan(ramp[x - 1]!);
+    for (let y = 1; y < H; y++) expect(ramp[y * W + 3]).toBe(ramp[3]);
+
+    expect(exitQuickMask(store)).toBe(true);
+    expect([...entry(store).doc.selection!.alpha]).toEqual([...ramp]);
+    expect(entry(store).dirty).toBe(false);
+    expect(undo(store)).toBe(true);
+    expect(undo(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(new Array(W * H).fill(128));
   });
 });

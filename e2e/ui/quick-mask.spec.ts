@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 // Quick Mask (PRD §2.6): Q enters and leaves it, the red overlay shows unselected areas on the
-// canvas only, Brush/Eraser and the selection commands edit the selection, and
+// canvas only, Brush/Eraser, the Gradient and the selection commands edit the selection, and
 // every step is undoable without marking the document unsaved. The page imports the app's own modules from the dev server.
 type DocumentsModule = typeof import('../../src/state/actions/documents.ts');
 type HistoryModule = typeof import('../../src/state/actions/history.ts');
@@ -462,6 +462,39 @@ test('selection commands in Quick Mask edit the buffer and exit as the selection
     selection: [255, 255],
     mask: null,
     undoLabel: 'Quick Mask',
+    dirty: false,
+  });
+  await expect(saveCell(page)).toHaveText('SAVED');
+});
+
+test('the Gradient paints the Quick Mask and exits as a ramped selection', async ({ page }) => {
+  const id = await openFixture(page);
+  const points = [
+    { x: 5, y: 15 },
+    { x: 20, y: 15 },
+    { x: 35, y: 15 },
+  ];
+  const composite = await gpuComposite(page);
+  await surface(page).focus();
+  await page.keyboard.press('q');
+  // Default colours: black foreground to white background, left to right.
+  await page.keyboard.press('g');
+  await mouseDrag(page, id, [
+    { x: 0, y: 15 },
+    { x: 40, y: 15 },
+  ]);
+  const painted = await state(page, points);
+  expect(painted).toMatchObject({ quickMask: true, undoLabel: 'Gradient', dirty: false });
+  const [a, b, c] = painted.mask!;
+  expect(a!).toBeLessThan(b!);
+  expect(b!).toBeLessThan(c!);
+  // The layer is untouched.
+  expect(await gpuComposite(page)).toEqual(composite);
+
+  await page.keyboard.press('q');
+  expect(await state(page, points)).toMatchObject({
+    quickMask: false,
+    selection: [a, b, c],
     dirty: false,
   });
   await expect(saveCell(page)).toHaveText('SAVED');

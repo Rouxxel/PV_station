@@ -4,7 +4,7 @@ import { expect, test, type Page } from '@playwright/test';
 // (src/core/fill/gradient.ts) within ±2/255 at both ends, the midpoint and over the whole layer,
 // for FG→BG and FG→Transparent through a feathered selection on an offset layer; the tool's
 // drag applies one undoable `Gradient` step, Shift constrains it to 45°, mask targets get grey
-// and Quick Mask disables it.
+// and in Quick Mask it paints the Quick Mask buffer (grey ramp) instead of the layer.
 
 type Modules = {
   documents: typeof import('../../src/state/actions/documents.ts');
@@ -526,7 +526,9 @@ test('G selects the Gradient, Shift+G cycles; a drag applies one Gradient step a
   expect(await undoLabels(page)).toEqual(['Gradient']);
 });
 
-test('the Gradient does nothing in Quick Mask and on a locked layer', async ({ page }) => {
+test('the Gradient paints the Quick Mask, not the layer, and refuses a locked layer', async ({
+  page,
+}) => {
   await openDocument(page);
   const result = await page.evaluate(async () => {
     const store = (await import('/src/state/store.ts' as string)) as Modules['store'];
@@ -547,6 +549,9 @@ test('the Gradient does nothing in Quick Mask and on a locked layer', async ({ p
     };
     selection.enterQuickMask();
     const inQuickMask = await fill.applyGradient(options);
+    const mask = selection.quickMaskAlpha()!;
+    const ramp = mask[0]! < mask[10]! && mask[10]! < mask[19]!;
+    const layerKept = app.getState().bufferStore.get('buf-paint') === before;
     selection.exitQuickMask();
     const state = app.getState();
     const id = state.activeDocumentId!;
@@ -564,7 +569,19 @@ test('the Gradient does nothing in Quick Mask and on a locked layer', async ({ p
       },
     });
     const locked = await fill.applyGradient(options);
-    return { inQuickMask, locked, same: app.getState().bufferStore.get('buf-paint') === before };
+    return {
+      inQuickMask,
+      ramp,
+      layerKept,
+      locked,
+      same: app.getState().bufferStore.get('buf-paint') === before,
+    };
   });
-  expect(result).toEqual({ inQuickMask: false, locked: false, same: true });
+  expect(result).toEqual({
+    inQuickMask: true,
+    ramp: true,
+    layerKept: true,
+    locked: false,
+    same: true,
+  });
 });

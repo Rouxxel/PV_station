@@ -6,7 +6,7 @@ import { openLoadedDocument } from '../../state/actions/documents';
 import { applyGradient, type GradientOptions } from '../../state/actions/fill';
 import { historySettled, redo, undo } from '../../state/actions/history';
 import { setPaintTarget } from '../../state/actions/masks';
-import { enterQuickMask, setSelection } from '../../state/actions/selection';
+import { enterQuickMask, quickMaskAlpha, setSelection } from '../../state/actions/selection';
 import type { FillBlock } from './fillReference';
 import {
   constrainGradientEnd,
@@ -267,11 +267,13 @@ describe('applyGradient', () => {
     expect(mask.slice(4)).toEqual(new Array(W * H - 4).fill(255));
   });
 
-  it('does nothing in Quick Mask', async () => {
+  it('paints the Quick Mask buffer, not the layer, in Quick Mask', async () => {
     const store = setup();
     enterQuickMask(store);
     const before = store.getState().bufferStore.get('buf-l');
-    expect(await applyGradient(options, store, null)).toBe(false);
+    const mask = quickMaskAlpha(store);
+    expect(await applyGradient(options, store, null)).toBe(true);
     expect(store.getState().bufferStore.get('buf-l')).toBe(before);
+    expect(quickMaskAlpha(store)).not.toBe(mask);
   });
 });
