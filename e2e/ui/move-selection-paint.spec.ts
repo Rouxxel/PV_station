@@ -704,6 +704,50 @@ test.describe('Move tool', () => {
     expect(pixel(await layerPixels(page), 4, 3)).toEqual(pixel(before, 4, 4));
   });
 
+  test('Ctrl-drag with the Brush active moves the layer and keeps the Brush', async ({ page }) => {
+    const id = await openFixture(page, { pixels: gradient() });
+    const before = await layerPixels(page);
+    await page.keyboard.press('b');
+    await expect(page.locator('[data-slot="options"]')).toHaveAttribute('data-tool', 'brush');
+    await expect(surface(page)).not.toHaveCSS('cursor', 'move');
+    await page.keyboard.down('Control');
+    await expect(surface(page)).toHaveCSS('cursor', 'move');
+    await mouseDrag(page, id, [
+      { x: 5.5, y: 5.5 },
+      { x: 12.5, y: 8.5 },
+    ]);
+    await page.keyboard.up('Control');
+    await settled(page);
+    const state = await layerState(page);
+    expect(state.offset).toEqual([7, 3]);
+    expect(state.undoLabel).toBe('Move');
+    expect(await layerPixels(page)).toEqual(before);
+    await expect(page.locator('[data-slot="options"]')).toHaveAttribute('data-tool', 'brush');
+    await expect(surface(page)).not.toHaveCSS('cursor', 'move');
+  });
+
+  test('a Ctrl-drag float commits as one step when Ctrl is released', async ({ page }) => {
+    const id = await openFixture(page, { pixels: gradient() });
+    await selectRect(page, 4, 4, 10, 8);
+    const before = await layerPixels(page);
+    const baseline = (await layerState(page)).undoLabel;
+    await page.keyboard.press('b');
+    await page.keyboard.down('Control');
+    await mouseDrag(page, id, [
+      { x: 5.5, y: 5.5 },
+      { x: 5.5, y: 7.5 },
+    ]);
+    await settled(page);
+    expect((await layerState(page)).undoLabel).toBe(baseline);
+    await page.keyboard.up('Control');
+    await settled(page);
+    expect((await layerState(page)).undoLabel).toBe('Move Selection');
+    expect(pixel(await layerPixels(page), 4, 9)).toEqual(pixel(before, 4, 7));
+    await expect(page.locator('[data-slot="options"]')).toHaveAttribute('data-tool', 'brush');
+    await undo(page);
+    expect(await layerPixels(page)).toEqual(before);
+  });
+
   test('a locked layer refuses to move', async ({ page }) => {
     const id = await openFixture(page, { pixels: gradient() });
     await page.evaluate(async () => {
