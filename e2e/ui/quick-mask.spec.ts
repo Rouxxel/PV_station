@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 
 // Quick Mask (PRD §2.6): Q enters and leaves it, the red overlay shows unselected areas on the
-// canvas only, Brush/Eraser paint the selection, and every step is undoable without marking the
-// document unsaved. The page imports the app's own modules from the dev server.
+// canvas only, Brush/Eraser and the selection commands edit the selection, and
+// every step is undoable without marking the document unsaved. The page imports the app's own modules from the dev server.
 type DocumentsModule = typeof import('../../src/state/actions/documents.ts');
 type HistoryModule = typeof import('../../src/state/actions/history.ts');
 type SelectionActions = typeof import('../../src/state/actions/selection.ts');
@@ -407,4 +407,62 @@ test('Quick Mask is kept per document and dropped on close', async ({ page }) =>
     return { onSecond, backOnFirst, afterClose: actions.isQuickMask(app) };
   });
   expect(result).toEqual({ onSecond: false, backOnFirst: true, afterClose: false });
+});
+
+test('selection commands in Quick Mask edit the buffer and exit as the selection', async ({
+  page,
+}) => {
+  const id = await openFixture(page);
+  const inside = { x: 20, y: 15 };
+  const outside = { x: 20, y: 3 };
+  const points = [inside, outside];
+  await surface(page).focus();
+  await page.keyboard.press('q');
+
+  // Select All: the buffer turns white, so nothing is tinted any more.
+  await page.keyboard.press('Control+a');
+  expect(await state(page, points)).toMatchObject({
+    quickMask: true,
+    selection: null,
+    mask: [255, 255],
+    undoLabel: 'Select All',
+    dirty: false,
+  });
+  expect(await screenPixel(page, id, outside.x, outside.y)).toEqual(GREY);
+
+  // Deselect: all black again.
+  await page.keyboard.press('Control+d');
+  expect(await state(page, points)).toMatchObject({ mask: [0, 0], undoLabel: 'Deselect' });
+  expect(isRedTinted(await screenPixel(page, id, outside.x, outside.y))).toBe(true);
+
+  // A marquee shape combines into the buffer.
+  await page.keyboard.press('m');
+  await mouseDrag(page, id, [
+    { x: 15, y: 10 },
+    { x: 25, y: 20 },
+  ]);
+  expect(await state(page, points)).toMatchObject({
+    quickMask: true,
+    selection: null,
+    mask: [255, 0],
+    undoLabel: 'Rectangular Marquee',
+  });
+
+  // Inverse inverts the buffer.
+  await page.keyboard.press('Control+Shift+i');
+  expect(await state(page, points)).toMatchObject({ mask: [0, 255], undoLabel: 'Inverse' });
+  await undo(page);
+  expect((await state(page, points)).mask).toEqual([255, 0]);
+
+  // Select All, then leave: the whole canvas is selected and the document stays saved.
+  await page.keyboard.press('Control+a');
+  await page.keyboard.press('q');
+  expect(await state(page, points)).toMatchObject({
+    quickMask: false,
+    selection: [255, 255],
+    mask: null,
+    undoLabel: 'Quick Mask',
+    dirty: false,
+  });
+  await expect(saveCell(page)).toHaveText('SAVED');
 });

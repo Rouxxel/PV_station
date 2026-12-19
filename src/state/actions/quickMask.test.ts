@@ -8,16 +8,26 @@ import { activateDocument, closeDocument, openLoadedDocument } from './documents
 import { redo, undo } from './history';
 import { beginStroke, endStroke, strokeTo, type StrokeBrush } from './paint';
 import {
+  applySelectionShape,
+  canDeselect,
+  canInvertSelection,
+  canModifySelection,
+  canReselect,
   commitQuickMaskStroke,
+  deselect,
   ENTER_QUICK_MASK_LABEL,
   enterQuickMask,
   EXIT_QUICK_MASK_LABEL,
   exitQuickMask,
+  invertSelection,
   isQuickMask,
   isQuickMaskState,
   QUICK_MASK_BUFFER_ID,
   quickMaskAlpha,
   quickMaskBuffer,
+  modifySelection,
+  reselect,
+  selectAll,
   setSelection,
   toggleQuickMask,
 } from './selection';
@@ -197,5 +207,56 @@ describe('painting in Quick Mask', () => {
     );
     // Painting black over black changes nothing: no step.
     expect(await endStroke()).toBe(false);
+  });
+});
+
+describe('selection commands in Quick Mask', () => {
+  it('edit the Quick Mask buffer, one clean step each, and exit as the selection', () => {
+    const store = setup();
+    enterQuickMask(store);
+    const all = new Array(W * H).fill(255);
+    const none = new Array(W * H).fill(0);
+    expect(canDeselect(store.getState())).toBe(false);
+    expect(canInvertSelection(store.getState())).toBe(true);
+    expect(canModifySelection(store.getState())).toBe(false);
+
+    expect(selectAll(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(all);
+    expect(entry(store).history.undoLabel).toBe('Select All');
+    expect(entry(store).doc.selection).toBeNull();
+    expect(isQuickMask(store)).toBe(true);
+    // Nothing changes: no step.
+    expect(selectAll(store)).toBe(false);
+
+    expect(deselect(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(none);
+    expect(canReselect(store.getState())).toBe(true);
+    expect(reselect(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(all);
+    expect(invertSelection(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(none);
+    expect(invertSelection(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(all);
+
+    const shape = selectionFromAlpha(W, H, painted(new Uint8Array(W * H), RECT, 255));
+    expect(applySelectionShape(shape, 'new', 0, 'Rectangular Marquee', store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual([...shape.alpha]);
+    expect(applySelectionShape(shape, 'subtract', 0, 'Rectangular Marquee', store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(none);
+    expect(applySelectionShape(shape, 'add', 0, 'Rectangular Marquee', store)).toBe(true);
+    expect(modifySelection('expand', 1, store)).toBe(true);
+    expect(entry(store).history.undoLabel).toBe('Expand Selection');
+    const expanded = selectionFromAlpha(W, H, quickMaskAlpha(store)!);
+    expect(expanded.bounds).toEqual({ x: 1, y: 0, width: 5, height: 4 });
+    expect(entry(store).dirty).toBe(false);
+
+    expect(undo(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual([...shape.alpha]);
+    expect(redo(store)).toBe(true);
+
+    selectAll(store);
+    expect(exitQuickMask(store)).toBe(true);
+    expect(entry(store).doc.selection?.bounds).toEqual({ x: 0, y: 0, width: W, height: H });
+    expect(entry(store).dirty).toBe(false);
   });
 });

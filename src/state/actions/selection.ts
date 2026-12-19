@@ -15,6 +15,11 @@
 //   false`) whose apply/revert switch the mode and the buffer, so undo/redo always land in the
 //   mode the step was made in. The buffer is keyed by the history stack like Reselect memory:
 //   per document, kept while switching documents, gone when the document closes.
+// - Selection commands in Quick Mask: marquee/lasso/wand shapes, Select All, Deselect, Reselect,
+//   Inverse and Select > Modify edit the Quick Mask buffer instead of the hidden selection
+//   (Select All = all white, Deselect = all black, Inverse = the buffer inverted, shapes combine
+//   with the buffer as the base selection). Each is one whole-buffer step (`marksDirty: false`),
+//   so leaving Quick Mask turns the result into the selection.
 
 import {
   combine,
@@ -41,6 +46,15 @@ import { commit } from './history';
 
 const reselectMemory = new WeakMap<HistoryStack, Selection>();
 
+/** Quick Mask buffer per document (history stack): present = Quick Mask on. Never mutated. */
+const quickMasks = new WeakMap<HistoryStack, Uint8Array>();
+
+function quickMaskOf(entry: DocumentEntry | undefined): Uint8Array | null {
+  if (!entry) return null;
+  const alpha = quickMasks.get(entry.history);
+  return alpha && alpha.length === entry.doc.width * entry.doc.height ? alpha : null;
+}
+
 function activeEntry(store: AppStore): [string, DocumentEntry] | null {
   const { activeDocumentId, documents } = store.getState();
   if (activeDocumentId === null) return null;
@@ -63,6 +77,47 @@ export function activeSelection(doc: Document | null | undefined): Selection | n
   return selection;
 }
 
+/**
+ * The selection the selection commands work on: in Quick Mask the buffer read as a selection,
+ * otherwise the document's selection (null = nothing selected).
+ */
+function currentSelection(entry: DocumentEntry | undefined): Selection | null {
+  if (!entry) return null;
+  const quickMask = quickMaskOf(entry);
+  if (!quickMask) return activeSelection(entry.doc);
+  const selection = selectionFromAlpha(entry.doc.width, entry.doc.height, quickMask);
+  return isEmpty(selection) ? null : selection;
+}
+
+/**
+ * Replaces the active document's whole Quick Mask buffer with `next` as one step labelled
+ * `label`. Returns false outside Quick Mask, for a wrong size or when nothing would change.
+ */
+function commitQuickMaskBuffer(label: string, next: Uint8Array, store: AppStore): boolean {
+  const active = activeEntry(store);
+  if (!active) return false;
+  const { history } = active[1];
+  const before = quickMaskOf(active[1]);
+  if (!before || next.length !== before.length || sameAlpha(before, next)) return false;
+  return commit(
+    {
+      label,
+      bytes: next.byteLength,
+      // Quick Mask is part of the selection, which is never saved.
+      marksDirty: false,
+      apply: (d) => {
+        quickMasks.set(history, next);
+        return d;
+      },
+      revert: (d) => {
+        quickMasks.set(history, before);
+        return d;
+      },
+    },
+    store,
+  );
+}
+
 /** A command that swaps the document's selection between `before` and `after`. */
 function selectionCommand(label: string, before: Selection | null, after: Selection | null) {
   const command: Command = {
@@ -79,7 +134,8 @@ function selectionCommand(label: string, before: Selection | null, after: Select
 
 /**
  * Replaces the active document's selection with `next` (null or an empty selection = nothing
- * selected) as one undoable step labelled `label`. Returns false, recording nothing, when no
+ * selected) as one undoable step labelled `label`; in Quick Mask `next` becomes the Quick Mask
+ * buffer instead (nothing selected = all black). Returns false, recording nothing, when no
  * document is open, `next` does not have the document's size, or nothing would change.
  */
 export function setSelection(
@@ -92,6 +148,14 @@ export function setSelection(
   const entry = active[1];
   const after = next && !isEmpty(next) ? next : null;
   if (after && !fitsDocument(after, entry.doc)) return false;
+  if (quickMaskOf(entry)) {
+    const { width, height } = entry.doc;
+    return commitQuickMaskBuffer(
+      label,
+      after ? after.alpha : new Uint8Array(width * height),
+      store,
+    );
+  }
   const before = entry.doc.selection ?? null;
   if (before === after || (before === null && after === null)) return false;
   return commit(selectionCommand(label, before, after), store);
@@ -113,7 +177,7 @@ export function applySelectionShape(
   const doc = active[1].doc;
   if (!fitsDocument(shape, doc)) return false;
   const feathered = featherRadius > 0 ? feather(shape, featherRadius) : shape;
-  return setSelection(combine(activeSelection(doc), feathered, mode), label, store);
+  return setSelection(combine(currentSelection(active[1]), feathered, mode), label, store);
 }
 
 /** Select All (Ctrl+A): the whole canvas. */
@@ -130,7 +194,7 @@ export function deselect(store: AppStore = getAppStore()): boolean {
   const active = activeEntry(store);
   if (!active) return false;
   const [, entry] = active;
-  const current = entry.doc.selection ?? null;
+  const current = quickMaskOf(entry) ? currentSelection(entry) : (entry.doc.selection ?? null);
   if (!current) return false;
   if (!setSelection(null, 'Deselect', store)) return false;
   if (!isEmpty(current)) reselectMemory.set(entry.history, current);
@@ -156,6 +220,12 @@ export function reselect(store: AppStore = getAppStore()): boolean {
 export function invertSelection(store: AppStore = getAppStore()): boolean {
   const active = activeEntry(store);
   if (!active) return false;
+  const quickMask = quickMaskOf(active[1]);
+  if (quickMask) {
+    const inverted = new Uint8Array(quickMask.length);
+    for (let i = 0; i < quickMask.length; i++) inverted[i] = 255 - quickMask[i]!;
+    return commitQuickMaskBuffer('Inverse', inverted, store);
+  }
   const current = activeSelection(active[1].doc);
   if (!current) return false;
   return setSelection(invert(current), 'Inverse', store);
@@ -250,7 +320,7 @@ export function modifySelection(
   if (!spec || !Number.isFinite(amount)) return false;
   const active = activeEntry(store);
   if (!active) return false;
-  const current = activeSelection(active[1].doc);
+  const current = currentSelection(active[1]);
   if (!current) return false;
   const scale = 10 ** spec.decimals;
   const value = Math.min(spec.max, Math.max(spec.min, Math.round(amount * scale) / scale));
@@ -278,7 +348,8 @@ export function canSelectAll(state: AppState): boolean {
 }
 
 export function canDeselect(state: AppState): boolean {
-  return !!entryOf(state)?.doc.selection;
+  const entry = entryOf(state);
+  return quickMaskOf(entry) ? currentSelection(entry) !== null : !!entry?.doc.selection;
 }
 
 export function canReselect(state: AppState): boolean {
@@ -286,11 +357,12 @@ export function canReselect(state: AppState): boolean {
 }
 
 export function canInvertSelection(state: AppState): boolean {
-  return activeSelection(entryOf(state)?.doc) !== null;
+  const entry = entryOf(state);
+  return quickMaskOf(entry) !== null || currentSelection(entry) !== null;
 }
 
 export function canModifySelection(state: AppState): boolean {
-  return activeSelection(entryOf(state)?.doc) !== null;
+  return currentSelection(entryOf(state)) !== null;
 }
 
 // ------------------------------------------------------------------ Quick Mask
@@ -301,15 +373,6 @@ export const QUICK_MASK_BUFFER_ID: BufferId = 'quick-mask';
 /** History step labels of the Quick Mask mode switches. */
 export const ENTER_QUICK_MASK_LABEL = 'Edit in Quick Mask';
 export const EXIT_QUICK_MASK_LABEL = 'Quick Mask';
-
-/** Quick Mask buffer per document (history stack): present = Quick Mask on. Never mutated. */
-const quickMasks = new WeakMap<HistoryStack, Uint8Array>();
-
-function quickMaskOf(entry: DocumentEntry | undefined): Uint8Array | null {
-  if (!entry) return null;
-  const alpha = quickMasks.get(entry.history);
-  return alpha && alpha.length === entry.doc.width * entry.doc.height ? alpha : null;
-}
 
 /** True while the active document is in Quick Mask. */
 export function isQuickMask(store: AppStore = getAppStore()): boolean {
