@@ -365,8 +365,9 @@ export function premultiplyToHalf(straight: ArrayLike<number>): Uint16Array {
 export function unpremultiplyBytes(premultiplied: ArrayLike<number>): Uint8ClampedArray {
   const out = new Uint8ClampedArray(premultiplied.length);
   for (let i = 0; i < premultiplied.length; i += 4) {
-    const a = premultiplied[i + 3] ?? 0;
-    out[i + 3] = a;
+    out[i + 3] = premultiplied[i + 3] ?? 0;
+    // The stored (clamped, rounded) alpha decides: colour under alpha byte 0 is never kept.
+    const a = out[i + 3] ?? 0;
     if (a > 0) {
       const scale = 255 / a;
       out[i] = Math.round((premultiplied[i] ?? 0) * scale);
@@ -382,8 +383,10 @@ export function unpremultiplyFloats(premultiplied: ArrayLike<number>): Uint8Clam
   const out = new Uint8ClampedArray(premultiplied.length);
   for (let i = 0; i < premultiplied.length; i += 4) {
     const a = premultiplied[i + 3] ?? 0;
-    out[i + 3] = Math.round(a * 255);
-    if (a > 0) {
+    const alphaByte = Math.round(a * 255);
+    out[i + 3] = alphaByte;
+    // Colour under a stored alpha of 0 is never kept, even when the float alpha is just above 0.
+    if (alphaByte > 0) {
       const scale = 255 / a;
       out[i] = Math.round((premultiplied[i] ?? 0) * scale);
       out[i + 1] = Math.round((premultiplied[i + 1] ?? 0) * scale);

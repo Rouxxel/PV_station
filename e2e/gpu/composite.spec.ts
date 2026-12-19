@@ -54,7 +54,9 @@ const ALL_FIXTURES = [
 
 /**
  * Channels further apart than `tolerance`, as readable strings (first 10 plus a count), so a
- * whole image is checked with one assertion.
+ * whole image is checked with one assertion. Colour is not compared where either side's alpha is
+ * 0: it is stored as 0 there, so an alpha that rounds to 0 on one side and 1 on the other (within
+ * tolerance) would otherwise flag the whole colour.
  */
 function mismatches(
   actual: readonly number[],
@@ -70,7 +72,9 @@ function mismatches(
   for (let i = 0; i < expected.length; i++) {
     const a = actual[i] ?? -1;
     const e = expected[i] ?? -1;
-    if (Math.abs(a - e) > tolerance) {
+    const alphaIndex = i - (i % 4) + 3;
+    const transparent = i % 4 !== 3 && (actual[alphaIndex] === 0 || expected[alphaIndex] === 0);
+    if (!transparent && Math.abs(a - e) > tolerance) {
       count++;
       if (found.length < 10) {
         const pixel = Math.floor(i / 4);

@@ -42,7 +42,7 @@ export interface CompositeResult {
   height: number;
   /** Row-major premultiplied RGBA in [0,1], `width * height * 4` values. */
   premultiplied: Float64Array;
-  /** Straight RGBA8: `c = a > 0 ? round(c_p / a * 255) : 0`, `alpha = round(a * 255)`. */
+  /** Straight RGBA8: `alpha = round(a * 255)`, `c = alpha > 0 ? round(c_p / a * 255) : 0`. */
   toStraightRgba8(): Uint8ClampedArray;
 }
 
@@ -141,10 +141,12 @@ export function toStraightRgba8(premultiplied: Float64Array): Uint8ClampedArray 
   for (let i = 0; i < premultiplied.length; i += 4) {
     const a = premultiplied[i + 3]!;
     // Math.round explicitly: Uint8ClampedArray assignment rounds half to even.
+    const alpha = Math.round(a * 255);
+    // Colour under a stored alpha of 0 is never kept, even when `a` is just above 0.
     for (let c = 0; c < 3; c++) {
-      result[i + c] = a > 0 ? Math.round((premultiplied[i + c]! / a) * 255) : 0;
+      result[i + c] = alpha > 0 ? Math.round((premultiplied[i + c]! / a) * 255) : 0;
     }
-    result[i + 3] = Math.round(a * 255);
+    result[i + 3] = alpha;
   }
   return result;
 }

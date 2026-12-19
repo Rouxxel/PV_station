@@ -17,8 +17,8 @@ import { getAppStore, type AppStore, type DocumentEntry } from '../store';
 
 // Pixel commands compress their snapshots asynchronously, so their push lands a little after the
 // edit. Pushes are queued per stack to keep history in edit order: while a stack has a queued
-// push, `commit` queues its push behind it, and `undo`/`redo` refuse (returning false) so they
-// never step over an edit that is not recorded yet.
+// push, `commit` queues its push behind it, and `undo`/`redo` queue their step behind it too, so
+// they run once the edit is recorded and never step over (or drop) it.
 const tails = new WeakMap<HistoryStack, Promise<void>>();
 const inFlight = new Set<Promise<void>>();
 
@@ -37,6 +37,14 @@ function enqueuePush(stack: HistoryStack, task: () => Promise<void> | void): Pro
 
 function hasQueuedPush(stack: HistoryStack): boolean {
   return tails.has(stack);
+}
+
+/**
+ * True while `stack` has a queued push (a pixel edit still being recorded, or an undo/redo
+ * waiting for one). Menus treat this as "can undo/redo" so the request is queued, not ignored.
+ */
+export function hasPendingHistory(stack: HistoryStack): boolean {
+  return hasQueuedPush(stack);
 }
 
 /** Resolves once every queued history push (pixel snapshot compression) has landed. */
@@ -72,28 +80,44 @@ export function commit(command: Command, store: AppStore = getAppStore()): boole
   return true;
 }
 
-/**
- * Reverts the active document's newest step. Returns false when there is nothing to undo, or
- * while a pixel edit is still being recorded (see `historySettled`).
- */
-export function undo(store: AppStore = getAppStore()): boolean {
+type Step = 'undo' | 'redo';
+
+/** Runs `step` on document `id` if it still owns `stack` and the step is available. */
+function applyStep(store: AppStore, id: string, stack: HistoryStack, step: Step): boolean {
+  const entry = store.getState().documents[id];
+  if (!entry || entry.history !== stack) return false;
+  if (step === 'undo' ? !stack.canUndo : !stack.canRedo) return false;
+  replaceDoc(store, id, entry, step === 'undo' ? stack.undo(entry.doc) : stack.redo(entry.doc));
+  return true;
+}
+
+function requestStep(store: AppStore, step: Step): boolean {
   const active = activeEntry(store);
-  if (!active || hasQueuedPush(active[1].history) || !active[1].history.canUndo) return false;
+  if (!active) return false;
   const [id, entry] = active;
-  replaceDoc(store, id, entry, entry.history.undo(entry.doc));
+  const stack = entry.history;
+  if (!hasQueuedPush(stack)) return applyStep(store, id, stack, step);
+  void enqueuePush(stack, () => {
+    applyStep(store, id, stack, step);
+  }).catch(() => {});
   return true;
 }
 
 /**
- * Re-applies the active document's next redo step. Returns false when there is none, or while a
- * pixel edit is still being recorded.
+ * Reverts the active document's newest step. Returns false when no document is open or there is
+ * nothing to undo. While a pixel edit is still being recorded the undo is queued behind it (in
+ * request order) and true is returned; it runs once the edit lands (see `historySettled`).
+ */
+export function undo(store: AppStore = getAppStore()): boolean {
+  return requestStep(store, 'undo');
+}
+
+/**
+ * Re-applies the active document's next redo step. Returns false when there is none. While a
+ * pixel edit is still being recorded the redo is queued behind it and true is returned.
  */
 export function redo(store: AppStore = getAppStore()): boolean {
-  const active = activeEntry(store);
-  if (!active || hasQueuedPush(active[1].history) || !active[1].history.canRedo) return false;
-  const [id, entry] = active;
-  replaceDoc(store, id, entry, entry.history.redo(entry.doc));
-  return true;
+  return requestStep(store, 'redo');
 }
 
 /** A document change that travels with a pixel edit (e.g. adding the layer that is painted). */

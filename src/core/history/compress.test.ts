@@ -368,7 +368,6 @@ describe('commitPixelCommand', () => {
     const rect = { x: 1, y: 1, width: 4, height: 4 };
     const after = paint(before, layout, rect, 8);
     const pending = commitPixelCommand({ label: 'Brush', bufferId, rect, before, after }, store);
-    expect(undo(store)).toBe(false);
     const rename: Command = {
       label: 'Rename',
       bytes: 0,
@@ -383,6 +382,82 @@ describe('commitPixelCommand', () => {
     expect(entry(store).doc.layers[0]!.name).toBe('Paint');
     expect(undo(store)).toBe(true);
     expect(sameBytes(store.getState().bufferStore.get(bufferId)!, before)).toBe(true);
+  });
+
+  it('runs an undo issued while the push is pending once it lands', async () => {
+    const { store, bufferId, layout } = setup();
+    const before = store.getState().bufferStore.get(bufferId) as Uint8ClampedArray;
+    const beforeCopy = before.slice();
+    const rect = { x: 3, y: 2, width: 12, height: 9 };
+    const after = paint(before, layout, rect, 31);
+    const pending = commitPixelCommand({ label: 'Brush', bufferId, rect, before, after }, store);
+    // Queued, not dropped: true now, applied once the stroke is recorded.
+    expect(undo(store)).toBe(true);
+    expect(store.getState().bufferStore.get(bufferId)).toBe(after);
+    await pending;
+    await historySettled();
+    expect(sameBytes(store.getState().bufferStore.get(bufferId)!, beforeCopy)).toBe(true);
+    expect(entry(store).history.canUndo).toBe(false);
+    expect(entry(store).history.redoLabel).toBe('Brush');
+  });
+
+  it('runs quick undos and redos after two strokes in request order', async () => {
+    const { store, bufferId, layout } = setup();
+    const before = store.getState().bufferStore.get(bufferId) as Uint8ClampedArray;
+    const beforeCopy = before.slice();
+    const rectA = { x: 0, y: 0, width: 10, height: 10 };
+    const rectB = { x: 20, y: 10, width: 15, height: 12 };
+    const afterA = paint(before, layout, rectA, 41);
+    const afterACopy = afterA.slice();
+    const afterB = paint(afterA, layout, rectB, 42);
+    const afterBCopy = afterB.slice();
+    const a = commitPixelCommand(
+      { label: 'A', bufferId, rect: rectA, before, after: afterA },
+      store,
+    );
+    const b = commitPixelCommand(
+      { label: 'B', bufferId, rect: rectB, before: afterA, after: afterB },
+      store,
+    );
+    expect(undo(store)).toBe(true);
+    expect(undo(store)).toBe(true);
+    await Promise.all([a, b]);
+    await historySettled();
+    expect(sameBytes(store.getState().bufferStore.get(bufferId)!, beforeCopy)).toBe(true);
+    expect(entry(store).history.canUndo).toBe(false);
+
+    // Redo then undo again while another stroke is pending: everything stays in order.
+    expect(redo(store)).toBe(true);
+    expect(sameBytes(store.getState().bufferStore.get(bufferId)!, afterACopy)).toBe(true);
+    expect(redo(store)).toBe(true);
+    expect(sameBytes(store.getState().bufferStore.get(bufferId)!, afterBCopy)).toBe(true);
+    const current = store.getState().bufferStore.get(bufferId) as Uint8ClampedArray;
+    const afterC = paint(current, layout, rectA, 43);
+    const c = commitPixelCommand(
+      { label: 'C', bufferId, rect: rectA, before: current, after: afterC },
+      store,
+    );
+    expect(undo(store)).toBe(true);
+    expect(redo(store)).toBe(true);
+    expect(undo(store)).toBe(true);
+    await c;
+    await historySettled();
+    expect(entry(store).history.undoLabels()).toEqual(['A', 'B']);
+    expect(entry(store).history.redoLabel).toBe('C');
+    expect(sameBytes(store.getState().bufferStore.get(bufferId)!, afterBCopy)).toBe(true);
+  });
+
+  it('drops a queued step whose document was closed before it ran', async () => {
+    const { store, bufferId, layout } = setup();
+    const before = store.getState().bufferStore.get(bufferId) as Uint8ClampedArray;
+    const rect = { x: 0, y: 0, width: 4, height: 4 };
+    const after = paint(before, layout, rect, 51);
+    const pending = commitPixelCommand({ label: 'Brush', bufferId, rect, before, after }, store);
+    expect(undo(store)).toBe(true);
+    store.setState({ documents: {}, activeDocumentId: null });
+    await pending;
+    await historySettled();
+    expect(store.getState().documents).toEqual({});
   });
 
   it('changes nothing without a document or for a rect outside the buffer', async () => {
