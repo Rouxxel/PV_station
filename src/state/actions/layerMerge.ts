@@ -4,7 +4,8 @@
 // it is deterministic, needs no GL context (unit tests, a hidden canvas) and is the oracle the
 // GPU compositor is tested against, so the merged layer reproduces what the canvas showed (to
 // 8-bit rounding). The reference does not composite groups, clipping or adjustment layers yet:
-// those merges are refused with a notice instead of producing a wrong result.
+// those merges are refused with a notice (on the layer notice channel, shown in the Layers panel
+// footer) instead of producing a wrong result.
 //
 // Each merge is one undoable command (`Merge Down`, `Merge Visible`, `Flatten Image`). The
 // command holds the removed layers' buffers (put back on undo) and the new merged buffer, and
@@ -16,37 +17,14 @@ import {
   type CompositeResult,
 } from '../../core/compositing/reference';
 import { createId, findLayer, setActiveLayer } from '../../core/document/ops';
-import { collectBuffers, insertAt, parentOf, removeLayer } from '../../core/document/tree';
-import type { BufferId, Document, Layer, LayerId, PixelLayer } from '../../core/document/types';
-import type { Command } from '../../core/history/history';
+import { insertAt, parentOf, removeLayer } from '../../core/document/tree';
+import type { Document, Layer, LayerId, PixelLayer } from '../../core/document/types';
 import { getAppStore, type AppStore } from '../store';
-import { commit } from './history';
+import { commitStructure, refuse, removedBuffers, siblingsOf, type MergeNotice } from './layers';
 
-type Pixels = Uint8ClampedArray | Uint8Array;
-
-/** Why a merge cannot run, for brief feedback (menu items are disabled in these cases too). */
-export type MergeNotice =
-  | 'LAYER LOCKED'
-  | 'LAYER HIDDEN'
-  | 'NOT A PIXEL LAYER'
-  | 'NO LAYER BELOW'
-  | 'NOTHING TO MERGE'
-  | 'GROUPS, CLIPPING AND ADJUSTMENTS CANNOT BE MERGED YET';
+export type { MergeNotice } from './layers';
 
 const UNSUPPORTED: MergeNotice = 'GROUPS, CLIPPING AND ADJUSTMENTS CANNOT BE MERGED YET';
-
-const noticeListeners = new Set<(notice: MergeNotice) => void>();
-
-/** Calls `listener` whenever a merge is refused. Returns the unsubscribe function. */
-export function subscribeMergeNotices(listener: (notice: MergeNotice) => void): () => void {
-  noticeListeners.add(listener);
-  return () => noticeListeners.delete(listener);
-}
-
-function refuse(notice: MergeNotice): false {
-  for (const listener of noticeListeners) listener(notice);
-  return false;
-}
 
 function activeDoc(store: AppStore): Document | null {
   const { activeDocumentId, documents } = store.getState();
@@ -57,12 +35,6 @@ function activeDoc(store: AppStore): Document | null {
 /** A layer the reference compositor cannot handle yet (when it is visible). */
 function unsupported(layer: Layer): boolean {
   return layer.kind !== 'pixel' || layer.clipped;
-}
-
-function siblingsOf(doc: Document, parentId: LayerId | null): readonly Layer[] {
-  if (parentId === null) return doc.layers;
-  const parent = findLayer(doc.layers, parentId);
-  return parent?.kind === 'group' ? parent.children : [];
 }
 
 // ------------------------------------------------------------------ blockers
@@ -116,30 +88,6 @@ export function flattenBlocker(doc: Document): MergeNotice | null {
 
 // ------------------------------------------------------------------ command
 
-/** Replaces entries of the buffer store (a new map, so subscribers see the change). */
-function updateBuffers(
-  store: AppStore,
-  add: ReadonlyMap<BufferId, Pixels>,
-  remove: Iterable<BufferId>,
-): void {
-  const next = new Map(store.getState().bufferStore);
-  for (const id of remove) next.delete(id);
-  for (const [id, pixels] of add) next.set(id, pixels);
-  store.setState({ bufferStore: next });
-}
-
-/** Buffers referenced by `before` but no longer by `after`, with their pixels. */
-function removedBuffers(store: AppStore, before: Document, after: Document): Map<BufferId, Pixels> {
-  const kept = new Set(collectBuffers(after.layers));
-  const buffers = store.getState().bufferStore;
-  const removed = new Map<BufferId, Pixels>();
-  for (const id of collectBuffers(before.layers)) {
-    const pixels = buffers.get(id);
-    if (!kept.has(id) && pixels) removed.set(id, pixels);
-  }
-  return removed;
-}
-
 /**
  * Commits a merge as one step: the tree and selection of `after` replace those of `before` (and
  * back on undo); the merged buffer enters the buffer store and the removed ones leave it.
@@ -152,29 +100,11 @@ function commitMerge(
   merged: PixelLayer,
   pixels: Uint8ClampedArray,
 ): boolean {
-  const added = new Map<BufferId, Pixels>([[merged.buffer, pixels]]);
-  const removed = removedBuffers(store, before, after);
-  const structure = (doc: Document, source: Document): Document => ({
-    ...doc,
-    layers: source.layers,
-    activeLayerId: source.activeLayerId,
-    selectedLayerIds: source.selectedLayerIds,
+  return commitStructure(store, label, before, after, {
+    added: new Map([[merged.buffer, pixels]]),
+    removed: removedBuffers(store, before, after),
+    countAdded: true,
   });
-  let bytes = pixels.byteLength;
-  for (const removedPixels of removed.values()) bytes += removedPixels.byteLength;
-  const command: Command = {
-    label,
-    bytes,
-    apply(doc) {
-      updateBuffers(store, added, removed.keys());
-      return structure(doc, after);
-    },
-    revert(doc) {
-      updateBuffers(store, removed, added.keys());
-      return structure(doc, before);
-    },
-  };
-  return commit(command, store);
 }
 
 /** Composites `layers` on the document canvas, or null when the reference cannot. */

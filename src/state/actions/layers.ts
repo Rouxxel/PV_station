@@ -212,8 +212,17 @@ export function renameLayer(
 
 // ------------------------------------------------------------------ refusal notices
 
-/** Why a layer edit was refused, for brief panel feedback (`LAYER LOCKED`). */
-export type LayerNotice = 'LAYER LOCKED' | 'CANNOT DELETE THE LAST LAYER';
+/** Why a merge cannot run (menu items are disabled in these cases too). */
+export type MergeNotice =
+  | 'LAYER LOCKED'
+  | 'LAYER HIDDEN'
+  | 'NOT A PIXEL LAYER'
+  | 'NO LAYER BELOW'
+  | 'NOTHING TO MERGE'
+  | 'GROUPS, CLIPPING AND ADJUSTMENTS CANNOT BE MERGED YET';
+
+/** Why a layer edit (merges included) was refused, for brief panel feedback (`LAYER LOCKED`). */
+export type LayerNotice = MergeNotice | 'CANNOT DELETE THE LAST LAYER';
 
 const noticeListeners = new Set<(notice: LayerNotice) => void>();
 
@@ -223,14 +232,15 @@ export function subscribeLayerNotices(listener: (notice: LayerNotice) => void): 
   return () => noticeListeners.delete(listener);
 }
 
-function refuse(notice: LayerNotice): false {
+/** Tells the notice subscribers why a layer edit was refused; returns false for the caller. */
+export function refuse(notice: LayerNotice): false {
   for (const listener of noticeListeners) listener(notice);
   return false;
 }
 
 // ------------------------------------------------------------------ structural commands
 
-type Pixels = Uint8ClampedArray | Uint8Array;
+export type Pixels = Uint8ClampedArray | Uint8Array;
 
 /** The selected layers without those inside a selected group, bottom -> top in tree order. */
 export function topSelectedLayers(doc: Document): Layer[] {
@@ -256,7 +266,7 @@ export function selectionHasLocked(doc: Document): boolean {
 }
 
 /** Replaces entries of the buffer store (a new map, so subscribers see the change). */
-function updateBuffers(
+export function updateBuffers(
   store: AppStore,
   add: ReadonlyMap<BufferId, Pixels>,
   remove: Iterable<BufferId>,
@@ -271,14 +281,19 @@ function updateBuffers(
  * Commits a tree change as one step: the layer tree and selection of `after` replace those of
  * `before` (and back on undo). `added` buffers enter the buffer store on apply and leave it on
  * revert; `removed` buffers do the opposite. The command keeps the arrays, so an undone layer's
- * pixels survive as long as its history step.
+ * pixels survive as long as its history step. Its history size is the removed buffers' bytes,
+ * plus the added ones' with `countAdded` (pixels computed for the step, such as a merge result).
  */
-function commitStructure(
+export function commitStructure(
   store: AppStore,
   label: string,
   before: Document,
   after: Document,
-  buffers: { added?: ReadonlyMap<BufferId, Pixels>; removed?: ReadonlyMap<BufferId, Pixels> },
+  buffers: {
+    added?: ReadonlyMap<BufferId, Pixels>;
+    removed?: ReadonlyMap<BufferId, Pixels>;
+    countAdded?: boolean;
+  },
 ): boolean {
   const added = buffers.added ?? new Map<BufferId, Pixels>();
   const removed = buffers.removed ?? new Map<BufferId, Pixels>();
@@ -290,6 +305,7 @@ function commitStructure(
   });
   let bytes = 0;
   for (const pixels of removed.values()) bytes += pixels.byteLength;
+  if (buffers.countAdded) for (const pixels of added.values()) bytes += pixels.byteLength;
   const command: Command = {
     label,
     bytes,
@@ -303,6 +319,22 @@ function commitStructure(
     },
   };
   return commit(command, store);
+}
+
+/** Buffers referenced by `before` but no longer by `after`, with their pixels. */
+export function removedBuffers(
+  store: AppStore,
+  before: Document,
+  after: Document,
+): Map<BufferId, Pixels> {
+  const kept = new Set(collectBuffers(after.layers));
+  const buffers = store.getState().bufferStore;
+  const removed = new Map<BufferId, Pixels>();
+  for (const id of collectBuffers(before.layers)) {
+    const pixels = buffers.get(id);
+    if (!kept.has(id) && pixels) removed.set(id, pixels);
+  }
+  return removed;
 }
 
 const LAYER_NAME_PATTERN = /^Layer (\d+)$/;
@@ -428,14 +460,9 @@ export function deleteLayers(store: AppStore = getAppStore()): boolean {
   if (targets.some((layer) => layer.locked)) return refuse('LAYER LOCKED');
   const after = targets.reduce((next, layer) => removeLayer(next, layer.id), doc);
   if (after.layers.length === 0) return refuse('CANNOT DELETE THE LAST LAYER');
-  const kept = new Set(collectBuffers(after.layers));
-  const buffers = store.getState().bufferStore;
-  const removed = new Map<BufferId, Pixels>();
-  for (const id of collectBuffers(doc.layers)) {
-    const pixels = buffers.get(id);
-    if (!kept.has(id) && pixels) removed.set(id, pixels);
-  }
-  return commitStructure(store, 'Delete Layers', doc, after, { removed });
+  return commitStructure(store, 'Delete Layers', doc, after, {
+    removed: removedBuffers(store, doc, after),
+  });
 }
 
 /** Ids of the layer tree with their nesting, to tell whether a move changed anything. */
@@ -447,7 +474,8 @@ function treeSignature(layers: readonly Layer[]): string {
     .join(',');
 }
 
-function siblingsOf(doc: Document, parentId: LayerId | null): readonly Layer[] {
+/** The children of `parentId` (the root layers for null). */
+export function siblingsOf(doc: Document, parentId: LayerId | null): readonly Layer[] {
   if (parentId === null) return doc.layers;
   const parent = findLayer(doc.layers, parentId);
   return parent?.kind === 'group' ? parent.children : [];

@@ -210,6 +210,24 @@ test('Flatten Image keeps the look in one Background layer, and undoes exactly',
   await undoRestores(page, original);
 });
 
+test('a refused merge shows its notice in the Layers panel footer', async ({ page }) => {
+  const readout = page.locator('[data-slot="layers"] .layers-panel__readout');
+  const history = (await snapshot(page)).undo;
+  const merged = await page.evaluate(async () => {
+    const layers = (await import(
+      '/src/state/actions/layers.ts' as string
+    )) as typeof import('../../src/state/actions/layers.ts');
+    const merge = (await import(
+      '/src/state/actions/layerMerge.ts' as string
+    )) as typeof import('../../src/state/actions/layerMerge.ts');
+    layers.selectLayer('base');
+    return merge.mergeDown();
+  });
+  expect(merged).toBe(false);
+  await expect(readout).toHaveText('NO LAYER BELOW');
+  expect((await snapshot(page)).undo).toEqual(history);
+});
+
 test('Merge Down is disabled for the bottom layer and shows Ctrl+E', async ({ page }) => {
   await page.evaluate(async () => {
     const layers = await import('/src/state/actions/layers.ts' as string);

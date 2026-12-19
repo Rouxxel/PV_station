@@ -20,9 +20,9 @@ import {
   mergeDownBlocker,
   mergeVisible,
   mergeVisibleBlocker,
-  subscribeMergeNotices,
   type MergeNotice,
 } from './layerMerge';
+import { subscribeLayerNotices } from './layers';
 
 const W = 2;
 const H = 2;
@@ -123,7 +123,8 @@ function maxDiff(a: ArrayLike<number>, b: ArrayLike<number>): number {
 
 function notices(): { list: MergeNotice[]; stop: () => void } {
   const list: MergeNotice[] = [];
-  const stop = subscribeMergeNotices((notice) => list.push(notice));
+  // Merge refusals share the layer notice channel the Layers panel footer shows.
+  const stop = subscribeLayerNotices((notice) => list.push(notice as MergeNotice));
   return { list, stop };
 }
 
