@@ -1,5 +1,6 @@
 import {
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ChangeEvent,
@@ -298,6 +299,9 @@ export function NumericField({
   const generatedId = useId();
   const inputId = id ?? `numfield-${generatedId}`;
   const [draft, setDraft] = useState<string | null>(null);
+  // Bumped whenever the draft is replaced while focused, so the effect below re-selects.
+  const [selectRequest, setSelectRequest] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
   const edited = useRef(false);
   const selectOnMouseUp = useRef(false);
   const scrub = useValueDrag({ axis: 'x', spec, value, disabled, onChange, onCommit });
@@ -313,25 +317,31 @@ export function NumericField({
     return formatValue(next, spec.decimals, signed);
   };
 
-  const replaceDraft = (input: HTMLInputElement, text: string) => {
+  const replaceDraft = (text: string) => {
     edited.current = false;
     setDraft(text);
-    // Keep the whole value selected so the next keystroke replaces it.
-    requestAnimationFrame(() => {
-      if (document.activeElement === input) input.select();
-    });
+    setSelectRequest((count) => count + 1);
   };
+
+  // Keep the whole value selected so the next keystroke replaces it. This runs in the
+  // same task as the key press that replaced the draft (after React wrote the new text,
+  // which moves the caret to the end), so a keystroke that follows immediately can never
+  // land before the selection does.
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (selectRequest > 0 && input && document.activeElement === input) input.select();
+  }, [selectRequest]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     const input = event.currentTarget;
     if (event.key === 'Enter') {
       event.preventDefault();
-      replaceDraft(input, commitText(input));
+      replaceDraft(commitText(input));
       return;
     }
     if (event.key === 'Escape') {
       event.preventDefault();
-      replaceDraft(input, formatted);
+      replaceDraft(formatted);
       return;
     }
     if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
@@ -339,7 +349,7 @@ export function NumericField({
       const next = valueForKey(spec, value, event.key, event.shiftKey);
       if (next === null) return;
       emitDiscrete(next, value, onChange, onCommit);
-      replaceDraft(input, formatValue(next, spec.decimals, signed));
+      replaceDraft(formatValue(next, spec.decimals, signed));
     }
   };
 
@@ -368,6 +378,7 @@ export function NumericField({
       )}
       <span className="numfield__box" style={{ width }}>
         <input
+          ref={inputRef}
           id={inputId}
           className="numfield__input"
           type="text"

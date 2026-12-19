@@ -199,6 +199,40 @@ test.describe('numeric field', () => {
     await expect(commits(page, 'live-field-carbon')).toHaveText('COMMITS 003');
   });
 
+  test('typing straight after Enter or Esc replaces the value, even when frames stall', async ({
+    page,
+  }) => {
+    // A busy machine can delay animation frames past the next keystroke. Hold every frame
+    // callback so selecting the committed value cannot depend on one.
+    await page.evaluate(() => {
+      window.requestAnimationFrame = () => 0;
+    });
+    const input = page.getByTestId('live-field-carbon').getByRole('spinbutton');
+    await input.click();
+    await page.keyboard.type('500');
+    await page.keyboard.press('Enter');
+    await expect(input).toHaveValue('100');
+    await expect(input).toHaveJSProperty('selectionStart', 0);
+    await expect(input).toHaveJSProperty('selectionEnd', 3);
+
+    await page.keyboard.type('−20');
+    await page.keyboard.press('Enter');
+    await expect(input).toHaveValue('0');
+
+    await page.keyboard.type('42');
+    await page.keyboard.press('Escape');
+    await expect(input).toHaveValue('0');
+    await page.keyboard.type('33');
+    await page.keyboard.press('Enter');
+    await expect(input).toHaveValue('33');
+
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.type('7');
+    await page.keyboard.press('Enter');
+    await expect(input).toHaveValue('7');
+    await expect(commits(page, 'live-field-carbon')).toHaveText('COMMITS 005');
+  });
+
   test('arrows step ±step and Shift ±10 steps', async ({ page }) => {
     const input = page.getByTestId('live-field-carbon').getByRole('spinbutton');
     await input.focus();
