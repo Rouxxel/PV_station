@@ -7,6 +7,9 @@
 // both sides agree on what a document means: hidden layers are skipped, groups, adjustment
 // layers and clipped layers throw `NotYetSupportedError`, fractional offsets throw
 // `RangeError`, and a missing buffer throws.
+//
+// Mask view (Alt-click on a mask thumbnail): `maskView` renders one document-sized r8 mask as
+// opaque greyscale instead of the layer stack, so the canvas shows the mask alone.
 
 import { NotYetSupportedError } from '../core/compositing/reference.ts';
 import type { BufferId, Layer, PixelLayer } from '../core/document/types.ts';
@@ -27,8 +30,24 @@ const BACKDROP_UNIT = 0;
 const LAYER_UNIT = 1;
 const MASK_UNIT = 2;
 
+/** Mask view: the r8 mask as opaque grey (premultiplied = straight at alpha 1). */
+const MASK_VIEW_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+
+uniform sampler2D u_maskView;   // r8, document-sized
+
+out vec4 outColor;
+
+void main() {
+  float m = texelFetch(u_maskView, ivec2(gl_FragCoord.xy), 0).r;
+  outColor = vec4(m, m, m, 1.0);
+}
+`;
+
 export class GpuCompositor {
   private readonly program: Program;
+  private readonly maskViewProgram: Program;
   /** 1×1 white mask bound when a layer has no (enabled) mask, so every sampler is valid. */
   private readonly noMask: PooledTexture;
 
@@ -44,7 +63,39 @@ export class GpuCompositor {
     gl.uniform1i(this.program.uniform('u_backdrop'), BACKDROP_UNIT);
     gl.uniform1i(this.program.uniform('u_layer'), LAYER_UNIT);
     gl.uniform1i(this.program.uniform('u_mask'), MASK_UNIT);
+    this.maskViewProgram = createProgram(gl, FULLSCREEN_VERTEX_SHADER, MASK_VIEW_FRAGMENT_SHADER);
+    this.maskViewProgram.use();
+    gl.uniform1i(this.maskViewProgram.uniform('u_maskView'), MASK_UNIT);
     gl.useProgram(null);
+  }
+
+  /**
+   * Renders `mask` (a `canvas`-sized r8 texture) as opaque greyscale into a new document-sized
+   * target, in place of the composite (mask view). The caller owns and releases the result.
+   */
+  maskView(mask: PooledTexture, canvas: CanvasSize): PooledTexture {
+    if (mask.width !== canvas.width || mask.height !== canvas.height) {
+      throw new RangeError(`Mask must be ${canvas.width}×${canvas.height}`);
+    }
+    const { gl } = this;
+    const target = this.pool.acquire('rgba16f', canvas.width, canvas.height);
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND);
+      this.maskViewProgram.use();
+      bindTexture(gl, MASK_UNIT, mask);
+      drawFullscreenTriangle(gl);
+      this.onDraw();
+    } finally {
+      gl.activeTexture(gl.TEXTURE0 + MASK_UNIT);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.useProgram(null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+    return target;
   }
 
   /**
@@ -110,6 +161,7 @@ export class GpuCompositor {
 
   dispose(): void {
     this.program.dispose();
+    this.maskViewProgram.dispose();
     this.pool.release(this.noMask);
   }
 

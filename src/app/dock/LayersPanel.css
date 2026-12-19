@@ -144,6 +144,27 @@
   outline: var(--line) solid var(--hairline);
 }
 
+/* Mask thumbnail beside the layer thumbnail; the paint target gets a 1px signal outline. */
+.layer-row__mask {
+  position: relative;
+  margin-left: 4px;
+}
+
+.layer-row__visual[data-targeted] .layer-row__thumb,
+.layer-row__visual[data-targeted] .layer-row__glyph {
+  outline: var(--line) solid var(--accent-signal);
+}
+
+.layer-row__mask-off {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  fill: none;
+  stroke: var(--fault-signal);
+  stroke-width: 1.5px;
+  stroke-linecap: square;
+}
+
 .layer-row__glyph {
   display: flex;
   align-items: center;
