@@ -522,6 +522,8 @@ test.describe('Move tool', () => {
       { x: 16.5, y: 8.5 },
       { x: 18.5, y: 11.5 },
     ]);
+    // The pixels float until Enter commits them.
+    await page.keyboard.press('Enter');
     await settled(page);
     const after = await layerPixels(page);
     const state = await layerState(page);
@@ -566,7 +568,7 @@ test.describe('Move tool', () => {
     expect(pixel(after, 12, 5)).toEqual([0, 0, 255, 255]);
   });
 
-  test('nudge moves the layer or the selected pixels by whole pixels, one step each', async ({
+  test('nudge moves the layer by whole pixels, one step each, and floats selected pixels', async ({
     page,
   }) => {
     await openFixture(page, { pixels: gradient() });
@@ -600,10 +602,106 @@ test.describe('Move tool', () => {
       await move.nudge(10, 0);
     });
     const after = await layerPixels(page);
-    // -1 pushes column 0 off the canvas (column 1 lands on 0), then +10 carries it to 10.
+    // -1 carries column 0 past the canvas edge; the float keeps it, so +10 brings both columns
+    // back: net +9.
+    expect(pixel(after, 9, 0)).toEqual(pixel(before, 0, 0));
     expect(pixel(after, 10, 0)).toEqual(pixel(before, 1, 0));
     expect(pixel(after, 0, 0)).toEqual([0, 0, 0, 0]);
-    expect((await layerState(page)).selectionBounds).toEqual({ x: 10, y: 0, width: 1, height: 2 });
+    expect((await layerState(page)).selectionBounds).toEqual({ x: 9, y: 0, width: 2, height: 2 });
+  });
+
+  test('arrow nudges float the selected pixels until Enter commits one step', async ({ page }) => {
+    await openFixture(page, { pixels: gradient() });
+    await selectRect(page, 4, 4, 10, 8);
+    const before = await layerPixels(page);
+    // Making the selection is itself a step: the float must add exactly one on top of it.
+    const baseline = (await layerState(page)).undoLabel;
+    await page.keyboard.press('v');
+    // Right 3 (covering columns 10..12), then left 1: column 12 was only covered in passing.
+    for (const key of ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowLeft']) {
+      await page.keyboard.press(key);
+    }
+    await settled(page);
+    expect((await layerState(page)).undoLabel).toBe(baseline);
+    await page.keyboard.press('Enter');
+    await settled(page);
+    const state = await layerState(page);
+    expect(state.undoLabel).toBe('Move Selection');
+    expect(state.selectionBounds).toEqual({ x: 6, y: 4, width: 6, height: 4 });
+    const after = await layerPixels(page);
+    const bad: string[] = [];
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const inSource = x >= 4 && x < 10 && y >= 4 && y < 8;
+        const inTarget = x >= 6 && x < 12 && y >= 4 && y < 8;
+        const expected = inTarget
+          ? pixel(before, x - 2, y)
+          : inSource
+            ? [0, 0, 0, 0]
+            : pixel(before, x, y);
+        if (pixel(after, x, y).some((v, k) => v !== expected[k])) bad.push(`${x},${y}`);
+      }
+    }
+    expect(bad).toEqual([]);
+
+    await undo(page);
+    expect(await layerPixels(page)).toEqual(before);
+    const undone = await layerState(page);
+    expect(undone.undoLabel).toBe(baseline);
+    expect(undone.selectionBounds).toEqual({ x: 4, y: 4, width: 6, height: 4 });
+  });
+
+  test('Escape drops the whole float and restores the original', async ({ page }) => {
+    const id = await openFixture(page, { pixels: gradient() });
+    await selectRect(page, 4, 4, 10, 8);
+    const before = await layerPixels(page);
+    // Making the selection is itself a step: the float must add exactly one on top of it.
+    const baseline = (await layerState(page)).undoLabel;
+    await page.keyboard.press('v');
+    await page.keyboard.press('ArrowRight');
+    await mouseDrag(page, id, [
+      { x: 6.5, y: 5.5 },
+      { x: 9.5, y: 8.5 },
+    ]);
+    await page.keyboard.press('Shift+ArrowDown');
+    await page.keyboard.press('Escape');
+    await settled(page);
+    expect(await layerPixels(page)).toEqual(before);
+    const state = await layerState(page);
+    expect(state.undoLabel).toBe(baseline);
+    expect(state.selectionBounds).toEqual({ x: 4, y: 4, width: 6, height: 4 });
+  });
+
+  test('switching tools commits the float as one step', async ({ page }) => {
+    await openFixture(page, { pixels: gradient() });
+    await selectRect(page, 4, 4, 10, 8);
+    const before = await layerPixels(page);
+    // Making the selection is itself a step: the float must add exactly one on top of it.
+    const baseline = (await layerState(page)).undoLabel;
+    await page.keyboard.press('v');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('b');
+    await expect(page.locator('[data-slot="options"]')).toHaveAttribute('data-tool', 'brush');
+    await settled(page);
+    const state = await layerState(page);
+    expect(state.undoLabel).toBe('Move Selection');
+    expect(pixel(await layerPixels(page), 4, 9)).toEqual(pixel(before, 4, 7));
+    await undo(page);
+    expect(await layerPixels(page)).toEqual(before);
+    expect((await layerState(page)).undoLabel).toBe(baseline);
+  });
+
+  test('a press outside the canvas commits the float before the UI acts', async ({ page }) => {
+    await openFixture(page, { pixels: gradient() });
+    await selectRect(page, 4, 4, 10, 8);
+    const before = await layerPixels(page);
+    await page.keyboard.press('v');
+    await page.keyboard.press('ArrowUp');
+    await page.locator('[data-slot="options"]').click();
+    await settled(page);
+    expect((await layerState(page)).undoLabel).toBe('Move Selection');
+    expect(pixel(await layerPixels(page), 4, 3)).toEqual(pixel(before, 4, 4));
   });
 
   test('a locked layer refuses to move', async ({ page }) => {

@@ -1,10 +1,21 @@
 // Move (V): dragging moves the active layer, or, with a selection, the selected pixels of the
-// active pixel layer (lifted, previewed while dragging, committed on release or Enter). Shift
-// constrains the drag to the horizontal or vertical axis. Arrow keys nudge by 1 px, Shift+arrow
-// by 10 px, one history step per nudge; Escape drops a drag in progress. The work happens in
+// active pixel layer. Shift constrains the drag to the horizontal or vertical axis. Arrow keys
+// nudge by 1 px, Shift+arrow by 10 px. A layer move is one history step per drag or nudge;
+// selected pixels float across drags and nudges until committed as one step by Enter, a tool
+// switch, any other forwarded key (so Ctrl+Z commits, then undoes the move) or a press outside
+// the canvas (menus, panels, tabs). Escape drops the whole float or drag. The work happens in
 // `state/actions/move`.
 
-import { beginMove, cancelMove, endMove, isMoving, moveTo, nudge } from '../state/actions/move';
+import {
+  beginMove,
+  cancelMove,
+  commitMove,
+  endMove,
+  isFloating,
+  isMoving,
+  moveTo,
+  nudge,
+} from '../state/actions/move';
 import type { Tool, ToolContext, ToolPointer } from './types';
 
 export const NUDGE_PX = 1;
@@ -16,6 +27,9 @@ const ARROWS: Readonly<Record<string, readonly [number, number]>> = {
   ArrowUp: [0, -1],
   ArrowDown: [0, 1],
 };
+
+/** Keys that never commit a float: modifiers held for nudges/shortcuts and Space (pan). */
+const PASSIVE_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', ' ']);
 
 /** The nudge (dx, dy) in document px for an arrow key, or null for any other key. */
 export function nudgeDelta(key: string, shiftKey: boolean): [number, number] | null {
@@ -31,12 +45,39 @@ export function dragDelta(dx: number, dy: number, shiftKey: boolean): [number, n
   return Math.abs(dx) >= Math.abs(dy) ? [dx, 0] : [0, dy];
 }
 
+let outsideWatch = false;
+
+/**
+ * Commits a float before a press outside the canvas acts (menus, panels, document tabs), so
+ * their commands see the committed pixels. Installed once, on the first float.
+ */
+function watchOutsidePresses(): void {
+  if (outsideWatch || typeof window === 'undefined') return;
+  outsideWatch = true;
+  window.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (!isFloating()) return;
+      const target = event.target;
+      if (target instanceof Element && target.closest('[data-slot="canvas"]')) return;
+      void commitMove();
+    },
+    { capture: true },
+  );
+}
+
 function createMoveTool(): Tool {
   let drag: { pointerId: number; x: number; y: number } | null = null;
 
-  const finish = () => {
+  const endDrag = () => {
     drag = null;
-    if (isMoving()) void endMove();
+    void endMove();
+    if (isFloating()) watchOutsidePresses();
+  };
+
+  const commitAll = () => {
+    drag = null;
+    if (isMoving()) void commitMove();
   };
 
   return {
@@ -46,11 +87,11 @@ function createMoveTool(): Tool {
     cursor: 'move',
     icon: 'move',
     optionsSchema: [],
-    onDeactivate: finish,
+    onDeactivate: commitAll,
     onPointerDown(p: ToolPointer, ctx: ToolContext) {
       if (p.pointerType === 'mouse' && (p.buttons & 1) === 0) return;
-      if (drag) cancelMove();
       drag = null;
+      // Reverts a drag still open (another pointer) and continues an open float.
       if (!beginMove(ctx.actions.store)) return;
       drag = { pointerId: p.pointerId, x: p.docX, y: p.docY };
     },
@@ -61,12 +102,12 @@ function createMoveTool(): Tool {
     onPointerUp(p: ToolPointer) {
       if (!drag || p.pointerId !== drag.pointerId) return;
       moveTo(...dragDelta(p.docX - drag.x, p.docY - drag.y, p.shiftKey));
-      finish();
+      endDrag();
     },
     onKey(e: KeyboardEvent, ctx: ToolContext) {
       if (e.type !== 'keydown') return false;
       if (e.key === 'Enter' && isMoving()) {
-        finish();
+        commitAll();
         return true;
       }
       if (e.key === 'Escape' && isMoving()) {
@@ -74,11 +115,16 @@ function createMoveTool(): Tool {
         cancelMove();
         return true;
       }
-      if (e.ctrlKey || e.altKey || e.metaKey) return false;
-      const delta = nudgeDelta(e.key, e.shiftKey);
-      if (!delta || drag) return false;
-      void nudge(delta[0], delta[1], ctx.actions.store);
-      return true;
+      const delta = e.ctrlKey || e.altKey || e.metaKey ? null : nudgeDelta(e.key, e.shiftKey);
+      if (delta) {
+        if (drag) return false;
+        void nudge(delta[0], delta[1], ctx.actions.store);
+        if (isFloating()) watchOutsidePresses();
+        return true;
+      }
+      // Any other key may run a command (Ctrl+Z, Ctrl+D, ...): commit first, then let it through.
+      if (isFloating() && !PASSIVE_KEYS.has(e.key)) commitAll();
+      return false;
     },
   };
 }
