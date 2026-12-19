@@ -1,5 +1,5 @@
-// Selection commands on the active document (PRD §2.4): set (marquee/lasso results), Select All,
-// Deselect, Reselect and Inverse.
+// Selection commands on the active document (PRD §2.4): set (marquee/lasso/wand results), Select
+// All, Deselect, Reselect, Inverse and Select > Modify (Expand, Contract, Smooth, Feather, Border).
 //
 // - The selection lives on `Document.selection` (document-sized 8-bit coverage, null = nothing
 //   selected; an empty result is stored as null). Every change is ONE undoable command recorded
@@ -17,8 +17,18 @@ import {
   feather,
   invert,
   isEmpty,
+  MAX_FEATHER_RADIUS,
+  selectionFromAlpha,
   type SelectionMode,
 } from '../../core/selection/selection';
+import {
+  border,
+  contract,
+  expand,
+  MAX_BORDER_WIDTH,
+  MAX_MODIFY_RADIUS,
+  smooth,
+} from '../../core/selection/morphology';
 import type { Document, Selection } from '../../core/document/types';
 import type { Command, HistoryStack } from '../../core/history/history';
 import { getAppStore, type AppState, type AppStore, type DocumentEntry } from '../store';
@@ -151,6 +161,110 @@ export function invertSelection(store: AppStore = getAppStore()): boolean {
   return setSelection(invert(current), 'Inverse', store);
 }
 
+// ------------------------------------------------------------------ Select > Modify
+
+export type ModifyKind = 'expand' | 'contract' | 'smooth' | 'feather' | 'border';
+
+export interface ModifySpec {
+  /** Menu label (without the ellipsis) and dialog title. */
+  label: string;
+  /** History step label. */
+  historyLabel: string;
+  /** PRD range, document px. */
+  min: number;
+  max: number;
+  /** Decimals accepted (feather radius may be fractional). */
+  decimals: number;
+}
+
+export const MODIFY_SPECS: Readonly<Record<ModifyKind, ModifySpec>> = {
+  expand: {
+    label: 'Expand',
+    historyLabel: 'Expand Selection',
+    min: 1,
+    max: MAX_MODIFY_RADIUS,
+    decimals: 0,
+  },
+  contract: {
+    label: 'Contract',
+    historyLabel: 'Contract Selection',
+    min: 1,
+    max: MAX_MODIFY_RADIUS,
+    decimals: 0,
+  },
+  smooth: {
+    label: 'Smooth',
+    historyLabel: 'Smooth Selection',
+    min: 1,
+    max: MAX_MODIFY_RADIUS,
+    decimals: 0,
+  },
+  feather: {
+    label: 'Feather',
+    historyLabel: 'Feather Selection',
+    min: 0,
+    max: MAX_FEATHER_RADIUS,
+    decimals: 1,
+  },
+  border: {
+    label: 'Border',
+    historyLabel: 'Border Selection',
+    min: 1,
+    max: MAX_BORDER_WIDTH,
+    decimals: 0,
+  },
+};
+
+/** `selection` modified by `kind` with `amount` px (already validated), as a new selection. */
+export function modifiedSelection(
+  selection: Selection,
+  kind: ModifyKind,
+  amount: number,
+): Selection {
+  const { width, height, alpha } = selection;
+  switch (kind) {
+    case 'expand':
+      return selectionFromAlpha(width, height, expand(alpha, width, height, amount));
+    case 'contract':
+      return selectionFromAlpha(width, height, contract(alpha, width, height, amount));
+    case 'smooth':
+      return selectionFromAlpha(width, height, smooth(alpha, width, height, amount));
+    case 'border':
+      return selectionFromAlpha(width, height, border(alpha, width, height, amount));
+    case 'feather':
+      return feather(selection, amount);
+  }
+}
+
+/**
+ * Select > Modify: applies `kind` with `amount` px (clamped to the PRD range, rounded to the
+ * accepted decimals) to the active selection as one undoable step (`Expand Selection`, …).
+ * Returns false, recording nothing, without a selection or when the result is unchanged.
+ */
+export function modifySelection(
+  kind: ModifyKind,
+  amount: number,
+  store: AppStore = getAppStore(),
+): boolean {
+  const spec = MODIFY_SPECS[kind];
+  if (!spec || !Number.isFinite(amount)) return false;
+  const active = activeEntry(store);
+  if (!active) return false;
+  const current = activeSelection(active[1].doc);
+  if (!current) return false;
+  const scale = 10 ** spec.decimals;
+  const value = Math.min(spec.max, Math.max(spec.min, Math.round(amount * scale) / scale));
+  const next = modifiedSelection(current, kind, value);
+  if (sameAlpha(current.alpha, next.alpha)) return false;
+  return setSelection(next, spec.historyLabel, store);
+}
+
+function sameAlpha(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
 // ------------------------------------------------------------------ menu enabled states
 
 function entryOf(state: AppState): DocumentEntry | undefined {
@@ -172,5 +286,9 @@ export function canReselect(state: AppState): boolean {
 }
 
 export function canInvertSelection(state: AppState): boolean {
+  return activeSelection(entryOf(state)?.doc) !== null;
+}
+
+export function canModifySelection(state: AppState): boolean {
   return activeSelection(entryOf(state)?.doc) !== null;
 }

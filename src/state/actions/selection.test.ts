@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createDocument } from '../../core/document/ops';
 import type { Selection } from '../../core/document/types';
+import { border, contract, expand, smooth } from '../../core/selection/morphology';
 import { rasterizeRect } from '../../core/selection/rasterize';
 import { combine, feather, invert, selectionFromAlpha } from '../../core/selection/selection';
 import { createAppStore, type AppStore } from '../store';
@@ -11,10 +12,12 @@ import {
   applySelectionShape,
   canDeselect,
   canInvertSelection,
+  canModifySelection,
   canReselect,
   canSelectAll,
   deselect,
   invertSelection,
+  modifySelection,
   reselect,
   selectAll,
   setSelection,
@@ -120,5 +123,47 @@ describe('selection actions', () => {
     expect(activeSelection(doc)).toBeNull();
     expect(activeSelection({ ...doc, selection: rect(0, 0, 0, 0) })).toBeNull();
     expect(activeSelection({ ...doc, selection: rect(0, 0, 2, 2) })).not.toBeNull();
+  });
+
+  it('modifies the selection with morphology / feather as one undoable step per command', () => {
+    const shape = rect(2, 2, 3, 2);
+    expect(canModifySelection(store.getState())).toBe(false);
+    expect(modifySelection('expand', 1, store)).toBe(false);
+    setSelection(shape, 'M', store);
+    expect(canModifySelection(store.getState())).toBe(true);
+
+    const cases = [
+      ['expand', 2, 'Expand Selection', expand(shape.alpha, W, H, 2)],
+      ['contract', 1, 'Contract Selection', contract(shape.alpha, W, H, 1)],
+      ['smooth', 1, 'Smooth Selection', smooth(shape.alpha, W, H, 1)],
+      ['border', 2, 'Border Selection', border(shape.alpha, W, H, 2)],
+      ['feather', 1.5, 'Feather Selection', feather(shape, 1.5).alpha],
+    ] as const;
+    for (const [kind, amount, label, expected] of cases) {
+      expect(modifySelection(kind, amount, store)).toBe(true);
+      // An empty result is stored as no selection.
+      const after = entry(store).doc.selection;
+      expect(after ? [...after.alpha] : new Array<number>(W * H).fill(0)).toEqual([...expected]);
+      expect(entry(store).history.undoLabel).toBe(label);
+      expect(undo(store)).toBe(true);
+      expect(entry(store).doc.selection).toBe(shape);
+      expect(redo(store)).toBe(true);
+      expect(undo(store)).toBe(true);
+    }
+  });
+
+  it('clamps modify amounts to the PRD ranges and ignores invalid amounts', () => {
+    const shape = rect(3, 2, 2, 2);
+    setSelection(shape, 'M', store);
+    expect(modifySelection('expand', Number.NaN, store)).toBe(false);
+    expect(modifySelection('expand', 500, store)).toBe(true);
+    // Selections are not saved: a modify step does not mark the document dirty.
+    expect(entry(store).dirty).toBe(false);
+    expect([...entry(store).doc.selection!.alpha]).toEqual([...expand(shape.alpha, W, H, 100)]);
+    undo(store);
+    // Feather 0 changes nothing: no step is recorded.
+    const count = entry(store).history.undoCount;
+    expect(modifySelection('feather', 0, store)).toBe(false);
+    expect(entry(store).history.undoCount).toBe(count);
   });
 });
