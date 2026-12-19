@@ -10,6 +10,7 @@ import { subscribeLayerNotices } from './layers';
 import {
   beginMove,
   cancelMove,
+  commitMove,
   endMove,
   isMoving,
   moveMode,
@@ -87,6 +88,11 @@ function rectSelection(x0: number, y0: number, x1: number, y1: number, value = 2
   const alpha = new Uint8Array(D * D);
   for (let y = y0; y < y1; y++) alpha.fill(value, y * D + x0, y * D + x1);
   return alpha;
+}
+
+function entryOf(store: AppStore) {
+  const state = store.getState();
+  return state.documents[state.activeDocumentId!]!;
 }
 
 function dirty(store: AppStore): boolean {
@@ -167,6 +173,9 @@ describe('moving selected pixels', () => {
     expect(buffer(store)).not.toBe(original);
     expect(doc(store).selection?.bounds).toEqual({ x: 5, y: 3, width: 2, height: 2 });
     expect(await endMove()).toBe(true);
+    // The gesture ends; the pixels float until committed.
+    expect(entryOf(store).history.canUndo).toBe(false);
+    expect(await commitMove()).toBe(true);
     await historySettled();
     const after = buffer(store);
     expect(px(after, 1, 1)).toEqual([0, 0, 0, 0]);
@@ -190,6 +199,7 @@ describe('moving selected pixels', () => {
     beginMove(store);
     moveTo(2, 0);
     expect(await endMove()).toBe(true);
+    expect(await commitMove()).toBe(true);
     const after = buffer(store);
     expect(px(after, 0, 0)).toEqual([0, 0, 7, 153]);
     // 40 % red-free copy over opaque (20, 0, 7): alpha stays 255, colour mixes.
@@ -201,6 +211,7 @@ describe('moving selected pixels', () => {
     beginMove(store);
     moveTo(-5, 0);
     expect(await endMove()).toBe(true);
+    expect(await commitMove()).toBe(true);
     const after = buffer(store);
     // Layer columns 0..1 (document 2..3) lifted; moved to layer -5..-4 = off the buffer.
     expect(px(after, 0, 0)).toEqual([0, 0, 0, 0]);
@@ -347,6 +358,8 @@ describe('floating selected pixels', () => {
       },
       store,
     );
+    // The float settles on the next microtask, after the outside change has landed.
+    await Promise.resolve();
     await historySettled();
     expect(isMoving()).toBe(false);
     expect(doc(store).name).toBe('Renamed');
