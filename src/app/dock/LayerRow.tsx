@@ -204,7 +204,7 @@ function MaskThumbnail({
   return <canvas ref={ref} className="layer-row__thumb" aria-hidden="true" />;
 }
 
-/** Disabled mask indicator: a cross in the signal colour over the mask thumbnail. */
+/** Disabled mask indicator: a cross in the fault colour over the mask thumbnail. */
 function DisabledCross() {
   return (
     <svg

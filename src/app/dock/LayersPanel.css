@@ -160,7 +160,7 @@
   inset: 0;
   pointer-events: none;
   fill: none;
-  stroke: var(--accent-signal);
+  stroke: var(--fault-signal);
   stroke-width: 1.5px;
   stroke-linecap: square;
 }
