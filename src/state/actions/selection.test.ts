@@ -60,8 +60,10 @@ describe('selection actions', () => {
     expect(entry(store).history.undoLabel).toBe('Rectangular Marquee');
     expect(undo(store)).toBe(true);
     expect(entry(store).doc.selection).toBeNull();
+    expect(entry(store).dirty).toBe(false);
     expect(redo(store)).toBe(true);
     expect(entry(store).doc.selection).toBe(shape);
+    expect(entry(store).dirty).toBe(false);
   });
 
   it('stores an empty result as no selection and ignores no-op changes', () => {

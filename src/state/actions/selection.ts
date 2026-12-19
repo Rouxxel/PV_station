@@ -4,9 +4,8 @@
 // - The selection lives on `Document.selection` (document-sized 8-bit coverage, null = nothing
 //   selected; an empty result is stored as null). Every change is ONE undoable command recorded
 //   through `commit`, like Photoshop's history states.
-// - Selection is not saved in `.pvs`, so a selection command does not mark the document dirty:
-//   the dirty flag is restored right after the commit. (Undo/redo of a selection step still mark
-//   it dirty: the shared undo path does not know which commands are selection-only.)
+// - Selection is not saved in `.pvs`, so selection commands set `marksDirty: false`: committing,
+//   undoing or redoing a selection step never changes the document's dirty flag.
 // - Reselect memory: Deselect remembers the selection it removed, per document. It is keyed by
 //   the document's history stack in a WeakMap (not a store field), so it goes away with the
 //   document.
@@ -64,6 +63,8 @@ function selectionCommand(label: string, before: Selection | null, after: Select
     label,
     // Each selection array is retained by the command that introduced it.
     bytes: after?.alpha.byteLength ?? 0,
+    // Selection is never saved, so its steps keep the dirty flag as it was.
+    marksDirty: false,
     apply: (doc) => ({ ...doc, selection: after }),
     revert: (doc) => ({ ...doc, selection: before }),
   };
@@ -82,19 +83,12 @@ export function setSelection(
 ): boolean {
   const active = activeEntry(store);
   if (!active) return false;
-  const [id, entry] = active;
+  const entry = active[1];
   const after = next && !isEmpty(next) ? next : null;
   if (after && !fitsDocument(after, entry.doc)) return false;
   const before = entry.doc.selection ?? null;
   if (before === after || (before === null && after === null)) return false;
-  if (!commit(selectionCommand(label, before, after), store)) return false;
-  // Selection is UI-level document state (never saved): keep the dirty flag as it was.
-  const { documents } = store.getState();
-  const updated = documents[id];
-  if (updated && updated.dirty !== entry.dirty) {
-    store.setState({ documents: { ...documents, [id]: { ...updated, dirty: entry.dirty } } });
-  }
-  return true;
+  return commit(selectionCommand(label, before, after), store);
 }
 
 /**
