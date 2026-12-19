@@ -9,9 +9,29 @@
 - **Rendering:** WebGL2 / GLSL ES 3.00, written directly (no rendering library). Targets WebView2 (Chromium) on Windows; the same code must run in WebKit-based webviews later.
 - **Testing:** Vitest 5 (unit tests for `src/core`, Node environment), Playwright 1.x with Chromium (GPU-vs-CPU reference tests, UI workflow tests, benchmark), `cargo test` for Rust.
 - **Lint / format:** ESLint 10 + typescript-eslint, Prettier 3, `cargo fmt`, `cargo clippy`.
-- **TypeScript compiler:** TS 7 is current on npm; the spike confirms typescript-eslint and Vite compatibility, otherwise pin the newest compatible 5.x/6.x and record why here.
+- **TypeScript compiler:** TypeScript 6.0.3 (TS 7 was newer than the 7-day cutoff at spike time; revisit together with typescript-eslint support).
 - **Database / Infra:** none. No network access at runtime. CI on GitHub Actions (`windows-latest`).
 - **Prerequisites (Windows):** Visual Studio 2022 Build Tools with the "Desktop development with C++" workload + Windows 10/11 SDK (required by Rust MSVC linking and Tauri), WebView2 runtime (ships with Windows 11).
+
+### Pinned versions (dependency spike, 2026-12-18)
+Resolved with a 7-day publish cutoff (`npm install --before=2026-12-11`, crates.io dates checked). Install with `--save-exact`; Cargo uses `=` pins. Upgrades happen deliberately in their own change.
+
+| Package | Version | Package | Version |
+| --- | --- | --- | --- |
+| `react`, `react-dom` | 19.3.1 | `@types/react` / `@types/react-dom` | 19.3.3 / 19.3.0 |
+| `zustand` | 5.1.0 | `fflate` | 0.8.4 |
+| `@tauri-apps/api` | 2.13.0 | `@tauri-apps/cli` | 2.13.0 |
+| `@tauri-apps/plugin-dialog` | 2.9.0 | `vite` | 8.4.2 |
+| `@vitejs/plugin-react` | 6.3.1 | `typescript` | 6.0.3 |
+| `vitest` | 5.1.2 | `@playwright/test` | 1.66.0 |
+| `eslint` / `@eslint/js` | 10.16.0 / 10.0.1 | `typescript-eslint` | 8.75.0 |
+| `eslint-plugin-react-hooks` | 7.1.1 | `globals` | 17.15.0 |
+| `prettier` | 3.10.2 | `@fontsource-variable/space-grotesk` | 5.3.1 |
+| `@fontsource-variable/jetbrains-mono` | 5.3.1 | `@fontsource/doto` | 5.3.1 |
+| crate `tauri` | 2.13.0 (MSRV 1.92) | crate `tauri-build` | 2.8.0 |
+| crate `tauri-plugin-dialog` | 2.9.0 (MSRV 1.94) | crates `serde` / `serde_json` | 1.0.230 / 1.0.157 |
+
+Spike results: `tsc --noEmit`, `vite build`, `vitest run`, `eslint --max-warnings 0` all pass together on Node 26 / npm 11; React + zustand + fflate + the three font packages bundle cleanly; Playwright headless Chromium (Windows) exposes **WebGL2 and `EXT_color_buffer_float`**, so GPU-vs-CPU tests and `RGBA16F` render targets work in CI without a GPU. Rust/Tauri compilation is **not yet verified locally**: it requires the Visual Studio C++ Build Tools (see Prerequisites); the first desktop-shell issue verifies it, and CI (`windows-latest` has MSVC) verifies it on every PR.
 
 ## 2. Canonical CLI Commands
 All commands run from the repository root. In Git Bash on Windows the bare `npm` shim can fail; use `npm.cmd` / `npx.cmd` there. In CI and PowerShell plain `npm` works. Commands are created with the project scaffold; until then they are `[VERIFY AFTER SCAFFOLD]`.
