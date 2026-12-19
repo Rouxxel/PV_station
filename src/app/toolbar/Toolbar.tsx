@@ -16,6 +16,9 @@ const ICONS: Record<string, ReactNode> = {
     <path d="M14 2L7.5 8.5M7.5 8.5L9.5 10.5M7.5 8.5C5.5 8.5 4.5 9.5 4.5 11.5C4.5 13 3.5 14 2 14C5 14.5 9 14 9.5 10.5" />
   ),
   eraser: <path d="M9.5 2.5L14 7L7.5 13.5H4.5L2 11L9.5 2.5ZM5.5 6.5L10 11M7.5 13.5H14.5" />,
+  eyedropper: (
+    <path d="M8 5L3 10V12H5L10 7M7 4L12 9M9 6L11.5 3.5A1.414 1.414 0 0 1 13.5 5.5L11 8M3 12L2 13" />
+  ),
 };
 
 function ToolIcon({ tool }: { tool: Tool }) {
