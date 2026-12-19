@@ -14,12 +14,15 @@
     "format": "prettier --write src e2e \"*.{ts,js,json,html}\"",
     "format:check": "prettier --check src e2e \"*.{ts,js,json,html}\"",
     "test": "vitest run",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "tauri": "tauri"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "5.3.1",
     "@fontsource-variable/space-grotesk": "5.3.1",
     "@fontsource/doto": "5.3.1",
+    "@tauri-apps/api": "2.13.0",
+    "@tauri-apps/plugin-dialog": "2.9.0",
     "fflate": "0.8.4",
     "react": "19.3.1",
     "react-dom": "19.3.1",
@@ -28,6 +31,7 @@
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@playwright/test": "1.66.0",
+    "@tauri-apps/cli": "2.13.0",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
