@@ -14,7 +14,8 @@ function collectErrors(page: Page): string[] {
 test('index.html renders the app root', async ({ page }) => {
   const errors = collectErrors(page);
   await page.goto('/');
-  await expect(page.getByTestId('app-root')).toHaveText('PV Station');
+  await expect(page).toHaveTitle('PV Station');
+  await expect(page.getByTestId('app-root')).toBeVisible();
   expect(errors).toEqual([]);
 });
 

@@ -1,0 +1,393 @@
+/*
+ * PV Station design tokens and base styles.
+ * Source of truth: documentation/design/AESTHETICS.md (tokens = §11).
+ * Components consume tokens only; never hard-code hex values outside this file.
+ */
+
+/* ---------------------------------------------------------------- tokens */
+
+:root,
+[data-theme='carbon'] {
+  /* surfaces */
+  --chassis: #121211;
+  --surface-1: #1c1c1b;
+  --surface-2: #232322;
+  --surface-raised: #2c2c2b;
+  --surface-raised-hover: #333331;
+  --surface-recessed: #0e0e0d;
+  --pasteboard: #2a2a2a;
+  --lcd-bg: #0b0c0b;
+  /* lines & bevels */
+  --hairline: #3a3a38;
+  --hairline-strong: #4a4a47;
+  --hairline-highlight: #ffffff0f;
+  --shadow-hard: #00000099;
+  /* text */
+  --text-1: #e8e6e1;
+  --text-2: #a3a19b;
+  --text-3: #6f6d68;
+  --lcd-text: #dde8d6;
+  --lcd-ghost: #dde8d614;
+  /* accents: signal (fills, LEDs, lines) / ink (text, icons) */
+  --accent-signal: #ff5a1f;
+  --accent-signal-press: #e04a12;
+  --accent-ink: #ff6a33;
+  --ok-signal: #3dff7f;
+  --ok-ink: #3dff7f;
+  --warn-signal: #ffb000;
+  --warn-ink: #ffb000;
+  --fault-signal: #ff3b30;
+  --fault-ink: #ff5a4f;
+  --on-accent: #111111;
+  --led-off: #2a2a28;
+  /* texture */
+  --grain-opacity: 0.035;
+  --dot-matrix: radial-gradient(circle, var(--hairline) 0.75px, transparent 1px) 0 0 / 8px 8px;
+  --grain: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.5  0 0 0 0 0.5  0 0 0 0 0.5  0 0 0 1 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+
+  /* type */
+  --font-ui: 'Space Grotesk Variable', 'Space Grotesk', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace;
+  --font-display: 'Doto', 'JetBrains Mono Variable', monospace;
+  --type-micro-size: 9px;
+  --type-micro-lh: 12px;
+  --type-label-size: 10px;
+  --type-label-lh: 14px;
+  --type-value-size: 11px;
+  --type-value-lh: 16px;
+  --type-body-size: 12px;
+  --type-body-lh: 16px;
+  --type-title-size: 11px;
+  --type-title-lh: 16px;
+  --type-heading-size: 14px;
+  --type-heading-lh: 20px;
+  --type-lcd-s: 18px;
+  --type-lcd-m: 28px;
+  --type-lcd-l: 40px;
+  --track-label: 0.08em;
+  --track-title: 0.06em;
+  --track-micro: 0.1em;
+
+  /* layout */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --h-compact: 18px;
+  --h-control: 22px;
+  --h-large: 28px;
+  --h-strip: 24px;
+  --radius-0: 0;
+  --radius-control: 2px;
+  --chamfer: 4px;
+  --line: 1px;
+
+  /* motion */
+  --dur-instant: 0ms;
+  --dur-press: 40ms;
+  --dur-detent: 80ms;
+  --dur-panel: 100ms;
+  --ease-snap: cubic-bezier(0.2, 0, 0, 1);
+  --ease-detent: cubic-bezier(0.5, 0, 0.1, 1);
+
+  color-scheme: dark;
+}
+
+[data-theme='lab'] {
+  --chassis: #cfcec8;
+  --surface-1: #f1f0eb;
+  --surface-2: #e8e7e1;
+  --surface-raised: #fafaf7;
+  --surface-raised-hover: #ffffff;
+  --surface-recessed: #deddd6;
+  --pasteboard: #b4b4b4;
+  --lcd-bg: #d9dad0;
+  --hairline: #c4c3bc;
+  --hairline-strong: #a9a8a1;
+  --hairline-highlight: #ffffffb3;
+  --shadow-hard: #00000033;
+  --text-1: #1a1a18;
+  --text-2: #55544f;
+  --text-3: #86847e;
+  --lcd-text: #1e201b;
+  --lcd-ghost: transparent;
+  --accent-signal: #d94400;
+  --accent-signal-press: #bf3c00;
+  --accent-ink: #b23a00;
+  --ok-signal: #0c8a3b;
+  --ok-ink: #0b6b2e;
+  --warn-signal: #a87100;
+  --warn-ink: #7a5200;
+  --fault-signal: #c8221a;
+  --fault-ink: #a61b14;
+  --on-accent: #000000;
+  --led-off: #bdbcb5;
+  --grain-opacity: 0.05;
+  color-scheme: light;
+}
+
+/* ------------------------------------------------------- base elements */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  overflow: hidden;
+  background: var(--chassis);
+  color: var(--text-1);
+  font-family: var(--font-ui);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  font-weight: 400;
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 1px solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0ms !important;
+    animation: none !important;
+  }
+}
+
+/* ----------------------------------------------------------- utilities */
+
+/* Tabular mono digits for every value (AESTHETICS §3.3). */
+.num,
+input[type='number'],
+[data-value] {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums slashed-zero;
+  font-feature-settings:
+    'tnum' 1,
+    'zero' 1;
+  text-align: right;
+}
+
+/* Silkscreen label: mono --type-label, uppercase, tracked out. */
+.caption {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Static grain on chassis and module bodies only (§6.2). Never on the canvas or pasteboard. */
+.grain {
+  position: relative;
+  isolation: isolate;
+}
+
+.grain::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image: var(--grain);
+  opacity: var(--grain-opacity);
+  mix-blend-mode: overlay;
+  pointer-events: none;
+}
+
+/* Dot-matrix field for empty states and empty module bodies (§6.2). */
+.dot-matrix {
+  background: var(--dot-matrix), var(--surface-1);
+}
+
+/* ----------------------------------------------------- workspace grid */
+
+.workspace {
+  display: grid;
+  width: 100vw;
+  height: 100vh;
+  gap: var(--line);
+  overflow: hidden;
+  background: var(--chassis);
+  grid-template-rows: 24px 32px minmax(0, 1fr) 22px;
+  grid-template-areas:
+    'menu menu menu'
+    'options options options'
+    'toolbar canvas dock'
+    'status status status';
+}
+
+.workspace > [data-slot='menu'] {
+  grid-area: menu;
+}
+
+.workspace > [data-slot='options'] {
+  grid-area: options;
+}
+
+.workspace > [data-slot='toolbar'] {
+  grid-area: toolbar;
+}
+
+.workspace > [data-slot='canvas-area'] {
+  grid-area: canvas;
+}
+
+.workspace > [data-slot='dock'] {
+  grid-area: dock;
+}
+
+.workspace > [data-slot='status'] {
+  grid-area: status;
+}
+
+.slot {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0 var(--sp-2);
+  background: var(--surface-1);
+}
+
+.slot--column {
+  flex-direction: column;
+  align-items: stretch;
+  padding: 0;
+}
+
+.slot--toolbar {
+  align-items: flex-start;
+  justify-content: center;
+  padding: var(--sp-1) 0;
+}
+
+.slot--tabs,
+.slot--ruler {
+  background: var(--surface-2);
+}
+
+.slot--ruler {
+  padding: 0;
+}
+
+.slot--ruler-left {
+  align-items: flex-start;
+  justify-content: center;
+}
+
+.slot--ruler-left .caption {
+  writing-mode: vertical-rl;
+  padding-top: var(--sp-1);
+}
+
+.ruler-corner {
+  background: var(--surface-2);
+}
+
+/* Canvas area: tabs on top, 16px rulers top/left, pasteboard fills the rest. */
+.canvas-area {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  gap: var(--line);
+  background: var(--chassis);
+  grid-template-columns: 16px minmax(0, 1fr);
+  grid-template-rows: 24px 16px minmax(0, 1fr);
+  grid-template-areas:
+    'tabs tabs'
+    'corner ruler-top'
+    'ruler-left canvas';
+}
+
+.canvas-area > [data-slot='tabs'] {
+  grid-area: tabs;
+}
+
+.canvas-area > .ruler-corner {
+  grid-area: corner;
+}
+
+.canvas-area > [data-slot='ruler-top'] {
+  grid-area: ruler-top;
+}
+
+.canvas-area > [data-slot='ruler-left'] {
+  grid-area: ruler-left;
+}
+
+.canvas-area > [data-slot='canvas'] {
+  grid-area: canvas;
+}
+
+/* Colour-critical zone: flat neutral pasteboard, no grain, no pattern, no accents. */
+.pasteboard {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding: var(--sp-2);
+  background: var(--pasteboard);
+}
+
+/* Dock: Properties above Layers, 1px chassis seam between them. */
+.dock {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  gap: var(--line);
+  background: var(--chassis);
+  grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.dock-panel__header {
+  display: flex;
+  align-items: center;
+  flex: 0 0 var(--h-strip);
+  padding: 0 var(--sp-2);
+  border-bottom: var(--line) solid var(--hairline);
+  background: var(--surface-2);
+}
+
+.dock-panel__body {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* 4px drag handle centred on the dock's left seam. */
+.dock__handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  z-index: 2;
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  touch-action: none;
+}
+
+.dock__handle:hover,
+.dock__handle[data-dragging] {
+  background: var(--hairline-strong);
+}
