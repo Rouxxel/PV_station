@@ -14,6 +14,7 @@ import {
 import { Renderer } from '../../render/renderer';
 import { commit } from '../../state/actions/history';
 import { maskViewBuffer, subscribeMaskUi } from '../../state/actions/masks';
+import { commitMove, isFloating } from '../../state/actions/move';
 import { quickMaskBuffer } from '../../state/actions/selection';
 import { getAppStore, useAppStore, type AppStore } from '../../state/store';
 import { PAINT_TOOL_IDS, stepBrushSize } from '../../tools/brush';
@@ -51,6 +52,18 @@ function wheelPixels(delta: number, mode: number, pagePx: number): number {
   if (mode === 1) return delta * LINE_PX;
   if (mode === 2) return delta * pagePx;
   return delta;
+}
+
+/** Active tools that keep Ctrl (Cmd)-drag to themselves instead of the temporary Move. */
+const NO_TEMPORARY_MOVE = new Set(['move', 'hand', 'zoom']);
+
+/** The modifier that turns a drag into the temporary Move: Ctrl, Cmd (Meta) on macOS. */
+function moveModifier(event: KeyboardEvent | PointerEvent): boolean {
+  return isMacPlatform() ? event.metaKey : event.ctrlKey;
+}
+
+function isMoveModifierKey(key: string): boolean {
+  return key === (isMacPlatform() ? 'Meta' : 'Control');
 }
 
 /** Keydowns with these targets may turn Space into the temporary Hand. */
@@ -123,6 +136,10 @@ class CanvasController {
   private dpr = window.devicePixelRatio || 1;
   private gesture: Gesture | null = null;
   private spaceHeld = false;
+  /** Ctrl (Cmd) held: a drag goes to the temporary Move instead of the active tool. */
+  private moveModifierHeld = false;
+  /** A float lifted by the temporary Move, committed once the modifier is released. */
+  private temporaryFloat = false;
   private wheelAccumulator = 0;
 
   constructor(
@@ -334,6 +351,7 @@ class CanvasController {
     if (this.active().doc) {
       if (this.gesture?.tool === handTool) cursor = 'grabbing';
       else if (this.spaceHeld) cursor = 'grab';
+      else if (this.gesture?.tool.id === 'move' || this.temporaryMoveArmed()) cursor = 'move';
       else cursor = getTool(this.store.getState().activeToolId)?.cursor ?? 'default';
     }
     this.canvas.style.cursor = cursor;
@@ -402,7 +420,39 @@ class CanvasController {
       if (event.code !== 'Space' && event.key !== ' ') return;
       this.releaseSpace();
     });
-    this.onWindow('blur', () => this.releaseSpace());
+    this.onWindow('keydown', (event) => {
+      if (isMoveModifierKey(event.key)) this.setMoveModifier(true);
+    });
+    this.onWindow('keyup', (event) => {
+      if (isMoveModifierKey(event.key)) this.setMoveModifier(false);
+    });
+    this.onWindow('blur', () => {
+      this.releaseSpace();
+      this.setMoveModifier(false);
+    });
+  }
+
+  /** Whether a primary drag would go to the temporary Move right now. */
+  private temporaryMoveArmed(): boolean {
+    return this.moveModifierHeld && !NO_TEMPORARY_MOVE.has(this.store.getState().activeToolId);
+  }
+
+  /**
+   * Tracks the temporary-Move modifier. Releasing it returns to the active tool, so a float the
+   * temporary Move left behind is committed then (as a switch away from Move would).
+   */
+  private setMoveModifier(held: boolean): void {
+    if (held !== this.moveModifierHeld) {
+      this.moveModifierHeld = held;
+      this.updateCursor();
+    }
+    if (!held && !this.gesture) this.commitTemporaryFloat();
+  }
+
+  private commitTemporaryFloat(): void {
+    if (!this.temporaryFloat) return;
+    this.temporaryFloat = false;
+    if (isFloating()) void commitMove();
   }
 
   /**
@@ -414,9 +464,11 @@ class CanvasController {
     if (event.defaultPrevented || event.isComposing) return;
     if (!toolKeyTargetAllowed(event.target, this.host)) return;
     if (this.store.getState().dialog !== null) return;
-    const tool = getTool(this.store.getState().activeToolId);
+    // While the temporary Move's float is open its keys (Enter, Escape, shortcuts) go to Move.
+    const floatOpen = this.temporaryFloat && isFloating();
+    const tool = getTool(floatOpen ? 'move' : this.store.getState().activeToolId);
     if (!tool?.onKey) return;
-    // Not during a temporary-Hand pan (Space or middle button).
+    // Not during a temporary pan or move (Space, middle button, Ctrl/Cmd-drag).
     if (this.gesture && this.gesture.tool !== tool) return;
     const ctx = this.toolContext(tool);
     if (!ctx) return;
@@ -436,7 +488,12 @@ class CanvasController {
     if (this.gesture) return;
     const temporaryHand = this.spaceHeld || event.button === 1;
     if (!temporaryHand && event.button !== 0) return;
-    const tool = temporaryHand ? handTool : getTool(this.store.getState().activeToolId);
+    this.syncMoveModifier(event);
+    const temporaryMove = !temporaryHand && this.temporaryMoveArmed();
+    // A press without the modifier leaves the temporary Move: commit its float first.
+    if (!temporaryMove) this.commitTemporaryFloat();
+    const activeTool = getTool(this.store.getState().activeToolId);
+    const tool = temporaryHand ? handTool : temporaryMove ? getTool('move') : activeTool;
     if (!tool) return;
     const ctx = this.toolContext(tool);
     if (!ctx) return;
@@ -450,8 +507,15 @@ class CanvasController {
     this.updateCursor();
   }
 
+  /** Pointer events carry the modifier state: catch a press or release the keys missed. */
+  private syncMoveModifier(event: PointerEvent): void {
+    const held = moveModifier(event);
+    if (held !== this.moveModifierHeld) this.setMoveModifier(held);
+  }
+
   private pointerMove(event: PointerEvent): void {
     const gesture = this.gesture;
+    if (!gesture) this.syncMoveModifier(event);
     if (gesture && gesture.pointerId !== event.pointerId) return;
     // Without a gesture the active tool sees hover moves (buttons = 0).
     const tool =
@@ -477,6 +541,12 @@ class CanvasController {
       const pointers = toToolPointers(event, ctx.viewport, this.canvas.getBoundingClientRect());
       const pointer = pointers[pointers.length - 1];
       if (pointer) gesture.tool.onPointerUp?.(pointer, ctx);
+    }
+    const activeId = this.store.getState().activeToolId;
+    if (gesture.tool.id === 'move' && activeId !== 'move' && isFloating()) {
+      // The temporary Move left a float: it stays open while the modifier is held.
+      this.temporaryFloat = true;
+      if (!moveModifier(event)) this.setMoveModifier(false);
     }
     this.updateCursor();
   }
