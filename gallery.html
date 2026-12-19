@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="carbon">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,6 +7,16 @@
     <title>PV Station · UI gallery (dev only)</title>
   </head>
   <body>
-    <div id="gallery-root" data-testid="gallery-root">UI gallery placeholder</div>
+    <div id="gallery-root" data-testid="gallery-root"></div>
+    <script type="module">
+      import '@fontsource-variable/space-grotesk';
+      import '@fontsource-variable/jetbrains-mono';
+      import '@fontsource/doto/500.css';
+      import '@fontsource/doto/700.css';
+      import '/src/app/theme.css';
+      import { mountGallery } from '/src/app/ui/Gallery.tsx';
+
+      mountGallery(document.getElementById('gallery-root'));
+    </script>
   </body>
 </html>
