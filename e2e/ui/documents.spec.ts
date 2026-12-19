@@ -132,6 +132,12 @@ test('closing a dirty document asks first, a clean one closes at once', async ({
   // The tab's close button on the dirty document opens the confirmation.
   await page.getByRole('button', { name: 'Close Scratch' }).click();
   await expect(dialog(page).getByRole('heading')).toHaveText('SAVE CHANGES TO "Scratch"?');
+  // The document name keeps its real case on screen; only the label is uppercase.
+  expect(
+    await dialog(page)
+      .getByRole('heading')
+      .evaluate((el) => (el as HTMLElement).innerText),
+  ).toBe('SAVE CHANGES TO "Scratch"?');
   const save = dialog(page).getByRole('button', { name: 'Save', exact: true });
   await expect(save).toBeEnabled();
 

@@ -383,15 +383,25 @@ test('a corrupt file shows an error naming the file and changes nothing', async 
   await page.evaluate(async () => {
     const m = (window as unknown as TestWindow).__m303;
     await m.native.writeFileAtomic(
-      '/virtual/pictures/broken.png',
+      '/virtual/pictures/corrupt-Photo.png',
       new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]),
     );
   });
   const before = await storeSummary(page);
 
-  await answerNextDialog(page, '/virtual/pictures/broken.png');
+  await answerNextDialog(page, '/virtual/pictures/corrupt-Photo.png');
   await pressShortcut(page, 'Control+O');
-  await expect(dialog(page).getByRole('heading')).toHaveText('CANNOT OPEN "broken.png"');
+  const heading = dialog(page).getByRole('heading');
+  await expect(heading).toHaveText('CANNOT OPEN "corrupt-Photo.png"');
+  // The label is uppercased by CSS; the file name keeps its real case on screen.
+  expect(await heading.evaluate((el) => (el as HTMLElement).innerText)).toBe(
+    'CANNOT OPEN "corrupt-Photo.png"',
+  );
+  const name = heading.locator('.dialog__name');
+  await expect(name).toHaveText('corrupt-Photo.png');
+  await expect(name).toHaveCSS('text-transform', 'none');
+  // Tracking 0: Chromium reports a zero letter-spacing as `normal`.
+  await expect(name).toHaveCSS('letter-spacing', 'normal');
   await expect(dialog(page)).toContainText('The image data is damaged or incomplete.');
   await expect(dialog(page)).not.toContainText('/virtual');
   expect({ ...(await storeSummary(page)), dialog: null }).toEqual(before);

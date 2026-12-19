@@ -102,10 +102,19 @@ export interface OpenedImage {
   pixels: Uint8ClampedArray;
 }
 
+/**
+ * Dialog title parts: an uppercase label and, when a file was chosen, its name kept in its real
+ * case (the dialog shows `CANNOT OPEN "Photo.png"`).
+ */
+export interface FailureTitle {
+  label: string;
+  name: string;
+}
+
 export interface FileActionFailure {
   status: 'failed';
-  /** Dialog title, e.g. `CANNOT OPEN "photo.png"`. */
-  title: string;
+  /** Dialog title: a plain label (`CANNOT OPEN FILE`) or a label plus the file name. */
+  title: string | FailureTitle;
   /** One short sentence derived from the error code. */
   reason: string;
 }
@@ -184,8 +193,8 @@ export function stemOf(fileName: string): string {
 }
 
 /** Dialog title naming the file (or just the action when no file was chosen yet). */
-export function failureTitle(action: FileAction, fileName: string | null): string {
-  return fileName === null ? `${TITLES[action]} FILE` : `${TITLES[action]} "${fileName}"`;
+export function failureTitle(action: FileAction, fileName: string | null): string | FailureTitle {
+  return fileName === null ? `${TITLES[action]} FILE` : { label: TITLES[action], name: fileName };
 }
 
 /** A fixed, user-facing reason for a failure; raw error messages are never shown. */
