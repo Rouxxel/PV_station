@@ -1,0 +1,489 @@
+/*
+ * Tactile primitives: Button, Switch, LED, LCD (AESTHETICS.md §5.1–5.3, §5.6).
+ * Tokens come from src/app/theme.css; this file holds component rules only.
+ * Every shadow has a zero blur radius except the LED glow (≤4px) and the LED lens (1px).
+ */
+
+/* Component-scoped switches that follow the nearest data-theme ancestor. */
+:root,
+[data-theme='carbon'] {
+  --lcd-scanlines: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.025) 0 1px,
+    transparent 1px 3px
+  );
+}
+
+[data-theme='lab'] {
+  --lcd-scanlines: none;
+}
+
+/* --------------------------------------------------------------- button */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  height: var(--h-control);
+  margin: 0;
+  padding: 0 var(--sp-2);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: 1;
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--text-1);
+  background: var(--surface-raised);
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  box-shadow:
+    inset 0 1px 0 var(--hairline-highlight),
+    0 1px 0 var(--shadow-hard);
+  transform: translateY(0);
+  cursor: pointer;
+  transition:
+    transform var(--dur-press) var(--ease-snap),
+    box-shadow var(--dur-press) var(--ease-snap),
+    background-color var(--dur-instant) linear;
+}
+
+.btn:hover:not(:disabled),
+.btn[data-hover]:not(:disabled) {
+  background: var(--surface-raised-hover);
+}
+
+.btn:active:not(:disabled),
+.btn[data-pressed]:not(:disabled) {
+  transform: translateY(1px);
+  background: var(--surface-recessed);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+}
+
+.btn[aria-pressed='true']:not(:disabled) {
+  transform: translateY(1px);
+  background: var(--surface-recessed);
+  box-shadow:
+    inset 0 1px 0 var(--shadow-hard),
+    inset 0 -2px 0 var(--accent-signal);
+  color: var(--accent-ink);
+}
+
+.btn:disabled {
+  color: var(--text-3);
+  background: var(--surface-2);
+  border-color: var(--hairline);
+  box-shadow: none;
+  cursor: default;
+}
+
+.btn:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+/* Primary: the one orange-filled action per module. */
+.btn--primary {
+  color: var(--on-accent);
+  background: var(--accent-signal);
+  border-color: var(--accent-signal);
+}
+
+.btn--primary:hover:not(:disabled),
+.btn--primary[data-hover]:not(:disabled) {
+  background: var(--accent-signal);
+  border-color: var(--on-accent);
+}
+
+.btn--primary:active:not(:disabled),
+.btn--primary[data-pressed]:not(:disabled) {
+  color: var(--on-accent);
+  background: var(--accent-signal-press);
+  border-color: var(--accent-signal-press);
+}
+
+/* Destructive: fault ink on a normal raised body. */
+.btn--destructive:not(:disabled) {
+  color: var(--fault-ink);
+}
+
+/* Icon / tool button: 28×28, 16px monoline icon, latched = orange bar on the left edge. */
+.btn--icon {
+  width: var(--h-large);
+  height: var(--h-large);
+  padding: 0;
+}
+
+.btn--icon svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.btn--icon[aria-pressed='true']:not(:disabled) {
+  box-shadow:
+    inset 0 1px 0 var(--shadow-hard),
+    inset 2px 0 0 var(--accent-signal);
+}
+
+/* --------------------------------------------------------------- switch */
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: var(--h-control);
+  margin: 0;
+  padding: 0 var(--sp-1);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-2);
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  cursor: pointer;
+}
+
+.switch:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+.switch__caption,
+.switch__state {
+  white-space: nowrap;
+}
+
+.switch__state {
+  min-width: 3ch;
+  color: var(--text-1);
+  text-align: left;
+}
+
+.switch__track {
+  position: relative;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 14px;
+  background: var(--surface-recessed);
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+}
+
+.switch__thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  background: var(--surface-raised);
+  border-radius: 1px;
+  box-shadow:
+    inset 0 1px 0 var(--hairline-highlight),
+    0 1px 0 var(--shadow-hard);
+  transform: translateX(0);
+  transition: transform var(--dur-detent) var(--ease-detent);
+}
+
+/* Three 1px vertical grip lines at the centre of the thumb. */
+.switch__thumb::before,
+.switch__thumb::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  height: 6px;
+}
+
+.switch__thumb::before {
+  left: 3px;
+  width: 6px;
+  border-left: var(--line) solid var(--hairline-strong);
+  border-right: var(--line) solid var(--hairline-strong);
+}
+
+.switch__thumb::after {
+  left: 5px;
+  width: 1px;
+  background: var(--hairline-strong);
+}
+
+.switch:hover:not(:disabled) .switch__thumb {
+  background: var(--surface-raised-hover);
+}
+
+.switch:active:not(:disabled) .switch__thumb {
+  background: var(--surface-recessed);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+}
+
+.switch[aria-checked='true'] .switch__track {
+  box-shadow:
+    inset 0 1px 0 var(--shadow-hard),
+    inset 0 0 0 1px var(--accent-signal);
+}
+
+.switch[aria-checked='true'] .switch__thumb {
+  transform: translateX(14px);
+}
+
+.switch:disabled {
+  color: var(--text-3);
+  cursor: default;
+}
+
+.switch:disabled .switch__state {
+  color: var(--text-3);
+}
+
+.switch:disabled .switch__track {
+  border-color: var(--hairline);
+  box-shadow: none;
+}
+
+.switch:disabled .switch__thumb {
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+.switch:disabled .switch__thumb::before {
+  border-color: var(--hairline);
+}
+
+.switch:disabled .switch__thumb::after {
+  background: var(--hairline);
+}
+
+/* ------------------------------------------------------------------ led */
+
+.led {
+  --led-color: var(--ok-signal);
+  --led-glow: color-mix(in srgb, var(--led-color) 55%, transparent);
+
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--led-off);
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.5);
+  vertical-align: middle;
+}
+
+.led[data-size='4'] {
+  width: 4px;
+  height: 4px;
+}
+
+.led[data-size='8'] {
+  width: 8px;
+  height: 8px;
+}
+
+.led[data-color='warn'] {
+  --led-color: var(--warn-signal);
+}
+
+.led[data-color='fault'] {
+  --led-color: var(--fault-signal);
+}
+
+.led[data-color='accent'] {
+  --led-color: var(--accent-signal);
+}
+
+.led[data-on] {
+  background: var(--led-color);
+  box-shadow:
+    0 0 4px 0 var(--led-glow),
+    inset 0 0 1px rgba(255, 255, 255, 0.6);
+}
+
+.led[data-blink] {
+  animation: led-blink 1s steps(1, end) infinite;
+}
+
+@keyframes led-blink {
+  50% {
+    background: var(--led-off);
+    box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .led[data-blink] {
+    animation: none;
+  }
+}
+
+/* ------------------------------------------------------------------ lcd */
+
+.lcd {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding: var(--sp-2) var(--sp-3);
+  color: var(--lcd-text);
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  background-color: var(--lcd-bg);
+  background-image: var(--lcd-scanlines);
+  border: var(--line) solid var(--shadow-hard);
+  border-radius: 0;
+  box-shadow:
+    inset 0 1px 0 var(--shadow-hard),
+    0 1px 0 var(--hairline-highlight);
+}
+
+.lcd__caption {
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-micro);
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.lcd__readout {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: var(--sp-1);
+}
+
+.lcd__value {
+  position: relative;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: pre;
+}
+
+.lcd--s .lcd__value {
+  font-size: var(--type-lcd-s);
+  line-height: 20px;
+}
+
+.lcd--m .lcd__value {
+  font-size: var(--type-lcd-m);
+  line-height: 30px;
+}
+
+.lcd--l .lcd__value {
+  font-size: var(--type-lcd-l);
+  line-height: 40px;
+}
+
+.lcd__ghost {
+  position: absolute;
+  top: 0;
+  right: 0;
+  color: var(--lcd-ghost);
+}
+
+.lcd__digits {
+  position: relative;
+}
+
+.lcd__unit {
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+/* ------------------------------------------- dev gallery (gallery.html) */
+
+#gallery-root {
+  height: 100%;
+  overflow: auto;
+}
+
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--line);
+  min-height: 100%;
+  background: var(--chassis);
+}
+
+.gallery__theme {
+  display: flex;
+  flex-direction: column;
+  gap: var(--line);
+  color: var(--text-1);
+  background: var(--chassis);
+}
+
+.gallery__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--h-strip);
+  padding: 0 var(--sp-2);
+  background: var(--surface-2);
+}
+
+.gallery__title {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: var(--type-title-size);
+  line-height: var(--type-title-lh);
+  font-weight: 600;
+  letter-spacing: var(--track-title);
+  text-transform: uppercase;
+  color: var(--text-1);
+}
+
+.gallery__group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  background: var(--surface-1);
+}
+
+.gallery__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--sp-4);
+}
+
+.gallery__cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--sp-1);
+  margin: 0;
+}
+
+.gallery__specimen {
+  display: flex;
+  align-items: center;
+  min-height: var(--h-large);
+}
+
+.gallery__leds {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.gallery__led-caption {
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-micro);
+  color: var(--warn-ink);
+}
