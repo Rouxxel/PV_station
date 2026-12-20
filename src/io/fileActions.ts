@@ -245,11 +245,8 @@ export function readImagePpi(bytes: Uint8Array): number {
   return ppi !== null && Number.isFinite(ppi) && ppi > 0 ? ppi : DEFAULT_PPI;
 }
 
-/**
- * File > Open for images: asks for a PNG, JPEG or WebP file, reads and decodes it. Nothing in the
- * app changes here; the caller turns the result into a document or an error dialog.
- */
-export async function openImage(): Promise<OpenImageResult> {
+/** Shared image picker for Open and Place: images only, then decode the chosen file. */
+async function pickImage(): Promise<OpenImageResult> {
   let path: string | null;
   try {
     path = await openFileDialog({ filters: [...OPEN_IMAGE_FILTERS] });
@@ -258,6 +255,24 @@ export async function openImage(): Promise<OpenImageResult> {
   }
   if (path === null) return { status: 'cancelled' };
   return readImageFile(path);
+}
+
+/**
+ * File > Open for images: asks for a PNG, JPEG or WebP file, reads and decodes it. Nothing in the
+ * app changes here; the caller turns the result into a document or an error dialog.
+ */
+export function openImage(): Promise<OpenImageResult> {
+  return pickImage();
+}
+
+export type PlaceImageResult = OpenImageResult;
+
+/**
+ * File > Place: asks for a PNG, JPEG or WebP file, reads and decodes it. Nothing in the app
+ * changes here; the caller embeds the pixels as a layer or shows the error.
+ */
+export function placeImage(): Promise<PlaceImageResult> {
+  return pickImage();
 }
 
 /** Reads and decodes the image at `path` (File > Open after the dialog). */

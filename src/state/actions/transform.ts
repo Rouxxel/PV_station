@@ -17,7 +17,10 @@
 //   over the layer without the lifted pixels and recorded with `commitPixelCommand`. The layer
 //   keeps its buffer size and offset: transformed pixels that fall outside the layer buffer (the
 //   canvas, for document-sized layers) are clipped. A selection is transformed with the pixels.
-//   Fields equal to the start record nothing.
+//   Fields equal to the start record nothing unless the session opted into `commitIdentity`
+//   (Place uses that because inserting the layer is itself the commit). `beforeCommit` runs
+//   after the session is detached and just before the pixel edit, so a caller can record a
+//   preceding structural step in the right history order.
 // - Cancel (`cancelTransform`, Escape): the session just ends; the layer is byte-identical.
 // - Outside changes: any change to the session's document, its layer buffer or the active
 //   document cancels the session on the next microtask (undo, a layer switch, a menu command).
@@ -114,6 +117,13 @@ export type TransformEndReason = 'commit' | 'cancel';
 export interface BeginTransformOptions {
   /** Called once the session ends (unless ended with `restoreTool: false`). */
   onEnd?: (reason: TransformEndReason) => void;
+  /**
+   * Runs after the session is detached and just before its pixels commit. A true return means
+   * the hook recorded a history step (used by Place to put `Place` before `Free Transform`).
+   */
+  beforeCommit?: () => boolean | void;
+  /** Committing unchanged fields still counts as a commit instead of a no-change cancel. */
+  commitIdentity?: boolean;
 }
 
 export interface EndTransformOptions {
@@ -143,6 +153,8 @@ interface Session {
   preview: TransformPreviewData | null;
   overlay: TransformOverlayData | null;
   onEnd: ((reason: TransformEndReason) => void) | undefined;
+  beforeCommit: (() => boolean | void) | undefined;
+  commitIdentity: boolean;
   unsubscribe: () => void;
 }
 
@@ -315,6 +327,8 @@ export function beginTransform(
     preview: null,
     overlay: null,
     onEnd: options.onEnd,
+    beforeCommit: options.beforeCommit,
+    commitIdentity: options.commitIdentity ?? false,
     unsubscribe: () => {},
   };
   session = s;
@@ -621,21 +635,32 @@ function transformedSelection(selection: Selection, forward: Mat3): Selection | 
 /**
  * Commits the open session as ONE `Free Transform` step (Enter / ✓): one resample of the
  * untouched source with the final fields. Resolves to true when a step was recorded; false
- * without a session or when the fields are unchanged (the session just ends). The store changes
+ * without a session or when unchanged fields end a normal session. The store changes
  * synchronously.
  */
 export function commitTransform(options: EndTransformOptions = {}): Promise<boolean> {
   const s = session;
   if (!s) return Promise.resolve(false);
   const restoreTool = options.restoreTool ?? true;
-  if (!intact(s) || isIdentity(s.sourceRect, s.fields)) {
+  if (!intact(s)) {
     endSession(s, 'cancel', restoreTool);
     return Promise.resolve(false);
   }
-  const { pixels, rect } = renderTransform(s);
+  const identity = isIdentity(s.sourceRect, s.fields);
+  if (identity && !s.commitIdentity) {
+    endSession(s, 'cancel', restoreTool);
+    return Promise.resolve(false);
+  }
   // Detach first: the commit's own store change must not cancel the session.
   session = null;
   s.unsubscribe();
+  const prepared = s.beforeCommit?.() === true;
+  if (identity) {
+    notify();
+    if (restoreTool) s.onEnd?.('commit');
+    return Promise.resolve(prepared);
+  }
+  const { pixels, rect } = renderTransform(s);
   let docChange: DocChange | undefined;
   if (s.selection) {
     const original = s.selection;
