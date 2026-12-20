@@ -1,5 +1,5 @@
-// Undoable whole-document image operations on the active document (Crop now; Image Size,
-// Canvas Size, Rotate, Flip, Trim and Reveal All add their entry points here).
+// Undoable whole-document image operations on the active document (Crop, Image Size and
+// Canvas Size; Rotate, Flip, Trim and Reveal All add their entry points here).
 //
 // Every operation is computed by the pure `core/document/imageOps.ts` and recorded through
 // `commitImageOp`: ONE history step that swaps the whole document (size, layer tree, guides,
@@ -9,19 +9,25 @@
 // undo and redo (image ops never add or remove layers).
 
 import {
+  canvasSize,
   crop,
+  imageSize,
+  type CanvasSizeOptions,
   type CropOptions,
   type ImageOpResult,
+  type ImageSizeOptions,
   type Pixels,
 } from '../../core/document/imageOps';
 import type { BufferId, Document, Rect } from '../../core/document/types';
 import type { Command } from '../../core/history/history';
-import { getAppStore, type AppStore } from '../store';
+import { getAppStore, type AppState, type AppStore } from '../store';
 import { commit } from './history';
 import { updateBuffers } from './layers';
-import { isQuickMask } from './selection';
+import { isQuickMask, isQuickMaskState } from './selection';
 
 export const CROP_LABEL = 'Crop';
+export const IMAGE_SIZE_LABEL = 'Image Size';
+export const CANVAS_SIZE_LABEL = 'Canvas Size';
 
 function activeDoc(store: AppStore): Document | null {
   const { activeDocumentId, documents } = store.getState();
@@ -105,4 +111,58 @@ export function cropDocument(
     JSON.stringify(next.layers) === JSON.stringify(doc.layers);
   if (unchanged) return false;
   return commitImageOp(CROP_LABEL, doc, result, store);
+}
+
+/** Menu state: Image Size / Canvas Size need an open document outside Quick Mask. */
+export function canChangeImageSize(state: AppState): boolean {
+  return state.activeDocumentId !== null && !isQuickMaskState(state);
+}
+
+/** Runs `op` on the active document; a RangeError (invalid input) records nothing. */
+function runImageOp(label: string, op: (doc: Document) => ImageOpResult, store: AppStore): boolean {
+  const doc = activeDoc(store);
+  if (!doc || !canChangeImageSize(store.getState())) return false;
+  let result: ImageOpResult;
+  try {
+    result = op(doc);
+  } catch (error) {
+    if (error instanceof RangeError) return false;
+    throw error;
+  }
+  const next = result.doc;
+  const unchanged =
+    next.width === doc.width &&
+    next.height === doc.height &&
+    next.ppi === doc.ppi &&
+    result.buffers.size === 0 &&
+    JSON.stringify(next.layers) === JSON.stringify(doc.layers);
+  if (unchanged) return false;
+  return commitImageOp(label, doc, result, store);
+}
+
+/**
+ * Image > Image Size as one `Image Size` step: resamples the active document to
+ * `options.width` × `options.height` (or only sets the PPI with `resample: false`). Returns
+ * false, recording nothing, without a document, in Quick Mask, for invalid options or when
+ * nothing would change.
+ */
+export function resizeImage(options: ImageSizeOptions, store: AppStore = getAppStore()): boolean {
+  return runImageOp(
+    IMAGE_SIZE_LABEL,
+    (doc) => imageSize(doc, store.getState().bufferStore, options),
+    store,
+  );
+}
+
+/**
+ * Image > Canvas Size as one `Canvas Size` step (see `canvasSize` for the anchor and extension
+ * rules). Returns false, recording nothing, without a document, in Quick Mask, for an invalid
+ * size or when the size does not change.
+ */
+export function resizeCanvas(options: CanvasSizeOptions, store: AppStore = getAppStore()): boolean {
+  return runImageOp(
+    CANVAS_SIZE_LABEL,
+    (doc) => canvasSize(doc, store.getState().bufferStore, options),
+    store,
+  );
 }
