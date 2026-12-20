@@ -1,4 +1,4 @@
-// Whole-document image operations (Crop now; Image Size, Canvas Size, Rotate, Flip, Trim and
+// Whole-document image operations (Crop, Image Size and Canvas Size; Rotate, Flip, Trim and
 // Reveal All extend this module). Every operation is pure: it takes the document and its buffers
 // and returns the new document plus the buffers it changed, never mutating its inputs.
 //
@@ -22,9 +22,15 @@
 // - Guides shift by −x / −y (axis `'x'` = a vertical guide at an x position); guides that end up
 //   outside `[0, size]` are removed.
 // - The selection is cut to the new canvas too; nothing left selected = no selection (null).
+//
+// Image Size (`imageSize`) and Canvas Size (`canvasSize`) document their rules on the functions.
 
+import type { Rgb } from '../color/convert';
+import { resample, resampleAlpha, type ResampleMethod } from '../geometry/resample';
+import type { Mat3 } from '../geometry/viewport';
 import { computeBounds } from '../selection/selection';
-import type { BufferId, Document, Guide, Layer, Rect, Selection } from './types';
+import { isValidDocumentSize } from './ops';
+import type { BufferId, Document, Guide, Layer, PixelLayer, Rect, Selection } from './types';
 
 /** CPU pixel or mask buffer (RGBA8 for pixel layers, 8-bit for masks and selections). */
 export type Pixels = Uint8ClampedArray | Uint8Array;
@@ -186,6 +192,342 @@ export function crop(
     layers: visit(doc.layers),
     guides: cropGuides(doc.guides, r),
     selection: full ? doc.selection : cropSelection(doc.selection, doc, r),
+  };
+  return { doc: next, buffers: changed };
+}
+
+// --- Image Size ------------------------------------------------------------------------------
+
+export interface ImageSizeOptions {
+  /** New document size in px (1..16384). Ignored when `resample` is false. */
+  width: number;
+  height: number;
+  /** New resolution (metadata only, > 0). */
+  ppi: number;
+  /** True: resample every buffer to the new size. False: only the PPI changes. */
+  resample: boolean;
+  method: ResampleMethod;
+}
+
+function assertDocumentSize(width: number, height: number): void {
+  if (!isValidDocumentSize(width) || !isValidDocumentSize(height)) {
+    throw new RangeError(`Document size ${width}x${height} is out of range`);
+  }
+}
+
+/**
+ * Inverse map (destination → source) for a buffer placed at `srcOffset` in the old document
+ * and at `dstOffset` in the new one, for a document scale of `sx` × `sy`.
+ */
+function scaledInverse(
+  sx: number,
+  sy: number,
+  srcOffsetX: number,
+  srcOffsetY: number,
+  dstOffsetX: number,
+  dstOffsetY: number,
+): Mat3 {
+  return [
+    1 / sx,
+    0,
+    0,
+    0,
+    1 / sy,
+    0,
+    dstOffsetX / sx - srcOffsetX,
+    dstOffsetY / sy - srcOffsetY,
+    1,
+  ];
+}
+
+/**
+ * Resamples the whole document by `options.width / doc.width` × `options.height / doc.height`
+ * (`resample: true`), or only sets the PPI (`resample: false`: pixels, size and layers stay as
+ * they are). Throws a RangeError for a size outside 1..16384 or a non-positive PPI.
+ *
+ * With resampling:
+ * - Every pixel layer's edges are scaled and rounded independently (`Math.round` on the left,
+ *   top, right and bottom edge, at least 1 px): layers that touched stay touching and a layer
+ *   covering the canvas covers the new canvas exactly. Its pixels are resampled through the exact
+ *   document scale (not its rounded size), so content stays aligned between layers.
+ * - Resampling uses the reference pixel-centre inverse map directly; samples outside a buffer
+ *   are transparent, exactly as `core/geometry/resample.ts` defines.
+ * - Masks and the selection are resampled to the new document size (`resampleAlpha`, same
+ *   method); a selection left empty becomes null. Guides scale with their axis.
+ * - Resampling is the CPU reference (`core/geometry/resample.ts`): deterministic and exactly
+ *   what the tests compare against.
+ */
+export function imageSize(
+  doc: Document,
+  buffers: BufferSource,
+  options: ImageSizeOptions,
+): ImageOpResult {
+  if (!Number.isFinite(options.ppi) || options.ppi <= 0) {
+    throw new RangeError(`PPI ${options.ppi} must be positive`);
+  }
+  if (!options.resample) {
+    return { doc: { ...doc, ppi: options.ppi }, buffers: new Map() };
+  }
+  const { width, height, method } = options;
+  assertDocumentSize(width, height);
+  const sx = width / doc.width;
+  const sy = height / doc.height;
+  const changed = new Map<BufferId, Pixels>();
+  const same = width === doc.width && height === doc.height;
+
+  const resizeMask = (layer: Layer): void => {
+    if (!layer.mask || same) return;
+    const id = layer.mask.buffer;
+    if (changed.has(id)) return;
+    const pixels = requireBuffer(buffers, id, doc.width * doc.height);
+    const map = scaledInverse(sx, sy, 0, 0, 0, 0);
+    changed.set(id, resampleAlpha(pixels, doc.width, doc.height, width, height, map, method));
+  };
+
+  const visit = (layers: readonly Layer[]): Layer[] =>
+    layers.map((layer): Layer => {
+      resizeMask(layer);
+      if (layer.kind === 'group') return { ...layer, children: visit(layer.children) };
+      if (layer.kind !== 'pixel' || same) return layer;
+      const x0 = Math.round(layer.offsetX * sx);
+      const y0 = Math.round(layer.offsetY * sy);
+      const w = Math.max(1, Math.round((layer.offsetX + layer.width) * sx) - x0);
+      const h = Math.max(1, Math.round((layer.offsetY + layer.height) * sy) - y0);
+      const pixels = requireBuffer(buffers, layer.buffer, layer.width * layer.height * 4);
+      const map = scaledInverse(sx, sy, layer.offsetX, layer.offsetY, x0, y0);
+      changed.set(layer.buffer, resample(pixels, layer.width, layer.height, w, h, map, method));
+      return { ...layer, width: w, height: h, offsetX: x0, offsetY: y0 };
+    });
+
+  let selection = doc.selection;
+  if (!same && selection) {
+    if (selection.width !== doc.width || selection.height !== doc.height) {
+      selection = null;
+    } else {
+      const map = scaledInverse(sx, sy, 0, 0, 0, 0);
+      const alpha = resampleAlpha(
+        selection.alpha,
+        doc.width,
+        doc.height,
+        width,
+        height,
+        map,
+        method,
+      );
+      const bounds = computeBounds(alpha, width, height);
+      selection = bounds ? { width, height, alpha, bounds } : null;
+    }
+  }
+
+  const next: Document = {
+    ...doc,
+    width,
+    height,
+    ppi: options.ppi,
+    layers: visit(doc.layers),
+    guides: same
+      ? doc.guides
+      : doc.guides.map((guide) => ({
+          ...guide,
+          position: guide.position * (guide.axis === 'x' ? sx : sy),
+        })),
+    selection,
+  };
+  return { doc: next, buffers: changed };
+}
+
+// --- Canvas Size -----------------------------------------------------------------------------
+
+/** The 9 anchor points, row by row from the top left. */
+export const CANVAS_ANCHORS = [
+  'top-left',
+  'top',
+  'top-right',
+  'left',
+  'center',
+  'right',
+  'bottom-left',
+  'bottom',
+  'bottom-right',
+] as const;
+
+export type CanvasAnchor = (typeof CANVAS_ANCHORS)[number];
+
+/** Colour of the area a canvas extension adds to the background layer. */
+export type CanvasExtension = Rgb | 'transparent';
+
+export interface CanvasSizeOptions {
+  /** New document size in px (1..16384). */
+  width: number;
+  height: number;
+  /** Where the old canvas sits in the new one. */
+  anchor: CanvasAnchor;
+  extension: CanvasExtension;
+}
+
+/**
+ * Where the old canvas's top-left corner lands in the new canvas: 0 at the left/top anchors,
+ * the full difference at the right/bottom ones and `floor(difference / 2)` in the middle
+ * (negative when the canvas shrinks).
+ */
+export function anchorOffset(
+  anchor: CanvasAnchor,
+  oldWidth: number,
+  oldHeight: number,
+  newWidth: number,
+  newHeight: number,
+): { x: number; y: number } {
+  const index = CANVAS_ANCHORS.indexOf(anchor);
+  if (index < 0) throw new RangeError(`Unknown anchor ${String(anchor)}`);
+  const column = index % 3;
+  const row = Math.floor(index / 3);
+  const place = (step: number, diff: number) =>
+    step === 0 ? 0 : step === 2 ? diff : Math.floor(diff / 2);
+  return { x: place(column, newWidth - oldWidth), y: place(row, newHeight - oldHeight) };
+}
+
+/**
+ * The size Canvas Size targets: `width`/`height` as typed (absolute), or added to the current
+ * size (relative; negative values shrink). The result is not range-checked.
+ */
+export function resolveCanvasSize(
+  current: { width: number; height: number },
+  input: { width: number; height: number; relative: boolean },
+): { width: number; height: number } {
+  return input.relative
+    ? { width: current.width + input.width, height: current.height + input.height }
+    : { width: input.width, height: input.height };
+}
+
+/**
+ * The background-style layer a canvas extension fills: the bottom root layer, when it is a
+ * pixel layer covering exactly the whole canvas with every pixel fully opaque. Null otherwise
+ * (a transparent document has no background: the new area stays transparent).
+ */
+export function backgroundLayer(doc: Document, buffers: BufferSource): PixelLayer | null {
+  const bottom = doc.layers[0];
+  if (
+    !bottom ||
+    bottom.kind !== 'pixel' ||
+    bottom.offsetX !== 0 ||
+    bottom.offsetY !== 0 ||
+    bottom.width !== doc.width ||
+    bottom.height !== doc.height
+  ) {
+    return null;
+  }
+  const pixels = buffers.get(bottom.buffer);
+  if (!pixels || pixels.length !== doc.width * doc.height * 4) return null;
+  for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 255) return null;
+  return bottom;
+}
+
+/**
+ * New `width` × `height` buffer (`channels` per pixel) filled with `fill`, with the old
+ * `oldWidth` × `oldHeight` buffer copied in at (`dx`, `dy`) and cut to the new size.
+ */
+function reframe<T extends Pixels>(
+  pixels: T,
+  oldWidth: number,
+  oldHeight: number,
+  width: number,
+  height: number,
+  dx: number,
+  dy: number,
+  channels: number,
+  fill: readonly number[],
+): T {
+  const out = new (pixels.constructor as new (length: number) => T)(width * height * channels);
+  if (fill.some((value) => value !== 0)) {
+    for (let i = 0; i < out.length; i += channels) {
+      for (let c = 0; c < channels; c++) out[i + c] = fill[c]!;
+    }
+  }
+  const kept = intersect(
+    { x: dx, y: dy, width: oldWidth, height: oldHeight },
+    { x: 0, y: 0, width, height },
+  );
+  const rowBytes = kept.width * channels;
+  for (let y = 0; y < kept.height; y++) {
+    const src = ((kept.y - dy + y) * oldWidth + (kept.x - dx)) * channels;
+    out.set(pixels.subarray(src, src + rowBytes), ((kept.y + y) * width + kept.x) * channels);
+  }
+  return out;
+}
+
+/**
+ * Changes the canvas to `width` × `height`, placing the old canvas at its anchor. Throws a
+ * RangeError for a size outside 1..16384.
+ * - Every pixel layer keeps its pixels and shifts by the anchor offset (pixels that leave the
+ *   canvas survive, transparent around them) — except the background layer (`backgroundLayer`),
+ *   which is redrawn at the new canvas size: the added area takes the extension colour (or stays
+ *   transparent) and a shrink cuts it.
+ * - Masks are document-sized: they are reframed the same way, the added area revealing (255)
+ *   so the extension does not hide anything new.
+ * - Guides shift; those outside `[0, size]` are removed. The selection shifts and is cut to the
+ *   new canvas (nothing left = null).
+ */
+export function canvasSize(
+  doc: Document,
+  buffers: BufferSource,
+  options: CanvasSizeOptions,
+): ImageOpResult {
+  const { width, height } = options;
+  assertDocumentSize(width, height);
+  const { x: dx, y: dy } = anchorOffset(options.anchor, doc.width, doc.height, width, height);
+  const changed = new Map<BufferId, Pixels>();
+  const same = width === doc.width && height === doc.height;
+  if (same) return { doc, buffers: changed };
+  const background = backgroundLayer(doc, buffers);
+  const extension = options.extension;
+  const fill =
+    extension === 'transparent' ? [0, 0, 0, 0] : [extension.r, extension.g, extension.b, 255];
+
+  const reframeMask = (layer: Layer): void => {
+    if (!layer.mask || changed.has(layer.mask.buffer)) return;
+    const id = layer.mask.buffer;
+    const pixels = requireBuffer(buffers, id, doc.width * doc.height);
+    changed.set(id, reframe(pixels, doc.width, doc.height, width, height, dx, dy, 1, [255]));
+  };
+
+  const visit = (layers: readonly Layer[]): Layer[] =>
+    layers.map((layer): Layer => {
+      reframeMask(layer);
+      if (layer.kind === 'group') return { ...layer, children: visit(layer.children) };
+      if (layer.kind !== 'pixel') return layer;
+      if (layer === background) {
+        const pixels = requireBuffer(buffers, layer.buffer, doc.width * doc.height * 4);
+        changed.set(
+          layer.buffer,
+          reframe(pixels, doc.width, doc.height, width, height, dx, dy, 4, fill),
+        );
+        return { ...layer, width, height, offsetX: 0, offsetY: 0 };
+      }
+      return { ...layer, offsetX: layer.offsetX + dx, offsetY: layer.offsetY + dy };
+    });
+
+  const guides: Guide[] = [];
+  for (const guide of doc.guides) {
+    const position = guide.position + (guide.axis === 'x' ? dx : dy);
+    const size = guide.axis === 'x' ? width : height;
+    if (position >= 0 && position <= size) guides.push({ ...guide, position });
+  }
+
+  let selection: Selection | null = null;
+  const old = doc.selection;
+  if (old && old.width === doc.width && old.height === doc.height) {
+    const alpha = reframe(old.alpha, doc.width, doc.height, width, height, dx, dy, 1, [0]);
+    const bounds = computeBounds(alpha, width, height);
+    selection = bounds ? { width, height, alpha, bounds } : null;
+  }
+
+  const next: Document = {
+    ...doc,
+    width,
+    height,
+    layers: visit(doc.layers),
+    guides,
+    selection,
   };
   return { doc: next, buffers: changed };
 }

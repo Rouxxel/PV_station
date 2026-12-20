@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { clipToCanvas, crop, extractRegion, type Pixels } from './imageOps';
+import {
+  anchorOffset,
+  backgroundLayer,
+  CANVAS_ANCHORS,
+  canvasSize,
+  clipToCanvas,
+  crop,
+  extractRegion,
+  imageSize,
+  resolveCanvasSize,
+  type Pixels,
+} from './imageOps';
 import { createDocument } from './ops';
 import type { AdjustmentLayer, BufferId, Document, GroupLayer, Layer, PixelLayer } from './types';
 import { defaultExposureParams } from '../adjustments/types';
+import { invertMat3, resample, scaleMap } from '../geometry/resample';
 import { selectionFromAlpha } from '../selection/selection';
 
 function deepFreeze<T>(value: T): T {
@@ -301,5 +313,271 @@ describe('crop', () => {
     expect(changed.size).toBe(0);
     expect(out.layers).toEqual(doc.layers);
     expect(out.selection).toBe(doc.selection);
+  });
+});
+
+describe('anchorOffset', () => {
+  // Rows top → bottom, columns left → right.
+  const GROW = [
+    [0, 0],
+    [2, 0],
+    [5, 0],
+    [0, 2],
+    [2, 2],
+    [5, 2],
+    [0, 5],
+    [2, 5],
+    [5, 5],
+  ];
+  const SHRINK = [
+    [0, 0],
+    [-3, 0],
+    [-5, 0],
+    [0, -3],
+    [-3, -3],
+    [-5, -3],
+    [0, -5],
+    [-3, -5],
+    [-5, -5],
+  ];
+  it('places the old canvas at each of the 9 anchors when growing', () => {
+    expect(CANVAS_ANCHORS.map((a) => Object.values(anchorOffset(a, 10, 8, 15, 13)))).toEqual(GROW);
+  });
+  it('places the old canvas at each of the 9 anchors when shrinking (floored)', () => {
+    expect(CANVAS_ANCHORS.map((a) => Object.values(anchorOffset(a, 10, 8, 5, 3)))).toEqual(SHRINK);
+  });
+  it('handles one axis growing while the other shrinks', () => {
+    expect(anchorOffset('bottom-right', 10, 8, 14, 6)).toEqual({ x: 4, y: -2 });
+    expect(anchorOffset('center', 10, 8, 13, 5)).toEqual({ x: 1, y: -2 });
+  });
+});
+
+describe('resolveCanvasSize', () => {
+  it('uses absolute sizes as typed and adds relative ones', () => {
+    const current = { width: 10, height: 8 };
+    expect(resolveCanvasSize(current, { width: 20, height: 4, relative: false })).toEqual({
+      width: 20,
+      height: 4,
+    });
+    expect(resolveCanvasSize(current, { width: 6, height: -3, relative: true })).toEqual({
+      width: 16,
+      height: 5,
+    });
+  });
+});
+
+const RED = { r: 255, g: 0, b: 0 };
+
+describe('canvasSize', () => {
+  it('grows from the centre: background extended, layers shifted, masks revealed', () => {
+    const { doc, buffers } = fixture();
+    const before = snapshot(buffers);
+    const { doc: out, buffers: changed } = canvasSize(doc, buffers, {
+      width: 15,
+      height: 13,
+      anchor: 'center',
+      extension: RED,
+    });
+    expect([out.width, out.height]).toEqual([15, 13]);
+    // The opaque canvas-covering bottom layer is the background: redrawn at the new size.
+    expect(findPixel(out, 'base')).toMatchObject({ width: 15, height: 13, offsetX: 0, offsetY: 0 });
+    const base = changed.get('base-buf')!;
+    expect(base.length).toBe(15 * 13 * 4);
+    expect(pixelAt(base, 15, 0, 0)).toEqual([255, 0, 0, 255]);
+    expect(pixelAt(base, 15, 14, 12)).toEqual([255, 0, 0, 255]);
+    expect(pixelAt(base, 15, 2, 2)).toEqual([0, 0, 1, 255]);
+    expect(pixelAt(base, 15, 11, 9)).toEqual([9, 7, 1, 255]);
+    expect(pixelAt(base, 15, 12, 10)).toEqual([255, 0, 0, 255]);
+    // Other layers keep their buffers and shift by (2, 2).
+    for (const id of ['big-buf', 'far-buf', 'inner-buf']) expect(changed.has(id)).toBe(false);
+    expect(findPixel(out, 'big')).toMatchObject({ width: 12, offsetX: -3, offsetY: 2 });
+    expect(findPixel(out, 'far')).toMatchObject({ offsetX: 22, offsetY: 4 });
+    expect(findPixel(out, 'inner')).toMatchObject({ offsetX: 5, offsetY: 4 });
+    // Masks: reframed, the new area reveals (255).
+    for (const id of ['base-mask', 'group-mask']) {
+      const mask = changed.get(id)!;
+      expect(mask.length).toBe(15 * 13);
+      expect(mask[0]).toBe(255);
+      expect(mask[2 * 15 + 2]).toBe(0);
+      expect(mask[(2 + 7) * 15 + 2 + 9]).toBe((7 * 10 + 9) % 256);
+    }
+    // Guides and selection shift.
+    expect(out.guides.map((g) => g.position)).toEqual([6.5, 3, 9, 4]);
+    expect(out.selection!.bounds).toEqual({ x: 3, y: 3, width: 8, height: 6 });
+    expect(snapshot(buffers)).toEqual(before);
+  });
+
+  it('shrinks from the bottom right: background cut, guides and selection cut', () => {
+    const { doc, buffers } = fixture();
+    const { doc: out, buffers: changed } = canvasSize(doc, buffers, {
+      width: 6,
+      height: 5,
+      anchor: 'bottom-right',
+      extension: RED,
+    });
+    // Offset (−4, −3).
+    expect(findPixel(out, 'base')).toMatchObject({ width: 6, height: 5, offsetX: 0, offsetY: 0 });
+    expect(pixelAt(changed.get('base-buf')!, 6, 0, 0)).toEqual([4, 3, 1, 255]);
+    expect(findPixel(out, 'inner')).toMatchObject({ offsetX: -1, offsetY: -1 });
+    expect(changed.get('base-mask')![0]).toBe(3 * 10 + 4);
+    // x 4.5 → 0.5, x 1 → −3 (gone), y 7 → 4, y 2 → −1 (gone).
+    expect(out.guides).toEqual([
+      { id: 'g1', axis: 'x', position: 0.5 },
+      { id: 'g3', axis: 'y', position: 4 },
+    ]);
+    // Only the pixel (8, 6) → (4, 3) stays selected.
+    expect(out.selection!.bounds).toEqual({ x: 4, y: 3, width: 1, height: 1 });
+  });
+
+  it('leaves the new area transparent without a background or with a transparent extension', () => {
+    const { doc, buffers } = fixture();
+    const holey = new Map(buffers);
+    const base = new Uint8ClampedArray(buffers.get('base-buf')!);
+    base[3] = 254;
+    holey.set('base-buf', base);
+    expect(backgroundLayer(doc, holey)).toBeNull();
+    const { doc: out, buffers: changed } = canvasSize(doc, holey, {
+      width: 12,
+      height: 8,
+      anchor: 'left',
+      extension: RED,
+    });
+    expect(changed.has('base-buf')).toBe(false);
+    expect(findPixel(out, 'base')).toMatchObject({ width: 10, offsetX: 0 });
+
+    const { buffers: clear } = canvasSize(doc, buffers, {
+      width: 12,
+      height: 8,
+      anchor: 'right',
+      extension: 'transparent',
+    });
+    const pixels = clear.get('base-buf')!;
+    expect(pixelAt(pixels, 12, 0, 0)).toEqual([0, 0, 0, 0]);
+    expect(pixelAt(pixels, 12, 2, 0)).toEqual([0, 0, 1, 255]);
+  });
+
+  it('returns the same document for the same size and rejects sizes out of range', () => {
+    const { doc, buffers } = fixture();
+    const same = canvasSize(doc, buffers, {
+      width: 10,
+      height: 8,
+      anchor: 'center',
+      extension: RED,
+    });
+    expect(same.doc).toBe(doc);
+    expect(same.buffers.size).toBe(0);
+    for (const [width, height] of [
+      [0, 8],
+      [10, 16385],
+      [2.5, 8],
+    ] as const) {
+      expect(() =>
+        canvasSize(doc, buffers, { width, height, anchor: 'center', extension: RED }),
+      ).toThrow(RangeError);
+    }
+  });
+});
+
+describe('imageSize', () => {
+  it('doubles every layer, mask, guide and the selection (nearest = pixel replication)', () => {
+    const { doc, buffers } = fixture();
+    const before = snapshot(buffers);
+    const { doc: out, buffers: changed } = imageSize(doc, buffers, {
+      width: 20,
+      height: 16,
+      ppi: 144,
+      resample: true,
+      method: 'nearest',
+    });
+    expect([out.width, out.height, out.ppi]).toEqual([20, 16, 144]);
+    expect(findPixel(out, 'base')).toMatchObject({ width: 20, height: 16, offsetX: 0, offsetY: 0 });
+    expect(findPixel(out, 'big')).toMatchObject({ width: 24, height: 16, offsetX: -10 });
+    expect(findPixel(out, 'far')).toMatchObject({ width: 6, height: 6, offsetX: 40, offsetY: 4 });
+    expect(findPixel(out, 'inner')).toMatchObject({ width: 8, height: 8, offsetX: 6, offsetY: 4 });
+    const base = changed.get('base-buf')!;
+    const bad: string[] = [];
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 20; x++) {
+        const got = pixelAt(base, 20, x, y).join();
+        const want = [x >> 1, y >> 1, 1, 255].join();
+        if (got !== want) bad.push(`${x},${y}: ${got}`);
+      }
+    }
+    expect(bad).toEqual([]);
+    const mask = changed.get('base-mask')!;
+    expect(mask.length).toBe(20 * 16);
+    expect(mask[5 * 20 + 7]).toBe(2 * 10 + 3);
+    expect(changed.get('group-mask')!.length).toBe(20 * 16);
+    expect(out.guides.map((g) => g.position)).toEqual([9, 2, 14, 4]);
+    expect(out.selection!.bounds).toEqual({ x: 2, y: 2, width: 16, height: 12 });
+    expect(snapshot(buffers)).toEqual(before);
+    expect(doc.width).toBe(10);
+  });
+
+  it('rounds layer edges consistently for a non-integer scale', () => {
+    const { doc, buffers } = fixture();
+    const { doc: out } = imageSize(doc, buffers, {
+      width: 15,
+      height: 12,
+      ppi: 72,
+      resample: true,
+      method: 'bilinear',
+    });
+    // inner: x 3..7 → 4.5..10.5 → 5..11 (Math.round), y 2..6 → 3..9.
+    expect(findPixel(out, 'inner')).toMatchObject({ offsetX: 5, width: 6, offsetY: 3, height: 6 });
+    // big: x −5..7 → −7.5..10.5 → −7..11.
+    expect(findPixel(out, 'big')).toMatchObject({ offsetX: -7, width: 18 });
+    expect(findPixel(out, 'base')).toMatchObject({ width: 15, height: 12 });
+  });
+
+  it('matches the reference resampler under the exact document scale', () => {
+    const { doc, buffers } = fixture();
+    const width = 17;
+    const height = 13;
+    const { buffers: changed } = imageSize(doc, buffers, {
+      width,
+      height,
+      ppi: 72,
+      resample: true,
+      method: 'bicubic',
+    });
+    const inverse = invertMat3(scaleMap(width / doc.width, height / doc.height));
+    const expected = resample(
+      buffers.get('base-buf')!,
+      doc.width,
+      doc.height,
+      width,
+      height,
+      inverse,
+      'bicubic',
+    );
+    expect([...changed.get('base-buf')!]).toEqual([...expected]);
+  });
+
+  it('with resample off only changes the PPI', () => {
+    const { doc, buffers } = fixture();
+    const { doc: out, buffers: changed } = imageSize(doc, buffers, {
+      width: 999,
+      height: 999,
+      ppi: 300,
+      resample: false,
+      method: 'bicubic',
+    });
+    expect(out.ppi).toBe(300);
+    expect([out.width, out.height]).toEqual([10, 8]);
+    expect(out.layers).toBe(doc.layers);
+    expect(out.guides).toBe(doc.guides);
+    expect(out.selection).toBe(doc.selection);
+    expect(changed.size).toBe(0);
+  });
+
+  it('rejects sizes out of range and a non-positive PPI', () => {
+    const { doc, buffers } = fixture();
+    const base = { ppi: 72, resample: true, method: 'nearest' as const };
+    expect(() => imageSize(doc, buffers, { ...base, width: 0, height: 8 })).toThrow(RangeError);
+    expect(() => imageSize(doc, buffers, { ...base, width: 16385, height: 8 })).toThrow(RangeError);
+    expect(() => imageSize(doc, buffers, { ...base, width: 10, height: 8, ppi: 0 })).toThrow(
+      RangeError,
+    );
   });
 });
