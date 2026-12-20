@@ -26,7 +26,14 @@ import {
   type SelectionMode,
 } from '../core/selection/selection';
 import { setSelectionPreview } from '../render/passes/selection.pass';
-import { activeSelection, applySelectionShape, deselect } from '../state/actions/selection';
+import {
+  activeSelection,
+  applySelectionShape,
+  canModifySelection,
+  deselect,
+  isQuickMaskState,
+} from '../state/actions/selection';
+import { getAppStore, type AppStore } from '../state/store';
 import type { Tool, ToolContext, ToolOption, ToolOptionValues, ToolPointer } from './types';
 
 export type MarqueeShape = 'rect' | 'ellipse';
@@ -174,14 +181,21 @@ export function marqueeRect(start: Point, current: Point, g: MarqueeGeometry): R
   };
 }
 
-/** The mode a drag uses: modifiers at drag start override the option when a selection exists. */
+/**
+ * The mode a drag uses: modifiers at drag start override the option when a selection exists.
+ * `hasSelection` is the document's selection; in Quick Mask the buffer (read as a selection)
+ * decides instead, since that is what the drag edits.
+ */
 export function marqueeMode(
   option: SelectionMode,
   shiftKey: boolean,
   altKey: boolean,
   hasSelection: boolean,
+  store: AppStore = getAppStore(),
 ): { mode: SelectionMode; usedShift: boolean; usedAlt: boolean } {
-  if (hasSelection && (shiftKey || altKey)) {
+  const state = store.getState();
+  const selected = isQuickMaskState(state) ? canModifySelection(state) : hasSelection;
+  if (selected && (shiftKey || altKey)) {
     const mode: SelectionMode = shiftKey && altKey ? 'intersect' : shiftKey ? 'add' : 'subtract';
     return { mode, usedShift: shiftKey, usedAlt: altKey };
   }
@@ -253,6 +267,7 @@ export function createMarqueeTool(shape: MarqueeShape): Tool {
         p.shiftKey,
         p.altKey,
         activeSelection(ctx.doc) !== null,
+        ctx.actions.store,
       );
       drag = {
         pointerId: p.pointerId,

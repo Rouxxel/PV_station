@@ -331,3 +331,39 @@ test('View > New Guide… adds a guide at the typed position', async ({ page }) 
   await expect(page.getByRole('dialog')).toHaveCount(0);
   expect(positions(await activeGuides(page))).toEqual([['x', 37.25]]);
 });
+
+test('guides still render and move with the rulers hidden', async ({ page }) => {
+  const id = await openDocument(page);
+  await drag(page, await rulerPoint(page, 'top'), await clientOf(page, 120, 57));
+  expect(positions(await activeGuides(page))).toEqual([['y', 57]]);
+
+  // Hide the rulers (Ctrl+R): the canvas grows, then the view is put back at the test pan.
+  await pressShortcut(page, 'Control+r');
+  await expect(page.locator('[data-slot="ruler-top-surface"]')).toHaveCount(0);
+  await expect
+    .poll(async () => {
+      const box = await surfaceBox(page);
+      return page.evaluate(
+        ({ docId, w }) =>
+          (window as unknown as TestWindow).__m607.viewState.getViewport(docId)!.canvasWidth === w,
+        { docId: id, w: Math.round(box.width) },
+      );
+    })
+    .toBe(true);
+  await page.evaluate(
+    ({ docId, x, y }) => {
+      const { viewState } = (window as unknown as TestWindow).__m607;
+      const current = viewState.getViewport(docId)!;
+      viewState.setViewport(docId, Object.freeze({ ...current, zoom: 1, panX: x, panY: y }));
+    },
+    { docId: id, x: PAN_X, y: PAN_Y },
+  );
+  expect(await darkPixelsOnRow(page, PAN_Y + 57)).toBeGreaterThan(50);
+
+  // The guide is still picked up and moved by a drag on the canvas.
+  await drag(page, await clientOf(page, 120, 57 + 2), await clientOf(page, 120, 90));
+  expect(positions(await activeGuides(page))).toEqual([['y', 90]]);
+  expect(await undoLabel(page)).toBe('Move Guide');
+  expect(await darkPixelsOnRow(page, PAN_Y + 90)).toBeGreaterThan(50);
+  expect(await darkPixelsOnRow(page, PAN_Y + 57)).toBe(0);
+});

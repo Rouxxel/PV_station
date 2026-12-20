@@ -499,3 +499,45 @@ test('the Gradient paints the Quick Mask and exits as a ramped selection', async
   });
   await expect(saveCell(page)).toHaveText('SAVED');
 });
+
+test('Shift and Alt at drag start add to and subtract from the Quick Mask buffer', async ({
+  page,
+}) => {
+  const id = await openFixture(page);
+  const first = { x: 20, y: 15 };
+  const second = { x: 5, y: 5 };
+  const outside = { x: 35, y: 25 };
+  const points = [first, second, outside];
+  // No document selection: only the buffer can make Shift/Alt pick a mode.
+  await surface(page).focus();
+  await page.keyboard.press('q');
+  await page.keyboard.press('m');
+  await mouseDrag(page, id, [
+    { x: 15, y: 10 },
+    { x: 25, y: 20 },
+  ]);
+  expect(await state(page, points)).toMatchObject({ selection: null, mask: [255, 0, 0] });
+
+  // Shift-drag adds the new rectangle to the buffer instead of replacing it.
+  await page.keyboard.down('Shift');
+  await mouseDrag(page, id, [
+    { x: 2, y: 2 },
+    { x: 9, y: 9 },
+  ]);
+  await page.keyboard.up('Shift');
+  expect(await state(page, points)).toMatchObject({
+    quickMask: true,
+    selection: null,
+    mask: [255, 255, 0],
+    undoLabel: 'Rectangular Marquee',
+  });
+
+  // Alt-drag subtracts it from the buffer.
+  await page.keyboard.down('Alt');
+  await mouseDrag(page, id, [
+    { x: 18, y: 12 },
+    { x: 30, y: 28 },
+  ]);
+  await page.keyboard.up('Alt');
+  expect(await state(page, points)).toMatchObject({ mask: [0, 255, 0] });
+});
