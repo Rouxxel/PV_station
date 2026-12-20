@@ -35,7 +35,16 @@
 // preview is set the overlay passes see no selection (the transform box replaces the ants).
 
 import { clipRect, unionRect, type Dab } from '../core/brush/dabs.ts';
-import type { BufferId, Document, Layer, PixelLayer, Rect } from '../core/document/types.ts';
+import type {
+  AdjustmentLayer,
+  AdjustmentParams,
+  BufferId,
+  Document,
+  Layer,
+  LayerId,
+  PixelLayer,
+  Rect,
+} from '../core/document/types.ts';
 import { flatten } from '../core/document/tree.ts';
 import { fillGrey, type FillBlock } from '../core/fill/fillReference.ts';
 import { isGradientFill, type BlockFill } from '../core/fill/gradient.ts';
@@ -43,6 +52,7 @@ import type { ResampleMethod } from '../core/geometry/resample.ts';
 import { docToClipMatrix, type Mat3, type Viewport } from '../core/geometry/viewport.ts';
 import { BrushEngine, type StrokeParams } from './brushEngine.ts';
 import { GpuCompositor, type CompositeCacheInput } from './compositor.ts';
+import { LiveAdjustmentPreviewPass } from './liveAdjustmentPreview.ts';
 import { createGlContext, type GlCapabilities, type GlContext } from './gl/context.ts';
 import {
   createProgram,
@@ -148,11 +158,106 @@ function sortPasses(passes: readonly OverlayPass[]): OverlayPass[] {
   return [...passes].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
 }
 
+/**
+ * The layer tree the composite should use while a control preview is live. Only the adjustment
+ * object on the matching path is copied; the document itself and every other layer stay shared.
+ */
+function withAdjustmentPreview(
+  layers: readonly Layer[],
+  preview: AdjustmentRenderPreview | null,
+): readonly Layer[] {
+  if (!preview) return layers;
+  let changed = false;
+  const next = layers.map((layer): Layer => {
+    if (layer.id === preview.layerId && layer.kind === 'adjustment') {
+      changed = true;
+      return {
+        ...layer,
+        adjustment: { ...layer.adjustment, params: preview.params } as AdjustmentParams,
+      };
+    }
+    if (layer.kind === 'group') {
+      const children = withAdjustmentPreview(layer.children, preview);
+      if (children !== layer.children) {
+        changed = true;
+        return { ...layer, children: [...children] };
+      }
+    }
+    return layer;
+  });
+  return changed ? next : layers;
+}
+
+interface LiveAdjustmentPlan {
+  readonly index: number;
+  readonly adjustment: AdjustmentLayer;
+  /** The one visible simple pixel layer above the adjustment, or null when there is none. */
+  readonly pixel: PixelLayer | null;
+}
+
+interface PreparedLiveAdjustment {
+  readonly below: PooledTexture | null;
+  readonly adjustment: AdjustmentLayer;
+  readonly adjustmentMask: PooledTexture | null;
+  readonly pixel: PixelLayer | null;
+  readonly pixelTexture: PooledTexture | null;
+  readonly pixelMask: PooledTexture | null;
+}
+
+function outsideDocument(layer: PixelLayer, doc: Document): boolean {
+  return (
+    layer.offsetX >= doc.width ||
+    layer.offsetY >= doc.height ||
+    layer.offsetX + layer.width <= 0 ||
+    layer.offsetY + layer.height <= 0
+  );
+}
+
+/**
+ * The conservative shape supported by the screen-space live preview: the edited adjustment is
+ * a root-level, unclipped participant and the visible suffix above it is at most one simple,
+ * unclipped pixel layer. Anything richer falls back to the always-correct document-space walk.
+ */
+function liveAdjustmentPlan(
+  layers: readonly Layer[],
+  preview: AdjustmentRenderPreview,
+  doc: Document,
+): LiveAdjustmentPlan | null {
+  const index = layers.findIndex((layer) => layer.id === preview.layerId);
+  const layer = index >= 0 ? layers[index] : undefined;
+  if (!layer || layer.kind !== 'adjustment' || layer.clipped || !layer.visible) return null;
+  const adjustment: AdjustmentLayer = {
+    ...layer,
+    adjustment: { ...layer.adjustment, params: preview.params } as AdjustmentParams,
+  };
+
+  let pixel: PixelLayer | null = null;
+  for (let above = index + 1; above < layers.length; above++) {
+    const candidate = layers[above]!;
+    // Clipping-chain membership is structural even when the clipped member itself is hidden:
+    // the member still makes its nearest unclipped base composite through the chain path. Groups
+    // and further adjustment layers need the general compositing walk too.
+    if (candidate.clipped || candidate.kind !== 'pixel') return null;
+    if (!candidate.visible) continue;
+    if (!Number.isInteger(candidate.offsetX) || !Number.isInteger(candidate.offsetY)) return null;
+    if (candidate.opacity <= 0 || outsideDocument(candidate, doc)) continue;
+    if (pixel) return null;
+    pixel = candidate;
+  }
+  return { index, adjustment, pixel };
+}
+
 /** The changed pixels of a finished stroke, in the buffer's own space. */
 export interface StrokeReadback {
   rect: Rect;
   /** Straight RGBA8 for pixel layers, raw 8-bit values for masks; `rect`-sized. */
   pixels: BufferPixels;
+}
+
+/** A render-only adjustment parameter override used by live control drags. */
+export interface AdjustmentRenderPreview {
+  readonly layerId: LayerId;
+  readonly params: AdjustmentParams['params'];
 }
 
 /** A Free Transform preview: what to draw in place of one pixel buffer (see the header). */
@@ -189,6 +294,7 @@ interface GlState {
   readonly compositor: GpuCompositor;
   readonly brush: BrushEngine;
   readonly present: Program;
+  readonly liveAdjustmentPreview: LiveAdjustmentPreviewPass;
   readonly quad: WebGLVertexArrayObject;
 }
 
@@ -225,6 +331,8 @@ export class Renderer {
   private quickMask: QuickMaskBuffer | null = null;
   /** Fill pass program, compiled on first use (per context). */
   private fillProgram: Program | null = null;
+  /** Live adjustment params substituted into the layer tree without editing the document. */
+  private adjustmentPreview: AdjustmentRenderPreview | null = null;
   /** The Free Transform preview, its uploaded inputs and its cached result (per context). */
   private transform: TransformPreview | null = null;
   private transformTextures: TransformTextures | null = null;
@@ -301,6 +409,17 @@ export class Renderer {
   }
 
   /**
+   * Substitutes live adjustment params for one layer in the composite, or clears that override
+   * with null. This is render state only: the document and its undo history keep the committed
+   * params until the control gesture ends.
+   */
+  setAdjustmentPreview(preview: AdjustmentRenderPreview | null): void {
+    if (preview === this.adjustmentPreview) return;
+    this.adjustmentPreview = preview;
+    this.invalidateComposite();
+  }
+
+  /**
    * Loads (or, with null, drops) the Quick Mask buffer: paintable through a stroke session under
    * `buffer.id`, drawn by overlay passes only. Ignored while its size is not the document's.
    */
@@ -366,6 +485,79 @@ export class Renderer {
   }
 
   /**
+   * Resolves the screen-space live adjustment fast path, or returns null so the caller uses the
+   * document-space composite. The fast path is deliberately narrow: no stroke/transform session,
+   * no mask view, a root-level adjustment and at most one simple pixel layer above it. It still
+   * uses the same cache key input as the normal walk, so any content change below the edit
+   * rebuilds the borrowed prefix instead of sampling stale pixels.
+   */
+  private prepareLiveAdjustmentPreview(
+    state: GlState,
+    doc: Document,
+  ): PreparedLiveAdjustment | null {
+    const preview = this.adjustmentPreview;
+    if (
+      !preview ||
+      !this.compositeCache ||
+      this.maskView !== null ||
+      this.stroke ||
+      this.strokeCompositeDirty ||
+      this.transform
+    ) {
+      return null;
+    }
+    const plan = liveAdjustmentPlan(doc.layers, preview, doc);
+    if (!plan) return null;
+
+    const textures = this.requireBuffers();
+    const uploadsBefore = textures.uploads;
+    const lookup = (id: string) => textures.texture(id);
+    const requireMask = (layer: Layer): PooledTexture | null => {
+      if (!layer.mask?.enabled) return null;
+      const texture = lookup(layer.mask.buffer);
+      if (!texture) throw new Error(`Buffer ${layer.mask.buffer} of layer ${layer.id} is missing`);
+      if (texture.width !== doc.width || texture.height !== doc.height) {
+        throw new RangeError(`Mask of layer ${layer.id} must be ${doc.width}×${doc.height}`);
+      }
+      return texture;
+    };
+    try {
+      const layersForComposite = withAdjustmentPreview(doc.layers, preview);
+      const cache: CompositeCacheInput = {
+        scope: doc.id,
+        layerKeys: this.layerKeys(layersForComposite),
+      };
+      const below = state.compositor.compositePrefix(
+        layersForComposite,
+        doc,
+        lookup,
+        cache,
+        plan.index,
+      );
+      this.stats.compositeCount++;
+      let pixelTexture: PooledTexture | null = null;
+      let pixelMask: PooledTexture | null = null;
+      if (plan.pixel) {
+        pixelTexture = lookup(plan.pixel.buffer) ?? null;
+        if (!pixelTexture) {
+          throw new Error(`Buffer ${plan.pixel.buffer} of layer ${plan.pixel.id} is missing`);
+        }
+        pixelMask = requireMask(plan.pixel);
+      }
+      return {
+        below,
+        adjustment: plan.adjustment,
+        adjustmentMask: requireMask(plan.adjustment),
+        pixel: plan.pixel,
+        pixelTexture,
+        pixelMask,
+      };
+    } finally {
+      this.stats.uploadCount += textures.uploads - uploadsBefore;
+    }
+  }
+
+  /**
    * Draws the frame if anything changed since the last one. Returns true when it drew.
    * Throws the compositor's errors (e.g. `NotYetSupportedError`) for unsupported documents.
    */
@@ -387,7 +579,9 @@ export class Renderer {
       return false;
     }
 
-    const composite = this.doc ? this.documentComposite() : null;
+    const doc = this.doc;
+    const livePreview = doc ? this.prepareLiveAdjustmentPreview(state, doc) : null;
+    const composite = doc && !livePreview ? this.documentComposite() : null;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, width, height);
     gl.disable(gl.SCISSOR_TEST);
@@ -396,8 +590,30 @@ export class Renderer {
     gl.clear(gl.COLOR_BUFFER_BIT);
 
     const docToClip = docToClipMatrix(viewport);
-    if (this.doc && composite) {
-      this.present(state, composite, this.doc, viewport, docToClip);
+    if (doc && livePreview) {
+      state.liveAdjustmentPreview.draw({
+        docWidth: doc.width,
+        docHeight: doc.height,
+        docToClip,
+        canvasHeight: Math.round(viewport.canvasHeight),
+        checkerSize: CHECKER_CELL_SCREEN_PX * viewport.devicePixelRatio,
+        checkerLight: grey(CHECKER_LIGHT),
+        checkerDark: grey(CHECKER_DARK),
+        halfIntermediate: !state.pool.floatFallback,
+        below: livePreview.below,
+        adjustment: livePreview.adjustment,
+        adjustmentMask: livePreview.adjustmentMask,
+        pixel:
+          livePreview.pixel && livePreview.pixelTexture
+            ? {
+                layer: livePreview.pixel,
+                texture: livePreview.pixelTexture,
+                mask: livePreview.pixelMask,
+              }
+            : null,
+      });
+    } else if (doc && composite) {
+      this.present(state, composite, doc, viewport, docToClip);
     }
     const quickMask = this.quickMaskTexture(state);
     const hideSelection = (quickMask !== null || this.transform !== null) && !!this.doc?.selection;
@@ -671,6 +887,7 @@ export class Renderer {
     const textures = this.requireBuffers();
     const stroke = this.stroke;
     const transform = this.transform;
+    const layersForComposite = withAdjustmentPreview(doc.layers, this.adjustmentPreview);
     const lookup = (id: string) => {
       if (stroke?.bufferId === id) return state.brush.previewTexture;
       if (transform?.bufferId === id) {
@@ -689,9 +906,9 @@ export class Renderer {
         this.stats.compositeCount++;
       } else {
         const cache = this.compositeCache
-          ? { scope: doc.id, layerKeys: this.layerKeys(doc.layers) }
+          ? { scope: doc.id, layerKeys: this.layerKeys(layersForComposite) }
           : undefined;
-        this.composite = this.runCompositor(state, doc.layers, doc, lookup, cache);
+        this.composite = this.runCompositor(state, layersForComposite, doc, lookup, cache);
       }
       return this.composite;
     }
@@ -704,7 +921,7 @@ export class Renderer {
     const dirty = this.strokeCompositeDirty;
     if (dirty) {
       try {
-        this.patchCompositeRegion(state, doc, lookup, dirty);
+        this.patchCompositeRegion(state, doc, layersForComposite, lookup, dirty);
         this.strokeCompositeDirty = null;
       } catch (error) {
         // Never keep a composite whose dirty texels are unknown after a failed patch.
@@ -719,12 +936,13 @@ export class Renderer {
   private patchCompositeRegion(
     state: GlState,
     doc: Document,
+    layers: readonly Layer[],
     lookup: (id: string) => PooledTexture | undefined,
     rect: Rect,
   ): void {
     const composite = this.composite;
     if (!composite) return;
-    const result = this.runCompositor(state, doc.layers, doc, lookup, undefined, rect);
+    const result = this.runCompositor(state, layers, doc, lookup, undefined, rect);
     this.stats.patchCount++;
     const { gl } = this.requireContext();
     try {
@@ -1005,8 +1223,11 @@ export class Renderer {
     // state on every frame, so the hot stroke path does not need to save and restore it twice.
     const brush = new BrushEngine(gl, pool, { isolateState: false });
     const present = createProgram(gl, PRESENT_VERTEX_SHADER, PRESENT_FRAGMENT_SHADER);
+    const liveAdjustmentPreview = new LiveAdjustmentPreviewPass(gl, pool, () => {
+      this.stats.drawCount++;
+    });
     const quad = gl.createVertexArray();
-    this.state = { pool, compositor, brush, present, quad };
+    this.state = { pool, compositor, brush, present, liveAdjustmentPreview, quad };
     if (this.buffers) {
       // Context restored: same sources, textures come back lazily.
       this.buffers.rebind(pool);
@@ -1032,6 +1253,7 @@ export class Renderer {
         state.brush.dispose();
         state.compositor.dispose();
         state.present.dispose();
+        state.liveAdjustmentPreview.dispose();
         this.fillProgram?.dispose();
         this.resampler?.dispose();
         this.releaseTransformResult();

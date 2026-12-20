@@ -1,11 +1,13 @@
 // Adjustment-layer creation and parameter edits.
 //
 // Parameter gestures follow the same contract as opacity drags: `previewAdjustmentParams`
-// replaces the params in the document without history and without changing the dirty flag, and
+// publishes render-only params without history, without changing the dirty flag and — crucially
+// for slider drags — without replacing the document object on every pointer frame; and
 // `setAdjustmentParams` commits the whole gesture once, from the params before the preview to
 // the released value. Undo therefore restores the render from before the drag, never every
 // intermediate pointer position.
 
+import { createStore } from 'zustand/vanilla';
 import {
   defaultCurvesParams,
   defaultExposureParams,
@@ -50,15 +52,6 @@ function activeDoc(store: AppStore): [string, Document] | null {
   if (activeDocumentId === null) return null;
   const entry = documents[activeDocumentId];
   return entry ? [activeDocumentId, entry.doc] : null;
-}
-
-/** Replaces the active document without touching its dirty flag or history. */
-function replaceActiveDoc(store: AppStore, docId: string, doc: Document): boolean {
-  const { documents } = store.getState();
-  const entry = documents[docId];
-  if (!entry) return false;
-  store.setState({ documents: { ...documents, [docId]: { ...entry, doc } } });
-  return true;
 }
 
 function clone<T>(value: T): T {
@@ -260,13 +253,80 @@ interface AdjustmentPreview {
   type: AdjustmentParams['type'];
   /** Params before the gesture, deep-copied. */
   original: AdjustmentParameterValues;
-  /** Params currently visible in the document, deep-copied. */
+  /** Params currently shown by the renderer, deep-copied. */
   current: AdjustmentParameterValues;
 }
 
-const previews = new WeakMap<AppStore, AdjustmentPreview>();
+interface PreviewIdentity {
+  readonly docId: string;
+  readonly layerId: LayerId;
+}
 
-/** The current preview for this layer, dropped when another edit changed the document. */
+/** The render-only parameter override of a live adjustment control gesture. */
+export type LiveAdjustmentPreview =
+  | (PreviewIdentity & { readonly type: 'hsl'; readonly params: HslParams })
+  | (PreviewIdentity & { readonly type: 'curves'; readonly params: CurvesParams })
+  | (PreviewIdentity & { readonly type: 'levels'; readonly params: LevelsParams })
+  | (PreviewIdentity & { readonly type: 'exposure'; readonly params: ExposureParams });
+
+interface AdjustmentPreviewState {
+  readonly preview: LiveAdjustmentPreview | null;
+}
+
+/**
+ * High-frequency preview side channel. Unlike the document store, only the adjustment controls
+ * for the layer and the canvas controller subscribe here, so a pointer move does not reconcile
+ * the Layers panel, status bar and menu-independent workspace in React development mode.
+ */
+export const adjustmentPreviewStore = createStore<AdjustmentPreviewState>(() => ({
+  preview: null,
+}));
+
+const previews = new WeakMap<AppStore, AdjustmentPreview>();
+const watchedStores = new WeakSet<AppStore>();
+
+function livePreview(preview: AdjustmentPreview): LiveAdjustmentPreview {
+  return {
+    docId: preview.docId,
+    layerId: preview.layerId,
+    type: preview.type,
+    params: clone(preview.current),
+  } as LiveAdjustmentPreview;
+}
+
+function clearPublishedPreview(preview: PreviewIdentity): void {
+  const current = adjustmentPreviewStore.getState().preview;
+  if (current?.docId === preview.docId && current.layerId === preview.layerId) {
+    adjustmentPreviewStore.setState({ preview: null });
+  }
+}
+
+function dropPreview(store: AppStore, preview: AdjustmentPreview): void {
+  previews.delete(store);
+  clearPublishedPreview(preview);
+}
+
+/**
+ * A preview is render state, not document state. Switching away from its document or replacing
+ * its document entry while it is active (an edit, undo/redo, selection change or close) cancels
+ * it instead of letting stale params leak into a document that no longer represents the start.
+ */
+function watchPreviewCancellation(store: AppStore): void {
+  if (watchedStores.has(store)) return;
+  watchedStores.add(store);
+  store.subscribe((state, previous) => {
+    const preview = previews.get(store);
+    if (!preview) return;
+    if (
+      state.activeDocumentId !== preview.docId ||
+      state.documents[preview.docId] !== previous.documents[preview.docId]
+    ) {
+      dropPreview(store, preview);
+    }
+  });
+}
+
+/** The current preview for this layer, dropped when its layer or adjustment type vanished. */
 function currentPreview(
   store: AppStore,
   docId: string,
@@ -280,16 +340,16 @@ function currentPreview(
     preview.docId === docId &&
     preview.layerId === layerId &&
     layer?.kind === 'adjustment' &&
-    layer.adjustment.type === preview.type &&
-    sameValue(layer.adjustment.params, preview.current);
-  if (!valid) previews.delete(store);
+    layer.adjustment.type === preview.type;
+  if (!valid) dropPreview(store, preview);
   return valid ? preview : null;
 }
 
 /**
- * Shows `params` on an adjustment layer during a control gesture. This mutates neither history
- * nor the dirty flag; the following `setAdjustmentParams` call records one step for the gesture.
- * Refused on a locked layer. Throws when the params do not match the layer's adjustment type.
+ * Shows `params` on an adjustment layer during a control gesture. This mutates neither history,
+ * the dirty flag nor the document object; it publishes a render-only override that the canvas
+ * applies while compositing. The following `setAdjustmentParams` call records one step for the
+ * gesture. Refused on a locked layer. Throws when the params do not match the layer's type.
  */
 export function previewAdjustmentParams(
   layerId: LayerId,
@@ -303,6 +363,8 @@ export function previewAdjustmentParams(
   if (layer.locked) return refuse('LAYER LOCKED');
   const adjustment = typedAdjustment(layer.adjustment.type, params);
   let preview = currentPreview(store, docId, doc, layerId);
+  const visible = preview?.current ?? layer.adjustment.params;
+  if (sameValue(visible, adjustment.params)) return false;
   if (!preview) {
     preview = {
       docId,
@@ -314,9 +376,9 @@ export function previewAdjustmentParams(
   }
   preview.current = clone(adjustment.params);
   previews.set(store, preview);
-  if (sameValue(layer.adjustment.params, adjustment.params)) return false;
-  const next = updateLayer(doc, layerId, { adjustment });
-  return replaceActiveDoc(store, docId, next);
+  watchPreviewCancellation(store);
+  adjustmentPreviewStore.setState({ preview: livePreview(preview) });
+  return true;
 }
 
 /**
@@ -338,16 +400,11 @@ export function setAdjustmentParams(
   const type = layer.adjustment.type;
   const afterAdjustment = typedAdjustment(type, params);
   const preview = currentPreview(store, docId, doc, layerId);
-  previews.delete(store);
+  if (preview) dropPreview(store, preview);
   const original = preview?.original ?? clone(layer.adjustment.params);
   const beforeAdjustment = typedAdjustment(type, original);
 
   if (sameValue(beforeAdjustment.params, afterAdjustment.params)) {
-    // Defensive restoration for callers whose preview ended somewhere else but whose commit is
-    // the original value: visible state returns to the committed (unchanged) params.
-    if (!sameValue(layer.adjustment.params, beforeAdjustment.params)) {
-      replaceActiveDoc(store, docId, updateLayer(doc, layerId, { adjustment: beforeAdjustment }));
-    }
     return false;
   }
 

@@ -13,6 +13,7 @@ import {
 } from '../../core/geometry/viewport';
 import { setTransformOverlay } from '../../render/passes/transform.pass';
 import { Renderer } from '../../render/renderer';
+import { adjustmentPreviewStore } from '../../state/actions/adjustments';
 import { commit } from '../../state/actions/history';
 import { maskViewBuffer, subscribeMaskUi } from '../../state/actions/masks';
 import { commitMove, isFloating } from '../../state/actions/move';
@@ -224,7 +225,9 @@ class CanvasController {
   private draw(): boolean {
     const renderer = this.renderer;
     if (!renderer) return false;
-    const { doc, viewport } = this.active();
+    const { id, doc, viewport } = this.active();
+    const adjustmentPreview = adjustmentPreviewStore.getState().preview;
+    renderer.setAdjustmentPreview(adjustmentPreview?.docId === id ? adjustmentPreview : null);
     renderer.setQuickMask(quickMaskBuffer(this.store));
     renderer.setDocument(doc, this.store.getState().bufferStore);
     renderer.setMaskView(maskViewBuffer(this.store));
@@ -349,6 +352,9 @@ class CanvasController {
       }),
       subscribeMaskUi(() => this.requestFrame()),
       subscribeTransform(() => this.requestFrame()),
+      adjustmentPreviewStore.subscribe((state, previous) => {
+        if (state.preview !== previous.preview) this.requestFrame();
+      }),
       this.renderer?.subscribePasses(() => this.requestFrame()) ?? (() => {}),
       viewportStore.subscribe((state, previous) => {
         const id = this.store.getState().activeDocumentId;

@@ -84,6 +84,7 @@ export function HslControls({ layerId, params, disabled }: HslControlsProps) {
           cyclic
           signed
           unit="°"
+          previewLocally
           disabled={disabled}
           onChange={preview('hue')}
           onCommit={commit('hue')}
@@ -100,6 +101,7 @@ export function HslControls({ layerId, params, disabled }: HslControlsProps) {
             signed
             unit="%"
             length={88}
+            previewLocally
             disabled={disabled}
             onChange={preview('saturation')}
             onCommit={commit('saturation')}
@@ -115,6 +117,7 @@ export function HslControls({ layerId, params, disabled }: HslControlsProps) {
             signed
             unit="%"
             length={88}
+            previewLocally
             disabled={disabled}
             onChange={preview('lightness')}
             onCommit={commit('lightness')}

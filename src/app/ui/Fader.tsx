@@ -27,6 +27,12 @@ export interface FaderProps extends ValueControlProps {
   length?: number;
   /** Show the editable numeric readout next to the fader. Default `true`. */
   readout?: boolean;
+  /**
+   * Keep the control's own visual value during a drag instead of expecting `value` to reflect
+   * every `onChange` immediately. For render-only adjustment previews; ordinary controlled
+   * controls keep the default controlled-component behaviour.
+   */
+  previewLocally?: boolean;
 }
 
 /** Cap size along the direction of travel; the cap is 16px across the groove. */
@@ -62,6 +68,7 @@ export function Fader({
   orientation = 'horizontal',
   length = 120,
   readout = true,
+  previewLocally = false,
   onChange,
   onCommit,
   disabled = false,
@@ -74,12 +81,24 @@ export function Fader({
   const labelId = `fader-label-${useId()}`;
   const drag = useRef<FaderDrag | null>(null);
   const [dragging, setDragging] = useState(false);
+  // Render-only adjustment previews do not round-trip through the document store. Controls that
+  // opt in carry their own value for the duration of a drag; all other uses stay fully controlled.
+  const [previewValue, setPreviewValue] = useState<number | null>(null);
+  const shownValue = previewLocally ? (previewValue ?? value) : value;
+  const handleChange = (next: number) => {
+    if (previewLocally) setPreviewValue(next);
+    onChange?.(next);
+  };
+  const handleCommit = (next: number) => {
+    if (previewLocally) setPreviewValue(null);
+    onCommit?.(next);
+  };
   const vertical = orientation === 'vertical';
   const travel = Math.max(1, length - CAP_ALONG);
 
   const range = max - min;
   const fractionOf = (v: number) => (range > 0 ? clamp((v - min) / range, 0, 1) : 0);
-  const fraction = fractionOf(value);
+  const fraction = fractionOf(shownValue);
   const defaultFraction = fractionOf(resetValue);
 
   const along = (event: PointerEvent) => (vertical ? event.clientY : event.clientX);
@@ -89,7 +108,7 @@ export function Fader({
     return snapValue(spec, min + (vertical ? 1 - offset : offset) * range);
   };
 
-  const reset = () => emitDiscrete(resetValue, value, onChange, onCommit);
+  const reset = () => emitDiscrete(resetValue, shownValue, handleChange, handleCommit);
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (disabled || event.button !== 0) return;
@@ -106,8 +125,8 @@ export function Fader({
     const onCap = event.target instanceof Element && event.target.closest('.fader__cap');
     const state: FaderDrag = {
       pointerId: event.pointerId,
-      start: value,
-      current: value,
+      start: shownValue,
+      current: shownValue,
       origin,
       grab: onCap ? along(event) - capCentre : 0,
     };
@@ -117,7 +136,7 @@ export function Fader({
     const next = valueAt(state, along(event));
     if (next !== state.current) {
       state.current = next;
-      onChange?.(next);
+      handleChange(next);
     }
   };
 
@@ -127,7 +146,7 @@ export function Fader({
     const next = valueAt(state, along(event));
     if (next !== state.current) {
       state.current = next;
-      onChange?.(next);
+      handleChange(next);
     }
   };
 
@@ -136,15 +155,15 @@ export function Fader({
     if (!state || event.pointerId !== state.pointerId) return;
     drag.current = null;
     setDragging(false);
-    if (state.current !== state.start) onCommit?.(state.current);
+    if (state.current !== state.start || previewLocally) handleCommit(state.current);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (disabled) return;
-    const next = valueForKey(spec, value, event.key, event.shiftKey);
+    const next = valueForKey(spec, shownValue, event.key, event.shiftKey);
     if (next === null) return;
     event.preventDefault();
-    emitDiscrete(next, value, onChange, onCommit);
+    emitDiscrete(next, shownValue, handleChange, handleCommit);
   };
 
   const low = Math.min(fraction, defaultFraction);
@@ -178,8 +197,8 @@ export function Fader({
         aria-orientation={orientation}
         aria-valuemin={min}
         aria-valuemax={max}
-        aria-valuenow={value}
-        aria-valuetext={valueText(value, spec, signed, unit)}
+        aria-valuenow={shownValue}
+        aria-valuetext={valueText(shownValue, spec, signed, unit)}
         aria-disabled={disabled || undefined}
         data-dragging={dragging ? '' : undefined}
         style={sliderStyle}
@@ -211,7 +230,7 @@ export function Fader({
           className="fader__readout"
           hideLabel
           label={label}
-          value={value}
+          value={shownValue}
           min={min}
           max={max}
           step={step}
@@ -219,8 +238,8 @@ export function Fader({
           signed={signed}
           unit={unit}
           disabled={disabled}
-          onChange={onChange}
-          onCommit={onCommit}
+          onChange={handleChange}
+          onCommit={handleCommit}
         />
       ) : null}
     </div>
