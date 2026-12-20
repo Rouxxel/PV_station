@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import type { AdjustmentType } from '../../core/adjustments/types';
 import { parentOf, removeLayer } from '../../core/document/tree';
 import type { Document, GroupBlendMode, Layer, LayerId } from '../../core/document/types';
 import {
@@ -35,6 +36,7 @@ import {
   type DropPosition,
   type LayerNotice,
 } from '../../state/actions/layers';
+import { ADJUSTMENT_LAYER_NAMES, addAdjustmentLayer } from '../../state/actions/adjustments';
 import { isMacPlatform } from '../shortcuts';
 import { getAppStore, useAppStore, type AppState } from '../../state/store';
 import { useTooltip } from '../toolbar/tooltip';
@@ -313,6 +315,146 @@ function TrashIcon() {
     <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
       <path d="M2.5 4.5h11M6 4.5v-2h4v2M3.5 4.5l1 9h7l1-9" />
     </svg>
+  );
+}
+
+/** Adjustment-layer footer glyph: a bisected circle in the panel's monoline icon style. */
+function AdjustmentIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11zM8 2.5v11M8 5a3 3 0 0 1 0 6" />
+    </svg>
+  );
+}
+
+const ADJUSTMENT_TYPES: readonly AdjustmentType[] = ['hsl', 'curves', 'levels', 'exposure'];
+const ADJUSTMENT_MENU_WIDTH = 132;
+
+/**
+ * Footer button opening the same four adjustment-layer choices as
+ * Layer > New Adjustment Layer. The popup is a true menu: arrows move, Enter/Space chooses,
+ * Escape closes, and a click outside dismisses it.
+ */
+function AdjustmentMenu() {
+  const [open, setOpen] = useState(false);
+  const [position, setPosition] = useState({ left: 0, top: 0 });
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const { trigger, tooltip } = useTooltip();
+
+  const close = (focusButton = true) => {
+    setOpen(false);
+    if (focusButton) buttonRef.current?.focus();
+  };
+
+  const show = () => {
+    const rect = buttonRef.current!.getBoundingClientRect();
+    setPosition({
+      left: Math.max(4, Math.round(rect.right - ADJUSTMENT_MENU_WIDTH)),
+      top: Math.round(rect.top),
+    });
+    setOpen(true);
+  };
+
+  const choose = (type: AdjustmentType) => {
+    addAdjustmentLayer(type);
+    close();
+  };
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    listRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: globalThis.PointerEvent) => {
+      const target = event.target as Node;
+      if (listRef.current?.contains(target) || buttonRef.current?.contains(target)) return;
+      close(false);
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [open]);
+
+  const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      close();
+      return;
+    }
+    if (event.key === 'Tab') {
+      close(false);
+      return;
+    }
+    const keys = ['ArrowDown', 'ArrowUp', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const items = [
+      ...(listRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []),
+    ];
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next: number;
+    if (event.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % items.length;
+    else if (event.key === 'ArrowUp') {
+      next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+    } else if (event.key === 'Home') next = 0;
+    else next = items.length - 1;
+    items[next]?.focus();
+  };
+
+  return (
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        className="layers-panel__action"
+        aria-label="New adjustment layer"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        data-testid="new-adjustment-button"
+        onClick={() => (open ? close() : show())}
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            show();
+          }
+        }}
+        {...trigger('NEW ADJUSTMENT LAYER')}
+      >
+        <AdjustmentIcon />
+      </button>
+      {open
+        ? createPortal(
+            <div
+              ref={listRef}
+              className="layers-panel__adjustment-list"
+              role="menu"
+              aria-label="New adjustment layer"
+              data-testid="new-adjustment-menu"
+              style={{ left: position.left, top: position.top }}
+              onKeyDown={onMenuKeyDown}
+            >
+              {ADJUSTMENT_TYPES.map((type) => (
+                <button
+                  key={type}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="layers-panel__adjustment-option"
+                  onClick={() => choose(type)}
+                >
+                  {ADJUSTMENT_LAYER_NAMES[type]}
+                </button>
+              ))}
+            </div>,
+            document.body,
+          )
+        : null}
+      {tooltip}
+    </>
   );
 }
 
@@ -679,6 +821,7 @@ export function LayersPanel() {
         >
           <PlusIcon />
         </button>
+        <AdjustmentMenu />
         <button
           type="button"
           className="layers-panel__action"

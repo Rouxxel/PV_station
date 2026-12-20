@@ -174,6 +174,15 @@
   color: var(--text-2);
 }
 
+.layer-row__glyph svg {
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
+}
+
 .layer-row__name {
   flex: 1 1 auto;
   min-width: 0;
@@ -376,6 +385,45 @@
   height: var(--line);
   margin: var(--sp-1) 0;
   background: var(--hairline);
+}
+
+/* Adjustment-layer creation popup: same instant, hard-edged menu treatment as BLEND. */
+.layers-panel__adjustment-list {
+  position: fixed;
+  z-index: 60;
+  width: 132px;
+  padding: 0;
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: 0;
+  background: var(--surface-1);
+  box-shadow: 0 2px 0 var(--shadow-hard);
+  outline: none;
+  transform: translateY(calc(-100% - 2px));
+}
+
+.layers-panel__adjustment-option {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--h-control);
+  padding: 0 var(--sp-2);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-1);
+  cursor: default;
+  font-family: var(--font-ui);
+  font-size: var(--type-body-size);
+  line-height: var(--type-body-lh);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.layers-panel__adjustment-option:hover,
+.layers-panel__adjustment-option:focus-visible {
+  background: var(--text-1);
+  color: var(--surface-1);
+  outline: none;
 }
 
 /* ---------------------------------------------------------------- footer strip */
