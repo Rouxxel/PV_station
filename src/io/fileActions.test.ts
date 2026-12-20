@@ -219,7 +219,7 @@ describe('exportImage', () => {
     });
   });
 
-  it('reports layer kinds the compositor cannot export yet', async () => {
+  it('exports documents with grouped layers', async () => {
     const doc = {
       ...documentOf(1, 1, [groupLayer('g1', [pixelLayer('l1')])]),
       name: 'Grouped',
@@ -233,10 +233,7 @@ describe('exportImage', () => {
         quality: 90,
       },
     );
-    expect(result).toMatchObject({
-      status: 'failed',
-      title: { label: 'CANNOT EXPORT', name: 'grouped.png' },
-    });
+    expect(result).toEqual({ status: 'exported', path: '/out/grouped.png' });
   });
 });
 
@@ -307,9 +304,14 @@ describe('thumbnails', () => {
     expect(downscaleRgba(pixels, 4, 1, 256).width).toBe(4);
   });
 
-  it('is skipped for documents the CPU compositor cannot handle yet', () => {
-    const doc = documentOf(2, 2, [groupLayer('g')]);
-    expect(projectThumbnail(doc, buffersOf({}))).toBeUndefined();
+  it('composites grouped documents and scales large ones', () => {
+    const doc = documentOf(2, 2, [groupLayer('g', [pixelLayer('p', { width: 2, height: 2 })])]);
+    const grouped = projectThumbnail(
+      doc,
+      buffersOf({ 'p-pixels': solidRgba(2, 2, [9, 8, 7, 255]) }),
+    );
+    expect(grouped).toMatchObject({ width: 2, height: 2 });
+    expect(Array.from(grouped!.pixels)).toEqual(Array.from(solidRgba(2, 2, [9, 8, 7, 255])));
     const big = documentOf(600, 300, [pixelLayer('l', { width: 600, height: 300 })]);
     const thumb = projectThumbnail(
       big,
@@ -358,13 +360,13 @@ describe('saveProject / openProject', () => {
     expect(await saveProjectAs(doc, buffers)).toEqual({ status: 'cancelled' });
   });
 
-  it('saves documents without a CPU composite, with no thumbnail', async () => {
+  it('saves grouped documents with a CPU composite thumbnail', async () => {
     const doc = documentOf(2, 2, [groupLayer('g', [pixelLayer('p', { width: 2, height: 2 })])]);
     const buffers = buffersOf({ 'p-pixels': solidRgba(2, 2, [9, 9, 9, 255]) });
     expect((await saveProject(doc, buffers, '/virtual/g.pvs')).status).toBe('saved');
     const opened = await openProject('/virtual/g.pvs');
     if (opened.status !== 'opened') throw new Error(opened.reason);
-    expect(opened.opened.project.thumbnail).toBeUndefined();
+    expect(opened.opened.project.thumbnail).toMatchObject({ width: 2, height: 2 });
   });
 
   it('reports write and format failures with the file name and a fixed reason', async () => {

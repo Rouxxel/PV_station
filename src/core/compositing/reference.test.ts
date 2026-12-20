@@ -16,6 +16,23 @@ import {
   rgba8,
 } from '../../test/fixtures/compositing/blendCases';
 import {
+  clippedAdjustmentFixture,
+  clippedAlphaFixture,
+  clippedStackAdjustmentFixture,
+  clippingBaseOpacityFixture,
+  groupClippingBaseFixture,
+  hiddenClippingBaseFixture,
+  isolatedAdjustmentFixture,
+  maskedIsolatedGroupFixture,
+  maskedPassThroughGroupFixture,
+  nestedGroupsFixture,
+  passThroughAdjustmentFixture,
+  passThroughGroupedFixture,
+  passThroughGroupClippingBaseFixture,
+  passThroughUngroupedFixture,
+  translucentPassThroughFixture,
+} from '../../test/fixtures/compositing/groups/cases';
+import {
   adjustmentLayer,
   buffersOf,
   documentOf,
@@ -26,12 +43,7 @@ import {
   solidRgba,
   type Rgba8,
 } from '../../test/fixtures/compositing/builders';
-import {
-  NotYetSupportedError,
-  compositeDocument,
-  compositeLayers,
-  type CompositeResult,
-} from './reference';
+import { compositeDocument, compositeLayers, type CompositeResult } from './reference';
 
 const ALL_MODES = Object.keys(EXPECTED_BLEND) as BlendMode[];
 
@@ -41,6 +53,7 @@ const BLUE: Rgba8 = [0, 0, 255, 255];
 const BLACK: Rgba8 = [0, 0, 0, 255];
 const WHITE: Rgba8 = [255, 255, 255, 255];
 const CLEAR: Rgba8 = [0, 0, 0, 0];
+const GREY: Rgba8 = [64, 32, 16, 255];
 
 function premultipliedAt(result: CompositeResult, x: number, y: number): number[] {
   const i = (y * result.width + x) * 4;
@@ -468,34 +481,185 @@ describe('compositeDocument: adjustment layers', () => {
   });
 });
 
-describe('compositeDocument: unsupported and invalid input', () => {
-  const cases: [string, Layer, 'GROUP' | 'CLIPPING'][] = [
-    ['group', groupLayer('g'), 'GROUP'],
-    ['clipped pixel layer', pixelLayer('clip', { clipped: true }), 'CLIPPING'],
-    ['clipped adjustment layer', { ...adjustmentLayer('clipadj'), clipped: true }, 'CLIPPING'],
-  ];
-
-  it.each(cases)('throws NotYetSupportedError for a %s', (_label, layer, code) => {
-    const doc = documentOf(1, 1, [pixelLayer('base'), layer]);
-    const buffers = buffersOf({
-      'base-pixels': rgbaPixels([RED]),
-      'clip-pixels': rgbaPixels([BLUE]),
-    });
-    let caught: unknown;
-    try {
-      compositeDocument(doc, buffers);
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(NotYetSupportedError);
-    expect((caught as NotYetSupportedError).code).toBe(code);
-    expect((caught as NotYetSupportedError).layerId).toBe(layer.id);
+describe('compositeDocument: groups', () => {
+  it('Pass Through at opacity 1 without a mask is byte-identical to the ungrouped stack', () => {
+    // Hand calculation: opaque Multiply red over opaque blue gives black; half-opacity
+    // Normal green over black gives premultiplied green 0.5 at alpha 1 → byte 128.
+    const groupedFixture = passThroughGroupedFixture();
+    const grouped = compositeDocument(groupedFixture.doc, groupedFixture.buffers);
+    const ungroupedFixture = passThroughUngroupedFixture();
+    const ungrouped = compositeDocument(ungroupedFixture.doc, ungroupedFixture.buffers);
+    expect(straight(grouped)).toEqual([0, 128, 0, 255]);
+    expect(straight(ungrouped)).toEqual([0, 128, 0, 255]);
+    expect(Array.from(grouped.premultiplied)).toEqual(Array.from(ungrouped.premultiplied));
+    expect(straight(grouped)).toEqual(straight(ungrouped));
   });
 
-  it('skips hidden unsupported layers without throwing', () => {
+  it('lets a Pass Through adjustment see document content below the group', () => {
+    // Exposure +1 doubles (64, 32, 16) to (128, 64, 32) on both document pixels.
+    const fixture = passThroughAdjustmentFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([
+      128, 64, 32, 255, 128, 64, 32, 255,
+    ]);
+  });
+
+  it('scopes an adjustment inside an isolated group to that group', () => {
+    // The left pixel is the group's opaque grey child doubled to (128, 64, 32).
+    // The right pixel has no group content, so an escaping adjustment would double it;
+    // correct isolated scope leaves the document grey (64, 32, 16).
+    const fixture = isolatedAdjustmentFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([
+      128, 64, 32, 255, 64, 32, 16, 255,
+    ]);
+  });
+
+  it('composites three nested groups with each isolated participation applied once', () => {
+    // Innermost Screen group: half-alpha green over red gives orange (1, 0.5, 0).
+    // The middle group isolates that opaque orange and participates in Multiply over
+    // opaque blue; multiply(orange, blue) is black, so the final pixel is opaque black.
+    const fixture = nestedGroupsFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([0, 0, 0, 255]);
+  });
+
+  it('applies an isolated group mask to the group as one source', () => {
+    // Mask 128/255 over opaque blue: red = 128/255 and blue = 127/255.
+    const fixture = maskedIsolatedGroupFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([128, 0, 127, 255]);
+  });
+
+  it('applies a Pass Through group mask by interpolating before and after', () => {
+    // Here before is opaque blue and after is opaque red, so mask 128/255 gives
+    // red = 128/255 and blue = 127/255 at alpha 1.
+    const fixture = maskedPassThroughGroupFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([128, 0, 127, 255]);
+  });
+
+  it('interpolates premultiplied colour and alpha for translucent Pass Through participation', () => {
+    // Backdrop alpha b = 128/255. Half-opacity red first produces after =
+    // (red 1/2, blue 64/255, alpha 383/510). Group opacity 1/2 then lerps from
+    // before = (0, 0, 128/255, 128/255), giving premultiplied
+    // (1/4, 0, 32/85, 213/340).
+    const fixture = translucentPassThroughFixture();
+    const result = compositeDocument(fixture.doc, fixture.buffers);
+    expectPremultiplied(premultipliedAt(result, 0, 0), [1 / 4, 0, 32 / 85, 213 / 340]);
+    expect(straight(result)).toEqual([102, 0, 153, 160]);
+  });
+
+  it('treats locked as an editing flag with no compositing effect', () => {
     const doc = documentOf(1, 1, [
-      { ...groupLayer('g'), visible: false },
+      pixelLayer('bottom'),
+      { ...groupLayer('locked', [pixelLayer('top')]), locked: true },
+    ]);
+    const result = compositeDocument(
+      doc,
+      buffersOf({ 'bottom-pixels': rgbaPixels([BLUE]), 'top-pixels': rgbaPixels([RED]) }),
+    );
+    expect(straight(result)).toEqual([...RED]);
+  });
+
+  it('matches the full-composite crop for a sub-rectangle through groups and clipping', () => {
+    const group = {
+      ...groupLayer('isolated', [
+        pixelLayer('inner', { width: 2, height: 2, offsetX: 1, offsetY: 1 }),
+      ]),
+      blendMode: 'normal' as const,
+    };
+    const doc = documentOf(4, 3, [
+      pixelLayer('bottom', { width: 4, height: 3 }),
+      group,
+      pixelLayer('base', { width: 2, height: 2, offsetX: 1, offsetY: 1 }),
+      pixelLayer('clip', {
+        width: 2,
+        height: 2,
+        offsetX: 1,
+        offsetY: 1,
+        clipped: true,
+        blendMode: 'screen',
+        opacity: 0.75,
+      }),
+    ]);
+    const buffers = buffersOf({
+      'bottom-pixels': solidRgba(4, 3, GREY),
+      'inner-pixels': solidRgba(2, 2, RED),
+      'base-pixels': solidRgba(2, 2, BLUE),
+      'clip-pixels': solidRgba(2, 2, GREEN),
+    });
+    const full = compositeDocument(doc, buffers);
+    const rect = { x: 1, y: 1, width: 3, height: 2 };
+    const part = compositeDocument(doc, buffers, { rect });
+    for (let y = 0; y < rect.height; y++) {
+      for (let x = 0; x < rect.width; x++) {
+        expect(premultipliedAt(part, x, y)).toEqual(premultipliedAt(full, x + rect.x, y + rect.y));
+      }
+    }
+  });
+});
+
+describe('compositeDocument: clipping', () => {
+  it('scopes a clipped adjustment to its base layer only', () => {
+    // The one-pixel base doubles from (64, 32, 16) to (128, 64, 32). The second
+    // document pixel is outside the base alpha footprint and stays unadjusted.
+    const fixture = clippedAdjustmentFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([
+      128, 64, 32, 255, 64, 32, 16, 255,
+    ]);
+  });
+
+  it('lets a clipped adjustment see the base and clipped layers below it', () => {
+    // Half-opacity red source-atop over opaque blue makes straight purple
+    // (0.5, 0, 0.5); exposure +1 doubles that inside the chain to opaque magenta.
+    const fixture = clippedStackAdjustmentFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([255, 0, 255, 255]);
+  });
+
+  it('uses alpha-preserving source-atop compositing for clipped pixels', () => {
+    // Opaque red replaces the colour inside a 128/255-alpha blue base but cannot
+    // increase coverage: straight red at alpha 128.
+    const fixture = clippedAlphaFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([255, 0, 0, 128]);
+  });
+
+  it('applies base opacity once to the whole clipping chain', () => {
+    // The clipped opaque red first fills the base footprint. Only then does base
+    // opacity 1/2 participate over opaque black, giving red 1/2 at alpha 1.
+    const fixture = clippingBaseOpacityFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([128, 0, 0, 255]);
+  });
+
+  it('hides the whole clipping chain when its base is hidden', () => {
+    const fixture = hiddenClippingBaseFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([...GREY]);
+  });
+
+  it('uses a group base coverage to constrain clipped layers', () => {
+    // The group base covers only the left pixel. Clipped red appears there; the
+    // right pixel remains the opaque black document layer.
+    const fixture = groupClippingBaseFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([...RED, ...BLACK]);
+  });
+
+  it('treats a Pass Through group base as an isolated Normal clipping base', () => {
+    // The base group is isolated for clipping, its opacity is not applied while
+    // the chain is built, and the opaque red chain participates once at opacity
+    // 1/2 over black → red 1/2 at alpha 1.
+    const fixture = passThroughGroupClippingBaseFixture();
+    expect(straight(compositeDocument(fixture.doc, fixture.buffers))).toEqual([128, 0, 0, 255]);
+  });
+});
+
+describe('compositeDocument: invalid input', () => {
+  it('rejects a visible clipped layer without an unclipped sibling below it', () => {
+    const doc = documentOf(1, 1, [pixelLayer('clip', { clipped: true })]);
+    expect(() => compositeDocument(doc, buffersOf({ 'clip-pixels': rgbaPixels([BLUE]) }))).toThrow(
+      RangeError,
+    );
+  });
+
+  it('skips hidden layers without resolving their content', () => {
+    const doc = documentOf(1, 1, [
+      { ...groupLayer('g', [pixelLayer('inside')]), visible: false },
       { ...adjustmentLayer('a'), visible: false },
+      { ...pixelLayer('clip', { clipped: true }), visible: false },
     ]);
     expect(straight(compositeDocument(doc, new Map()))).toEqual([...CLEAR]);
   });

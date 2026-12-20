@@ -41,8 +41,11 @@ describe('magic wand sample sources', () => {
     expect(compositeSource(doc, buffers)).not.toBe(first);
   });
 
-  it('returns null for All Layers when the CPU compositor does not support the document', () => {
-    const doc = documentOf(2, 2, [groupLayer('group')]);
-    expect(wandSource(doc, new Map(), 'all')).toBeNull();
+  it('uses the All Layers composite for grouped documents', () => {
+    const doc = documentOf(2, 2, [groupLayer('group', [pixelLayer('a', { width: 2, height: 2 })])]);
+    const buffers = buffersOf({ 'a-pixels': solidRgba(2, 2, [10, 20, 30, 255]) });
+    expect(wandSource(doc, buffers, 'all')).toEqual(
+      compositeDocument(doc, buffers).toStraightRgba8(),
+    );
   });
 });
