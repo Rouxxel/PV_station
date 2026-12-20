@@ -41,7 +41,7 @@ import { isGradientFill, type BlockFill } from '../core/fill/gradient.ts';
 import type { ResampleMethod } from '../core/geometry/resample.ts';
 import { docToClipMatrix, type Mat3, type Viewport } from '../core/geometry/viewport.ts';
 import { BrushEngine, type StrokeParams } from './brushEngine.ts';
-import { GpuCompositor } from './compositor.ts';
+import { GpuCompositor, type CompositeCacheInput } from './compositor.ts';
 import { createGlContext, type GlCapabilities, type GlContext } from './gl/context.ts';
 import {
   createProgram,
@@ -107,6 +107,10 @@ export interface RendererStats {
   uploadCount: number;
   /** Frames actually drawn by `render()`. */
   frameCount: number;
+  /** Document composites that reused the cached composite below the edited layer. */
+  cacheHits: number;
+  /** Document composites that recomposited from the bottom (with caching on). */
+  cacheMisses: number;
 }
 
 export interface RendererOptions {
@@ -114,6 +118,11 @@ export interface RendererOptions {
   forceRgba8?: boolean;
   /** Overlay passes to use instead of the auto-registered `./passes/*.pass.ts` modules. */
   passes?: readonly OverlayPass[];
+  /**
+   * Cache the composite of the layers below the one being edited and resume compositing from
+   * it (default true). Output is byte-identical either way; tests disable it to compare.
+   */
+  compositeCache?: boolean;
 }
 
 /** Checkerboard greys (#A0A0A0 / #808080) and cell size in screen (CSS) pixels. */
@@ -186,10 +195,13 @@ export class Renderer {
     compositeCount: 0,
     uploadCount: 0,
     frameCount: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
   };
 
   private readonly passes: readonly OverlayPass[];
   private readonly forceRgba8: boolean;
+  private readonly compositeCache: boolean;
   private context: GlContext | null = null;
   private state: GlState | null = null;
   private buffers: BufferTextures | null = null;
@@ -212,9 +224,19 @@ export class Renderer {
   private transformTextures: TransformTextures | null = null;
   private transformResult: PooledTexture | null = null;
   private resampler: Resampler | null = null;
+  /**
+   * Versions feeding the composite-cache layer keys: bumped whenever the stroke preview or the
+   * transform preview can produce different pixels, so a key only stays equal when the layer
+   * composites identically. Buffer arrays (replaced, never mutated) get identity tokens.
+   */
+  private strokeVersion = 0;
+  private transformVersion = 0;
+  private readonly bufferTokens = new WeakMap<BufferPixels, number>();
+  private nextBufferToken = 1;
 
   constructor(options: RendererOptions = {}) {
     this.forceRgba8 = options.forceRgba8 ?? false;
+    this.compositeCache = options.compositeCache ?? true;
     this.passes = sortPasses(options.passes ?? registeredPasses());
   }
 
@@ -313,6 +335,7 @@ export class Renderer {
     if (preview === this.transform) return;
     const previous = this.transform;
     this.transform = preview;
+    this.transformVersion++;
     this.releaseTransformResult();
     if (!preview || preview.bufferId !== previous?.bufferId) this.releaseTransformTextures();
     this.invalidateComposite();
@@ -404,6 +427,7 @@ export class Renderer {
     if (!target) return false;
     state.brush.beginStroke(target, params);
     this.stroke = { bufferId, source: buffers.sourceOf(bufferId) };
+    this.strokeVersion++;
     return true;
   }
 
@@ -412,6 +436,7 @@ export class Renderer {
     const state = this.state;
     if (!this.stroke || !state || dabs.length === 0) return;
     state.brush.addDabs(dabs);
+    this.strokeVersion++;
     // The Quick Mask is not in the composite: only the overlay needs a new frame.
     if (this.stroke.bufferId === this.quickMask?.id) this.frameDirty = true;
     else this.invalidateComposite();
@@ -425,6 +450,7 @@ export class Renderer {
     const state = this.state;
     const stroke = this.stroke;
     this.stroke = null;
+    if (stroke) this.strokeVersion++;
     if (!stroke || !state || !state.brush.active) return null;
     const { texture, dirtyRect } = state.brush.endStroke();
     try {
@@ -444,6 +470,7 @@ export class Renderer {
   cancelStroke(): void {
     if (!this.stroke) return;
     this.stroke = null;
+    this.strokeVersion++;
     this.state?.brush.cancelStroke();
     this.invalidateComposite();
   }
@@ -633,7 +660,10 @@ export class Renderer {
         this.composite = state.compositor.maskView(mask, doc);
         this.stats.compositeCount++;
       } else {
-        this.composite = this.runCompositor(state, doc.layers, doc, lookup);
+        const cache = this.compositeCache
+          ? { scope: doc.id, layerKeys: this.layerKeys(doc.layers) }
+          : undefined;
+        this.composite = this.runCompositor(state, doc.layers, doc, lookup, cache);
       }
     }
     return this.composite;
@@ -732,15 +762,54 @@ export class Renderer {
     if (inputs.baseTexture) this.state.pool.release(inputs.baseTexture);
   }
 
+  /**
+   * Cache fragments for the per-level composite cache, one per layer. A fragment covers every
+   * prop of the layer object (the JSON serialisation — over-invalidating props like `name`
+   * only cost a miss), the identity of the arrays behind its buffers (a replaced array is new
+   * pixels) and a version of any live stroke/transform substitution of those buffers. Fragments
+   * never carry pixel data themselves, so computing them stays cheap on every drag frame.
+   */
+  private layerKeys(layers: readonly Layer[]): string[] {
+    return layers.map((layer) => {
+      let key = JSON.stringify(layer);
+      const stroke = this.stroke;
+      const transform = this.transform;
+      if (layer.kind === 'pixel') {
+        key += `~b${this.bufferToken(layer.buffer)}`;
+        if (stroke?.bufferId === layer.buffer) key += `~s${this.strokeVersion}`;
+        if (transform?.bufferId === layer.buffer) key += `~t${this.transformVersion}`;
+      }
+      if (layer.mask) {
+        key += `~m${this.bufferToken(layer.mask.buffer)}`;
+        if (stroke?.bufferId === layer.mask.buffer) key += `~s${this.strokeVersion}`;
+        if (transform?.bufferId === layer.mask.buffer) key += `~t${this.transformVersion}`;
+      }
+      return key;
+    });
+  }
+
+  /** Identity token of the array a buffer was uploaded from (`none` when not loaded). */
+  private bufferToken(id: BufferId): string {
+    const source = this.buffers?.sourceOf(id);
+    if (!source) return 'none';
+    let token = this.bufferTokens.get(source);
+    if (token === undefined) {
+      token = this.nextBufferToken++;
+      this.bufferTokens.set(source, token);
+    }
+    return String(token);
+  }
+
   private runCompositor(
     state: GlState,
     layers: readonly Layer[],
     canvas: CanvasSize,
     lookup: (id: string) => PooledTexture | undefined,
+    cache?: CompositeCacheInput,
   ): PooledTexture {
     const textures = this.requireBuffers();
     const before = textures.uploads;
-    const result = state.compositor.composite(layers, canvas, lookup);
+    const result = state.compositor.composite(layers, canvas, lookup, cache);
     // Lazy re-uploads (after a context restore) happen inside the lookup.
     this.stats.uploadCount += textures.uploads - before;
     this.stats.compositeCount++;
@@ -781,7 +850,15 @@ export class Renderer {
   private buildGl(caps: GlCapabilities): void {
     const { gl } = this.requireContext();
     const pool = new TexturePool(gl, caps, { forceRgba8: this.forceRgba8 });
-    const compositor = new GpuCompositor(gl, pool, () => this.stats.drawCount++);
+    const compositor = new GpuCompositor(
+      gl,
+      pool,
+      () => this.stats.drawCount++,
+      (hit) => {
+        if (hit) this.stats.cacheHits++;
+        else this.stats.cacheMisses++;
+      },
+    );
     const brush = new BrushEngine(gl, pool);
     const present = createProgram(gl, PRESENT_VERTEX_SHADER, PRESENT_FRAGMENT_SHADER);
     const quad = gl.createVertexArray();

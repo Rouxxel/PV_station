@@ -1,0 +1,367 @@
+// Per-level composite-cache probes for e2e/gpu/composite-cache.spec.ts. One scripted sequence
+// of edits (parameter changes, reorders and real paint strokes, alternating) runs twice in the
+// page — once with the cache on, once with it off — and the composite bytes of every step are
+// compared. A second probe simulates a live drag on one adjustment layer and reports the
+// instrumented counters per frame. Everything takes and returns plain data for page.evaluate.
+
+import { defaultHslParams } from '../../core/adjustments/types.ts';
+import { defaultBrushParams } from '../../core/brush/dabs.ts';
+import type { AdjustmentLayer, Document, Layer, PixelLayer } from '../../core/document/types.ts';
+import { Renderer, type RendererStats } from '../../render/renderer.ts';
+import {
+  buffersOf,
+  documentOf,
+  pixelLayer,
+  solidRgba,
+  type Rgba8,
+} from '../fixtures/compositing/builders.ts';
+
+const WIDTH = 24;
+const HEIGHT = 18;
+
+type Buffers = Map<string, Uint8ClampedArray | Uint8Array>;
+
+/** Small deterministic PRNG (LCG) so both runs of the sequence edit identically. */
+function random(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
+}
+
+function noise(width: number, height: number, seed: number): Uint8ClampedArray {
+  const next = random(seed);
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = Math.floor(next() * 256);
+    pixels[i + 1] = Math.floor(next() * 256);
+    pixels[i + 2] = Math.floor(next() * 256);
+    pixels[i + 3] = next() < 0.2 ? 255 : 128 + Math.floor(next() * 128);
+  }
+  return pixels;
+}
+
+function adjustment(
+  id: string,
+  params: AdjustmentLayer['adjustment'],
+  overrides: Partial<Omit<AdjustmentLayer, 'kind' | 'id' | 'adjustment'>> = {},
+): AdjustmentLayer {
+  return {
+    kind: 'adjustment',
+    id,
+    name: id,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    mask: null,
+    clipped: false,
+    blendMode: 'normal',
+    adjustment: params,
+    ...overrides,
+  };
+}
+
+function hsl(hue: number): AdjustmentLayer['adjustment'] {
+  const params = defaultHslParams();
+  params.master = { hue, saturation: 25, lightness: -5 };
+  params.ranges.reds = { hue: hue / 2, saturation: 15, lightness: 0 };
+  return { type: 'hsl', params };
+}
+
+function exposure(value: number): AdjustmentLayer['adjustment'] {
+  return { type: 'exposure', params: { exposure: value, offset: 0.01, gamma: 1.05 } };
+}
+
+const SOLID: Rgba8 = [40, 120, 200, 255];
+
+interface Stack {
+  layers: Layer[];
+  buffers: Buffers;
+}
+
+function baseStack(): Stack {
+  const layers: Layer[] = [
+    pixelLayer('base', { width: WIDTH, height: HEIGHT }),
+    pixelLayer('mid', {
+      width: WIDTH,
+      height: HEIGHT,
+      blendMode: 'multiply',
+      opacity: 0.8,
+      mask: { buffer: 'mid-mask', enabled: true },
+    }),
+    adjustment('adj-hsl', hsl(10)),
+    pixelLayer('top', { width: WIDTH, height: HEIGHT, blendMode: 'screen', opacity: 0.9 }),
+    adjustment('adj-exposure', exposure(0.4), { opacity: 0.85 }),
+  ];
+  const mask = new Uint8Array(WIDTH * HEIGHT);
+  for (let i = 0; i < mask.length; i++) mask[i] = (i * 7) % 256;
+  const buffers: Buffers = buffersOf({
+    'base-pixels': noise(WIDTH, HEIGHT, 0xc001),
+    'mid-pixels': noise(WIDTH, HEIGHT, 0xc002),
+    'mid-mask': mask,
+    'top-pixels': solidRgba(WIDTH, HEIGHT, SOLID),
+  });
+  return { layers, buffers };
+}
+
+/** Ops are pure descriptions so the cached and the uncached run replay the exact same edits. */
+type Op =
+  | { kind: 'hsl'; hue: number }
+  | { kind: 'exposure'; value: number }
+  | { kind: 'reorder'; from: number; to: number }
+  | { kind: 'stroke'; layer: 'base' | 'mid'; x: number; y: number };
+
+function script(): Op[] {
+  const next = random(0xcafe);
+  const ops: Op[] = [];
+  for (let i = 0; i < 50; i++) {
+    // The first two ops edit the same adjustment twice in a row, so the second one is a
+    // guaranteed cache hit (the byte-identity check must cover the hit path, not only misses).
+    if (i < 2) {
+      ops.push({ kind: 'hsl', hue: Math.floor(next() * 360) - 180 });
+      continue;
+    }
+    // Then alternate the three edit kinds; every fourth op is a stroke on a pixel layer.
+    const pick = i % 4;
+    if (pick === 0) {
+      ops.push({ kind: 'hsl', hue: Math.floor(next() * 360) - 180 });
+    } else if (pick === 1) {
+      ops.push({
+        kind: 'stroke',
+        layer: next() < 0.5 ? 'base' : 'mid',
+        x: next() * 20,
+        y: next() * 14,
+      });
+    } else if (pick === 2) {
+      const from = Math.floor(next() * 4);
+      ops.push({ kind: 'reorder', from, to: from + 1 });
+    } else {
+      ops.push({ kind: 'exposure', value: Math.round((next() * 4 - 2) * 100) / 100 });
+    }
+  }
+  return ops;
+}
+
+function replaceLayer(layers: readonly Layer[], id: string, layer: Layer): Layer[] {
+  return layers.map((existing) => (existing.id === id ? layer : existing));
+}
+
+/** Immutable parameter update, like the app applies during a slider drag. */
+function withParams(
+  layer: AdjustmentLayer,
+  params: AdjustmentLayer['adjustment'],
+): AdjustmentLayer {
+  return { ...layer, adjustment: params };
+}
+
+function swap(layers: readonly Layer[], from: number, to: number): Layer[] {
+  const next = [...layers];
+  const a = next[from];
+  const b = next[to];
+  if (!a || !b) return next;
+  next[from] = b;
+  next[to] = a;
+  return next;
+}
+
+/** Applies the stroke readback to a copy of the buffer array, like the commit path does. */
+function commitStroke(
+  buffers: Buffers,
+  layer: PixelLayer,
+  readback: {
+    rect: { x: number; y: number; width: number; height: number };
+    pixels: Uint8ClampedArray | Uint8Array;
+  },
+): void {
+  const current = buffers.get(layer.buffer);
+  if (!(current instanceof Uint8ClampedArray)) throw new Error(`No pixel buffer ${layer.buffer}`);
+  const copy = new Uint8ClampedArray(current);
+  const { rect, pixels } = readback;
+  for (let y = 0; y < rect.height; y++) {
+    for (let x = 0; x < rect.width; x++) {
+      const target = ((rect.y + y) * layer.width + rect.x + x) * 4;
+      const source = (y * rect.width + x) * 4;
+      for (let channel = 0; channel < 4; channel++) {
+        copy[target + channel] = pixels[source + channel] ?? 0;
+      }
+    }
+  }
+  buffers.set(layer.buffer, copy);
+}
+
+/**
+ * Replays the script on one renderer and returns the composite bytes of the initial composite
+ * and after every op. `setDocument` + `readComposite` mirrors what the app does per edit.
+ */
+function runScript(compositeCache: boolean): { frames: number[][]; stats: RendererStats } {
+  const r = new Renderer({ passes: [], compositeCache });
+  r.attach(document.createElement('canvas'));
+  try {
+    const { buffers } = baseStack();
+    let layers = baseStack().layers;
+    const frames: number[][] = [];
+    const snap = (): void => {
+      const doc: Document = documentOf(WIDTH, HEIGHT, layers);
+      r.setDocument(doc, buffers);
+      frames.push(Array.from(r.readComposite()));
+    };
+    snap();
+    for (const op of script()) {
+      if (op.kind === 'hsl') {
+        const target = layers.find((layer) => layer.id === 'adj-hsl') as AdjustmentLayer;
+        layers = replaceLayer(layers, 'adj-hsl', withParams(target, hsl(op.hue)));
+      } else if (op.kind === 'exposure') {
+        const target = layers.find((layer) => layer.id === 'adj-exposure') as AdjustmentLayer;
+        layers = replaceLayer(layers, 'adj-exposure', withParams(target, exposure(op.value)));
+      } else if (op.kind === 'reorder') {
+        layers = swap(layers, op.from, op.to);
+      } else {
+        const layer = layers.find((candidate) => candidate.id === op.layer) as PixelLayer;
+        const params = {
+          ...defaultBrushParams(),
+          size: 5,
+          color: [250, 40, 40] as readonly [number, number, number],
+        };
+        const doc = documentOf(WIDTH, HEIGHT, layers);
+        r.setDocument(doc, buffers);
+        if (!r.beginStroke(layer.buffer, params)) throw new Error('beginStroke failed');
+        r.addStrokeDabs([
+          { x: op.x, y: op.y, size: 5, flowAlpha: 1 },
+          { x: op.x + 2, y: op.y + 1, size: 5, flowAlpha: 1 },
+        ]);
+        const readback = r.endStroke();
+        if (readback) commitStroke(buffers, layer, readback);
+      }
+      snap();
+    }
+    return { frames, stats: { ...r.stats } };
+  } finally {
+    r.dispose();
+  }
+}
+
+export interface ByteIdentityResult {
+  /** Step count including the initial composite. */
+  steps: number;
+  /** Human-readable mismatch descriptions (empty = byte-identical at every step). */
+  mismatches: string[];
+  /** Cache hits/misses the cached run accumulated. */
+  cacheHits: number;
+  cacheMisses: number;
+}
+
+/**
+ * Runs the 50-op script with the cache on and off and compares every step byte for byte.
+ * Both runs replay the same deterministic edits on the same machine, so any byte difference
+ * means a cache key failed to capture a real input.
+ */
+export function verifyByteIdentical(): ByteIdentityResult {
+  const cachedRun = runScript(true);
+  const uncached = runScript(false).frames;
+  const cached = cachedRun.frames;
+  const mismatches: string[] = [];
+  if (cached.length !== uncached.length) {
+    mismatches.push(`step count ${cached.length} vs ${uncached.length}`);
+  }
+  const steps = Math.min(cached.length, uncached.length);
+  for (let step = 0; step < steps; step++) {
+    const a = cached[step]!;
+    const b = uncached[step]!;
+    if (a.length !== b.length) {
+      mismatches.push(`step ${step}: length ${a.length} vs ${b.length}`);
+      continue;
+    }
+    let differences = 0;
+    let first = -1;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        differences++;
+        if (first < 0) first = i;
+      }
+    }
+    if (differences > 0) {
+      const pixel = Math.floor(first / 4);
+      mismatches.push(
+        `step ${step}: ${differences} byte differences, first at (${pixel % WIDTH},${Math.floor(pixel / WIDTH)}) ch${first % 4}: ${a[first]} vs ${b[first]}`,
+      );
+    }
+  }
+  return {
+    steps,
+    mismatches: mismatches.slice(0, 10),
+    cacheHits: cachedRun.stats.cacheHits,
+    cacheMisses: cachedRun.stats.cacheMisses,
+  };
+}
+
+export interface DragFrame {
+  /** Stat deltas of this frame relative to the previous one. */
+  draws: number;
+  composites: number;
+  cacheHits: number;
+  cacheMisses: number;
+}
+
+export interface DragTrace {
+  /** Total layer count of the document. */
+  layerCount: number;
+  /** Index of the adjustment layer being dragged. */
+  draggedIndex: number;
+  /** Stat deltas per simulated drag frame (10 repeated parameter changes). */
+  frames: DragFrame[];
+  /** The composite after the drag, for cross-checking against an uncached drag. */
+  finalPixels: number[];
+}
+
+/**
+ * Simulates a live drag: an initial composite, then 10 repeated parameter changes on the same
+ * adjustment layer (index 2 of 4). With the cache the layers below it composite once during
+ * the whole drag instead of once per frame.
+ */
+export function dragTrace(compositeCache = true): DragTrace {
+  const r = new Renderer({ passes: [], compositeCache });
+  r.attach(document.createElement('canvas'));
+  try {
+    const { buffers } = baseStack();
+    let layers = baseStack().layers;
+    const doc = (): Document => documentOf(WIDTH, HEIGHT, layers);
+    r.setDocument(doc(), buffers);
+    void r.readComposite();
+    const frames: DragFrame[] = [];
+    let previous: RendererStats = { ...r.stats };
+    for (let frame = 0; frame < 10; frame++) {
+      const target = layers.find((layer) => layer.id === 'adj-hsl') as AdjustmentLayer;
+      layers = replaceLayer(layers, 'adj-hsl', withParams(target, hsl(frame * 13 - 40)));
+      r.setDocument(doc(), buffers);
+      void r.readComposite();
+      const current = { ...r.stats };
+      frames.push({
+        draws: current.drawCount - previous.drawCount,
+        composites: current.compositeCount - previous.compositeCount,
+        cacheHits: current.cacheHits - previous.cacheHits,
+        cacheMisses: current.cacheMisses - previous.cacheMisses,
+      });
+      previous = current;
+    }
+    return {
+      layerCount: layers.length,
+      draggedIndex: layers.findIndex((layer) => layer.id === 'adj-hsl'),
+      frames,
+      finalPixels: Array.from(r.readComposite()),
+    };
+  } finally {
+    r.dispose();
+  }
+}
+
+/** Cross-check: the cached and the uncached drag must end in byte-identical composites. */
+export function dragByteIdentical(): { identical: boolean; differences: number } {
+  const cached = dragTrace(true).finalPixels;
+  const uncached = dragTrace(false).finalPixels;
+  let differences = 0;
+  for (let i = 0; i < Math.min(cached.length, uncached.length); i++) {
+    if (cached[i] !== uncached[i]) differences++;
+  }
+  return { identical: differences === 0 && cached.length === uncached.length, differences };
+}
