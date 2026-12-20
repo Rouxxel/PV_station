@@ -1,5 +1,5 @@
-// Undoable whole-document image operations on the active document (Crop, Image Size and
-// Canvas Size; Rotate, Flip, Trim and Reveal All add their entry points here).
+// Undoable whole-document image operations on the active document (Crop, Image Size, Canvas
+// Size, Rotate, Flip, Trim and Reveal All).
 //
 // Every operation is computed by the pure `core/document/imageOps.ts` and recorded through
 // `commitImageOp`: ONE history step that swaps the whole document (size, layer tree, guides,
@@ -11,12 +11,19 @@
 import {
   canvasSize,
   crop,
+  flipCanvas as flipCanvasOp,
   imageSize,
+  revealAll as revealAllOp,
+  rotateCanvas as rotateCanvasOp,
+  trim,
   type CanvasSizeOptions,
   type CropOptions,
+  type FlipCanvasAxis,
   type ImageOpResult,
   type ImageSizeOptions,
   type Pixels,
+  type RotateCanvasRotation,
+  type TrimOptions,
 } from '../../core/document/imageOps';
 import type { BufferId, Document, Rect } from '../../core/document/types';
 import type { Command } from '../../core/history/history';
@@ -28,6 +35,10 @@ import { isQuickMask, isQuickMaskState } from './selection';
 export const CROP_LABEL = 'Crop';
 export const IMAGE_SIZE_LABEL = 'Image Size';
 export const CANVAS_SIZE_LABEL = 'Canvas Size';
+export const ROTATE_CANVAS_LABEL = 'Rotate Canvas';
+export const FLIP_CANVAS_LABEL = 'Flip Canvas';
+export const TRIM_LABEL = 'Trim';
+export const REVEAL_ALL_LABEL = 'Reveal All';
 
 function activeDoc(store: AppStore): Document | null {
   const { activeDocumentId, documents } = store.getState();
@@ -113,9 +124,43 @@ export function cropDocument(
   return commitImageOp(CROP_LABEL, doc, result, store);
 }
 
-/** Menu state: Image Size / Canvas Size need an open document outside Quick Mask. */
+/** Menu state: image-wide operations need an open document outside Quick Mask. */
 export function canChangeImageSize(state: AppState): boolean {
   return state.activeDocumentId !== null && !isQuickMaskState(state);
+}
+
+function sameGuides(before: Document, after: Document): boolean {
+  return (
+    before.guides.length === after.guides.length &&
+    before.guides.every((guide, index) => {
+      const other = after.guides[index];
+      return (
+        other !== undefined &&
+        guide.id === other.id &&
+        guide.axis === other.axis &&
+        guide.position === other.position
+      );
+    })
+  );
+}
+
+function sameSelection(before: Document, after: Document): boolean {
+  const a = before.selection;
+  const b = after.selection;
+  if (a === null || b === null) return a === b;
+  if (
+    a.width !== b.width ||
+    a.height !== b.height ||
+    a.bounds.x !== b.bounds.x ||
+    a.bounds.y !== b.bounds.y ||
+    a.bounds.width !== b.bounds.width ||
+    a.bounds.height !== b.bounds.height ||
+    a.alpha.length !== b.alpha.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.alpha.length; i++) if (a.alpha[i] !== b.alpha[i]) return false;
+  return true;
 }
 
 /** Runs `op` on the active document; a RangeError (invalid input) records nothing. */
@@ -135,6 +180,8 @@ function runImageOp(label: string, op: (doc: Document) => ImageOpResult, store: 
     next.height === doc.height &&
     next.ppi === doc.ppi &&
     result.buffers.size === 0 &&
+    sameGuides(doc, next) &&
+    sameSelection(doc, next) &&
     JSON.stringify(next.layers) === JSON.stringify(doc.layers);
   if (unchanged) return false;
   return commitImageOp(label, doc, result, store);
@@ -163,6 +210,51 @@ export function resizeCanvas(options: CanvasSizeOptions, store: AppStore = getAp
   return runImageOp(
     CANVAS_SIZE_LABEL,
     (doc) => canvasSize(doc, store.getState().bufferStore, options),
+    store,
+  );
+}
+
+/**
+ * Image > Rotate Canvas as one `Rotate Canvas` step: an exact quarter/half turn of every pixel
+ * buffer, mask, selection, layer offset and guide. Returns false without a document or in Quick
+ * Mask; invalid data from the core operation records nothing.
+ */
+export function rotateCanvas(
+  rotation: RotateCanvasRotation,
+  store: AppStore = getAppStore(),
+): boolean {
+  return runImageOp(
+    ROTATE_CANVAS_LABEL,
+    (doc) => rotateCanvasOp(doc, store.getState().bufferStore, rotation),
+    store,
+  );
+}
+
+/** Image > Flip Canvas Horizontal / Vertical as one exact, undoable `Flip Canvas` step. */
+export function flipCanvas(axis: FlipCanvasAxis, store: AppStore = getAppStore()): boolean {
+  return runImageOp(
+    FLIP_CANVAS_LABEL,
+    (doc) => flipCanvasOp(doc, store.getState().bufferStore, axis),
+    store,
+  );
+}
+
+/**
+ * Image > Trim… as one `Trim` step. Nothing is recorded when the flattened composite has no
+ * removable uniform border (or when the whole canvas is uniform).
+ */
+export function trimDocument(options: TrimOptions, store: AppStore = getAppStore()): boolean {
+  return runImageOp(TRIM_LABEL, (doc) => trim(doc, store.getState().bufferStore, options), store);
+}
+
+/**
+ * Image > Reveal All as one `Reveal All` step. Nothing is recorded when every pixel layer already
+ * lies inside the canvas.
+ */
+export function revealAll(store: AppStore = getAppStore()): boolean {
+  return runImageOp(
+    REVEAL_ALL_LABEL,
+    (doc) => revealAllOp(doc, store.getState().bufferStore),
     store,
   );
 }

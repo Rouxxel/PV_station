@@ -7,8 +7,12 @@ import {
   clipToCanvas,
   crop,
   extractRegion,
+  flipCanvas,
   imageSize,
   resolveCanvasSize,
+  revealAll,
+  rotateCanvas,
+  trim,
   type Pixels,
 } from './imageOps';
 import { createDocument } from './ops';
@@ -144,6 +148,16 @@ function fixture(): Fixture {
 
 function snapshot(buffers: Map<BufferId, Pixels>): Map<BufferId, number[]> {
   return new Map([...buffers].map(([id, pixels]) => [id, [...pixels]]));
+}
+
+/** Applies an operation's replacement buffers to a store copy (the store action does the same). */
+function mergeBuffers(
+  buffers: Map<BufferId, Pixels>,
+  changed: Map<BufferId, Pixels>,
+): Map<BufferId, Pixels> {
+  const out = new Map(buffers);
+  for (const [id, pixels] of changed) out.set(id, pixels);
+  return out;
 }
 
 function findPixel(doc: Document, id: string): PixelLayer {
@@ -579,5 +593,228 @@ describe('imageSize', () => {
     expect(() => imageSize(doc, buffers, { ...base, width: 10, height: 8, ppi: 0 })).toThrow(
       RangeError,
     );
+  });
+});
+
+describe('rotateCanvas', () => {
+  it('90° CW permutes every buffer exactly and transforms offsets, guides and the selection', () => {
+    const { doc, buffers } = fixture();
+    const before = snapshot(buffers);
+    const { doc: out, buffers: changed } = rotateCanvas(doc, buffers, '90cw');
+
+    expect([out.width, out.height]).toEqual([8, 10]);
+    expect(findPixel(out, 'base')).toMatchObject({ width: 8, height: 10, offsetX: 0, offsetY: 0 });
+    expect(findPixel(out, 'big')).toMatchObject({ width: 8, height: 12, offsetX: 0, offsetY: -5 });
+    expect(findPixel(out, 'far')).toMatchObject({ width: 3, height: 3, offsetX: 3, offsetY: 20 });
+    expect(findPixel(out, 'inner')).toMatchObject({ width: 4, height: 4, offsetX: 2, offsetY: 3 });
+
+    const base = changed.get('base-buf')!;
+    expect(pixelAt(base, 8, 0, 0)).toEqual([0, 7, 1, 255]);
+    expect(pixelAt(base, 8, 7, 9)).toEqual([9, 0, 1, 255]);
+    const big = changed.get('big-buf')!;
+    expect(pixelAt(big, 8, 0, 0)).toEqual([0, 7, 2, 255]);
+    expect(changed.get('base-mask')![0]).toBe(70);
+    expect(changed.get('base-mask')![79]).toBe(9);
+    expect(changed.get('group-mask')!.length).toBe(80);
+
+    expect(out.guides).toEqual([
+      { id: 'g1', axis: 'y', position: 4.5 },
+      { id: 'g2', axis: 'y', position: 1 },
+      { id: 'g3', axis: 'x', position: 1 },
+      { id: 'g4', axis: 'x', position: 6 },
+    ]);
+    expect(out.selection).toMatchObject({
+      width: 8,
+      height: 10,
+      bounds: { x: 1, y: 1, width: 6, height: 8 },
+    });
+    expect(snapshot(buffers)).toEqual(before);
+    expect(doc.width).toBe(10);
+  });
+
+  it('four successive 90° CW rotations return the byte-identical document and buffers', () => {
+    const { doc, buffers } = fixture();
+    const before = snapshot(buffers);
+    let current = doc;
+    let store = buffers;
+    for (let i = 0; i < 4; i++) {
+      const step = rotateCanvas(current, store, '90cw');
+      store = mergeBuffers(store, step.buffers);
+      current = step.doc;
+    }
+    expect(current).toEqual(doc);
+    expect(snapshot(store)).toEqual(before);
+  });
+
+  it('90° CCW is the exact inverse of 90° CW, and 180° is self-inverse', () => {
+    const { doc, buffers } = fixture();
+    const cw = rotateCanvas(doc, buffers, '90cw');
+    const back = rotateCanvas(cw.doc, mergeBuffers(buffers, cw.buffers), '90ccw');
+    expect(back.doc).toEqual(doc);
+    expect(snapshot(mergeBuffers(mergeBuffers(buffers, cw.buffers), back.buffers))).toEqual(
+      snapshot(buffers),
+    );
+
+    const half = rotateCanvas(doc, buffers, '180');
+    const halfBack = rotateCanvas(half.doc, mergeBuffers(buffers, half.buffers), '180');
+    expect(halfBack.doc).toEqual(doc);
+  });
+});
+
+describe('flipCanvas', () => {
+  for (const axis of ['horizontal', 'vertical'] as const) {
+    it(`${axis} flips are exact and self-inverse`, () => {
+      const { doc, buffers } = fixture();
+      const before = snapshot(buffers);
+      const once = flipCanvas(doc, buffers, axis);
+      const firstPixel = pixelAt(once.buffers.get('base-buf')!, 10, 0, 0);
+      expect(firstPixel).toEqual(axis === 'horizontal' ? [9, 0, 1, 255] : [0, 7, 1, 255]);
+      const storeOnce = mergeBuffers(buffers, once.buffers);
+      const twice = flipCanvas(once.doc, storeOnce, axis);
+      const storeTwice = mergeBuffers(storeOnce, twice.buffers);
+      expect(twice.doc).toEqual(doc);
+      expect(snapshot(storeTwice)).toEqual(before);
+      expect(snapshot(buffers)).toEqual(before);
+    });
+  }
+
+  it('maps layer placement and guides for a horizontal flip', () => {
+    const { doc, buffers } = fixture();
+    const { doc: out } = flipCanvas(doc, buffers, 'horizontal');
+    expect(findPixel(out, 'big')).toMatchObject({ width: 12, height: 8, offsetX: 3, offsetY: 0 });
+    expect(findPixel(out, 'far')).toMatchObject({ offsetX: -13, offsetY: 2 });
+    expect(findPixel(out, 'inner')).toMatchObject({ offsetX: 3, offsetY: 2 });
+    expect(out.guides).toEqual([
+      { id: 'g1', axis: 'x', position: 5.5 },
+      { id: 'g2', axis: 'x', position: 9 },
+      { id: 'g3', axis: 'y', position: 7 },
+      { id: 'g4', axis: 'y', position: 2 },
+    ]);
+  });
+});
+
+/** 10×8 flat fixture with content at x 3..6, y 2..4 over transparency or a white ground. */
+function trimFixture(kind: 'transparent' | 'white', withContent = true): Fixture {
+  const doc0 = createDocument({ name: 'Trim', width: 10, height: 8, id: 'trim-doc' });
+  const base = pixel('base');
+  const pixels = new Uint8ClampedArray(10 * 8 * 4);
+  if (kind === 'white') {
+    for (let i = 0; i < pixels.length; i += 4) pixels.set([255, 255, 255, 255], i);
+  }
+  if (withContent) {
+    for (let y = 2; y < 5; y++) {
+      for (let x = 3; x < 7; x++) pixels.set([x, y, 200, 255], (y * 10 + x) * 4);
+    }
+  }
+  const doc: Document = {
+    ...doc0,
+    layers: [base],
+    activeLayerId: 'base',
+    selectedLayerIds: ['base'],
+  };
+  return { doc: deepFreeze(doc), buffers: new Map([['base-buf', pixels]]) };
+}
+
+const ALL_SIDES = { top: true, bottom: true, left: true, right: true } as const;
+
+describe('trim', () => {
+  it('trims transparent border rows and columns from the flattened composite', () => {
+    const { doc, buffers } = trimFixture('transparent');
+    const before = snapshot(buffers);
+    const { doc: out, buffers: changed } = trim(doc, buffers, {
+      basedOn: 'transparent',
+      ...ALL_SIDES,
+    });
+    expect([out.width, out.height]).toEqual([4, 3]);
+    expect(findPixel(out, 'base')).toMatchObject({ width: 4, height: 3, offsetX: 0, offsetY: 0 });
+    expect(pixelAt(changed.get('base-buf')!, 4, 0, 0)).toEqual([3, 2, 200, 255]);
+    expect(pixelAt(changed.get('base-buf')!, 4, 3, 2)).toEqual([6, 4, 200, 255]);
+    expect(snapshot(buffers)).toEqual(before);
+  });
+
+  it('trims only the enabled sides', () => {
+    const { doc, buffers } = trimFixture('transparent');
+    const { doc: out, buffers: changed } = trim(doc, buffers, {
+      basedOn: 'transparent',
+      top: false,
+      bottom: false,
+      left: true,
+      right: true,
+    });
+    expect([out.width, out.height]).toEqual([4, 8]);
+    expect(findPixel(out, 'base')).toMatchObject({ width: 4, height: 8, offsetX: 0, offsetY: 0 });
+    expect(pixelAt(changed.get('base-buf')!, 4, 0, 2)).toEqual([3, 2, 200, 255]);
+  });
+
+  it('trims pixels exactly matching the top-left pixel colour', () => {
+    const { doc, buffers } = trimFixture('white');
+    const { doc: out } = trim(doc, buffers, { basedOn: 'top-left-pixel', ...ALL_SIDES });
+    expect([out.width, out.height]).toEqual([4, 3]);
+  });
+
+  it('is a no-op when there is nothing to trim or the whole canvas is uniform', () => {
+    const opaque = trimFixture('white');
+    const unchanged = trim(opaque.doc, opaque.buffers, {
+      basedOn: 'transparent',
+      ...ALL_SIDES,
+    });
+    expect(unchanged.doc).toBe(opaque.doc);
+    expect(unchanged.buffers.size).toBe(0);
+
+    const empty = trimFixture('transparent', false);
+    const whole = trim(empty.doc, empty.buffers, { basedOn: 'transparent', ...ALL_SIDES });
+    expect(whole.doc).toBe(empty.doc);
+    expect(whole.buffers.size).toBe(0);
+  });
+});
+
+describe('revealAll', () => {
+  it('grows the canvas to all pixel-layer bounds, including hidden and grouped layers', () => {
+    const baseFixture = fixture();
+    const layers = baseFixture.doc.layers.map((layer) =>
+      layer.id === 'far' ? { ...layer, visible: false } : layer,
+    );
+    const doc = deepFreeze({ ...baseFixture.doc, layers });
+    const { buffers } = baseFixture;
+    const before = snapshot(buffers);
+
+    const { doc: out, buffers: changed } = revealAll(doc, buffers);
+    expect([out.width, out.height]).toEqual([28, 8]);
+    // Union: x −5..23, y 0..8, so every offset shifts by (+5, 0).
+    expect(findPixel(out, 'base')).toMatchObject({ width: 10, height: 8, offsetX: 5, offsetY: 0 });
+    expect(findPixel(out, 'big')).toMatchObject({ width: 12, height: 8, offsetX: 0, offsetY: 0 });
+    expect(findPixel(out, 'far')).toMatchObject({ width: 3, height: 3, offsetX: 25, offsetY: 2 });
+    expect(findPixel(out, 'inner')).toMatchObject({ offsetX: 8, offsetY: 2 });
+    expect([...changed.keys()].sort()).toEqual(['base-mask', 'group-mask']);
+    for (const id of ['base-buf', 'big-buf', 'far-buf', 'inner-buf']) {
+      expect(changed.has(id)).toBe(false);
+    }
+    const mask = changed.get('base-mask')!;
+    expect(mask.length).toBe(28 * 8);
+    expect(mask[0]).toBe(255);
+    expect(mask[5]).toBe(0);
+    expect(mask[15]).toBe(255);
+    expect(out.guides).toEqual([
+      { id: 'g1', axis: 'x', position: 9.5 },
+      { id: 'g2', axis: 'x', position: 6 },
+      { id: 'g3', axis: 'y', position: 7 },
+      { id: 'g4', axis: 'y', position: 2 },
+    ]);
+    expect(out.selection).toMatchObject({
+      width: 28,
+      height: 8,
+      bounds: { x: 6, y: 1, width: 8, height: 6 },
+    });
+    expect(snapshot(buffers)).toEqual(before);
+  });
+
+  it('is a no-op when every pixel layer is already inside the canvas', () => {
+    const doc0 = createDocument({ name: 'Inside', width: 10, height: 8, id: 'inside' });
+    const base = pixel('base');
+    const doc = deepFreeze({ ...doc0, layers: [base] });
+    const buffers = new Map<BufferId, Pixels>([['base-buf', rgba(10, 8)]]);
+    const result = revealAll(doc, buffers);
+    expect(result.doc).toBe(doc);
+    expect(result.buffers.size).toBe(0);
   });
 });
