@@ -1,0 +1,73 @@
+import { expect, test, type Page } from '@playwright/test';
+
+type CacheHarness = typeof import('../../src/test/harness/compositeCache.ts');
+
+// page.evaluate callbacks run in the browser, so each one reads the module from
+// window.__harness itself instead of calling a Node-side helper.
+async function openHarness(page: Page): Promise<void> {
+  await page.goto('/harness.html');
+  await page.waitForFunction(() => window.__harness?.['compositeCache'] !== undefined);
+}
+
+test.beforeEach(async ({ page }) => {
+  await openHarness(page);
+});
+
+test('cached and uncached renders are byte-identical across 50 mixed edits', async ({ page }) => {
+  const result = await page.evaluate(() =>
+    (window.__harness?.['compositeCache'] as CacheHarness).verifyByteIdentical(),
+  );
+  expect(result.steps).toBe(51); // the initial composite plus 50 scripted edits
+  expect(result.mismatches).toEqual([]);
+  // The alternating edits hit the cache at least once (repeated drags are the common case)
+  // and miss often enough to prove the sequence actually exercises invalidation.
+  expect(result.cacheHits).toBeGreaterThan(0);
+  expect(result.cacheMisses).toBeGreaterThan(0);
+});
+
+test('the layers below a dragged adjustment composite once per drag, not once per frame', async ({
+  page,
+}) => {
+  const trace = await page.evaluate(() =>
+    (window.__harness?.['compositeCache'] as CacheHarness).dragTrace(true),
+  );
+  expect(trace.layerCount).toBe(5);
+  expect(trace.draggedIndex).toBe(2);
+  expect(trace.frames).toHaveLength(10);
+
+  // The first parameter change is a cache miss: the invariant prefix composites once (and is
+  // cached), then the walk finishes the edited layer upward — every layer draws once in total.
+  const first = trace.frames[0]!;
+  expect(first.cacheMisses).toBe(1);
+  expect(first.cacheHits).toBe(0);
+  expect(first.draws).toBe(trace.layerCount);
+
+  // Every following frame of the same drag hits the cache below the edited layer: only the
+  // dragged layer and the two layers above it are composited again — the two layers below the
+  // drag composite exactly once during the whole drag (in the first frame).
+  for (const frame of trace.frames.slice(1)) {
+    expect(frame.cacheHits).toBe(1);
+    expect(frame.cacheMisses).toBe(0);
+    expect(frame.draws).toBe(trace.layerCount - trace.draggedIndex);
+    expect(frame.composites).toBe(1);
+  }
+});
+
+test('an uncached drag recomposites every layer on every frame (control)', async ({ page }) => {
+  const trace = await page.evaluate(() =>
+    (window.__harness?.['compositeCache'] as CacheHarness).dragTrace(false),
+  );
+  for (const frame of trace.frames) {
+    expect(frame.cacheHits).toBe(0);
+    expect(frame.cacheMisses).toBe(0);
+    expect(frame.draws).toBe(trace.layerCount);
+  }
+});
+
+test('the cached drag ends in the same pixels as the uncached drag', async ({ page }) => {
+  const result = await page.evaluate(() =>
+    (window.__harness?.['compositeCache'] as CacheHarness).dragByteIdentical(),
+  );
+  expect(result.differences).toBe(0);
+  expect(result.identical).toBe(true);
+});

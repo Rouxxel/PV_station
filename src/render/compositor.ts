@@ -34,6 +34,25 @@ import { BLEND_MODE_INDEX, COMPOSITE_FRAGMENT_SHADER } from './shaders/composite
 /** Looks up the GPU texture of a buffer, or undefined when it is not loaded. */
 export type TextureLookup = (id: BufferId) => PooledTexture | undefined;
 
+/**
+ * Cache key input for the per-level partial-composite cache (see `composite`). The composite
+ * of the layers below an edited layer is invariant while only that layer changes, so the
+ * compositor keeps one document-sized texture holding the composite below the level where the
+ * last change started and reuses it while the layers there stay byte-identical.
+ *
+ * `layerKeys[i]` must capture EVERYTHING the composite of layer `i` depends on: every prop of
+ * the layer object (a JSON serialisation works), the identity of the pixel/mask arrays behind
+ * its buffers (they are replaced, never mutated, so array identity is a valid version), and a
+ * version of any live substitution (stroke preview, transform preview). When in doubt, change
+ * the key: an over-invalidating key costs a cache miss, a stale key corrupts the canvas.
+ */
+export interface CompositeCacheInput {
+  /** Scope the entry belongs to (the document id): different scopes never share entries. */
+  readonly scope: string;
+  /** Content fragment per layer, same length and order as the `layers` array. */
+  readonly layerKeys: readonly string[];
+}
+
 const BACKDROP_UNIT = 0;
 const LAYER_UNIT = 1;
 const MASK_UNIT = 2;
@@ -58,20 +77,55 @@ void main() {
 }
 `;
 
+/** Exact texel copy, used when a cache hit leaves nothing to composite above the entry. */
+const COPY_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+precision highp sampler2D;
+
+uniform sampler2D u_copy;
+
+out vec4 outColor;
+
+void main() {
+  outColor = texelFetch(u_copy, ivec2(gl_FragCoord.xy), 0);
+}
+`;
+
+/** One cached partial composite: the layers below `level` (array indices), keyed by content. */
+interface CacheEntry {
+  /** Scope + canvas size the entry was composited under. */
+  readonly seed: string;
+  /** Number of leading layers the texture covers (composite of layers[0..level-1]). */
+  readonly level: number;
+  /** The layer fragments the entry was composited from (first `level` fragments). */
+  readonly keys: readonly string[];
+  readonly texture: PooledTexture;
+}
+
 export class GpuCompositor {
   private readonly program: Program;
   private readonly adjustmentProgram: Program;
   private readonly maskViewProgram: Program;
+  private readonly copyProgram: Program;
   /** 1×1 white mask bound when a layer has no (enabled) mask, so every sampler is valid. */
   private readonly noMask: PooledTexture;
   /** Identity 256×1 r8 LUT bound for non-Curves adjustments, so every LUT sampler is valid. */
   private readonly identityCurveLut: PooledTexture;
+  /**
+   * The one cached partial composite (memory cap: a single document-sized texture). Returned
+   * to the pool when it is replaced, when a miss cannot refresh it, or on `dispose()`.
+   */
+  private cacheEntry: CacheEntry | null = null;
+  /** The layer fragments of the most recent cached composite, for divergence detection. */
+  private lastKeys: { seed: string; keys: readonly string[] } | null = null;
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
     private readonly pool: TexturePool,
     /** Called once per draw call issued (instrumentation). */
     private readonly onDraw: () => void = () => undefined,
+    /** Called with true/false for each cache hit/miss of a cached composite (instrumentation). */
+    private readonly onCache: (hit: boolean) => void = () => undefined,
   ) {
     this.program = createProgram(gl, FULLSCREEN_VERTEX_SHADER, COMPOSITE_FRAGMENT_SHADER);
     this.adjustmentProgram = createProgram(
@@ -100,6 +154,9 @@ export class GpuCompositor {
     this.maskViewProgram = createProgram(gl, FULLSCREEN_VERTEX_SHADER, MASK_VIEW_FRAGMENT_SHADER);
     this.maskViewProgram.use();
     gl.uniform1i(this.maskViewProgram.uniform('u_maskView'), MASK_UNIT);
+    this.copyProgram = createProgram(gl, FULLSCREEN_VERTEX_SHADER, COPY_FRAGMENT_SHADER);
+    this.copyProgram.use();
+    gl.uniform1i(this.copyProgram.uniform('u_copy'), BACKDROP_UNIT);
     gl.useProgram(null);
   }
 
@@ -136,22 +193,126 @@ export class GpuCompositor {
    * Composites `layers` (index 0 = bottom) onto a transparent `canvas`-sized backdrop and
    * returns the premultiplied result. The caller owns the texture and must release it to the
    * pool. Throws before any GPU work for layers the flat compositor does not support.
+   *
+   * With `cache` the compositor keeps one document-sized texture holding the composite below
+   * the level where the last change started: while the leading layer fragments stay identical
+   * the walk starts from that texture instead of the bottom, so a live drag on one layer
+   * re-composites only that layer upward. The result is byte-identical either way — a hit only
+   * skips recomputing what the exact same operations produced before. Calls without `cache`
+   * (merge/flatten, transform merges) neither use nor disturb the cache.
    */
   composite(
     layers: readonly Layer[],
     canvas: CanvasSize,
     textureFor: TextureLookup,
+    cache?: CompositeCacheInput,
   ): PooledTexture {
     const steps = this.plan(layers, canvas, textureFor);
-    const { gl } = this;
+    if (!cache || cache.layerKeys.length !== layers.length) {
+      return this.draw(steps, canvas, null);
+    }
 
-    let backdrop = this.pool.acquire('rgba16f', canvas.width, canvas.height);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, backdrop.framebuffer);
-    gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    if (steps.length === 0) {
+    const keys = cache.layerKeys;
+    const seed = `${cache.scope}:${canvas.width}x${canvas.height}`;
+
+    // Hit: every layer below the entry level is unchanged, so its texture is the composite of
+    // exactly those layers and the walk can resume there.
+    const entry = this.cacheEntry;
+    const hit =
+      entry !== null &&
+      entry.seed === seed &&
+      entry.level <= keys.length &&
+      entry.keys.every((key, index) => key === keys[index]);
+    this.onCache(hit);
+    if (hit && entry) {
+      this.rememberKeys(seed, keys);
+      return this.draw(steps, canvas, { texture: entry.texture, level: entry.level });
+    }
+
+    // Miss. The first index whose fragment differs from the previous composite is where the
+    // change started; everything below it is invariant, and a live drag keeps editing the same
+    // layer, so that is the level worth caching. The prefix composite costs exactly the draws
+    // the uncached walk would spend there — snapshotting it is free.
+    const divergence = this.divergence(seed, keys);
+    this.rememberKeys(seed, keys);
+    if (divergence > 0 && divergence < keys.length) {
+      const prefix = this.draw(
+        steps.filter((step) => step.index < divergence),
+        canvas,
+        null,
+      );
+      this.releaseCacheEntry();
+      this.cacheEntry = {
+        seed,
+        level: divergence,
+        keys: keys.slice(0, divergence),
+        texture: prefix,
+      };
+      return this.draw(steps, canvas, { texture: prefix, level: divergence });
+    }
+
+    // Nothing worth caching (first composite, or the change starts at the bottom layer): the
+    // stale entry can never hit again for this content, so its memory goes back to the pool.
+    this.releaseCacheEntry();
+    return this.draw(steps, canvas, null);
+  }
+
+  /**
+   * Runs the compositing walk over `steps`, starting from a transparent backdrop or — with
+   * `start` — from a borrowed texture already holding the composite of the layers below
+   * `start.level` (those steps are skipped). The borrowed texture is only read, never written
+   * or released; the returned texture is always owned by the caller.
+   */
+  private draw(
+    steps: readonly Step[],
+    canvas: CanvasSize,
+    start: { texture: PooledTexture; level: number } | null,
+  ): PooledTexture {
+    const { gl } = this;
+    const active = start ? steps.filter((step) => step.index >= start.level) : steps;
+
+    // A hit that leaves nothing to composite still cannot return the cache texture itself
+    // (the caller owns and releases the result), so it is copied once.
+    if (start && active.length === 0) {
+      const copy = this.pool.acquire('rgba16f', canvas.width, canvas.height);
+      try {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, copy.framebuffer);
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.disable(gl.SCISSOR_TEST);
+        gl.disable(gl.BLEND);
+        this.copyProgram.use();
+        bindTexture(gl, BACKDROP_UNIT, start.texture);
+        drawFullscreenTriangle(gl);
+        this.onDraw();
+      } catch (error) {
+        this.pool.release(copy);
+        throw error;
+      } finally {
+        gl.activeTexture(gl.TEXTURE0 + BACKDROP_UNIT);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.useProgram(null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
+      return copy;
+    }
+
+    let backdrop: PooledTexture;
+    // The borrowed cache texture must never enter the ping-pong rotation (the next step would
+    // overwrite it), so the rotation switches to a fresh pair after the first draw.
+    let borrowed: PooledTexture | null = null;
+    if (start) {
+      backdrop = start.texture;
+      borrowed = start.texture;
+    } else {
+      backdrop = this.pool.acquire('rgba16f', canvas.width, canvas.height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, backdrop.framebuffer);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    if (active.length === 0) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       return backdrop;
     }
@@ -162,14 +323,14 @@ export class GpuCompositor {
       // Upload every Curves LUT before drawing: uploads bind the active texture unit, and this
       // keeps the per-step texture bindings undisturbed. The textures hold the exact LUT bytes.
       gl.activeTexture(gl.TEXTURE0);
-      for (const step of steps) {
+      for (const step of active) {
         if (step.kind === 'adjustment' && step.curveLuts) {
           curveTextures.set(step, this.uploadCurveLuts(step.curveLuts));
         }
       }
 
       gl.disable(gl.BLEND);
-      for (const step of steps) {
+      for (const step of active) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
         bindTexture(gl, BACKDROP_UNIT, backdrop);
         bindTexture(gl, MASK_UNIT, step.mask ?? this.noMask);
@@ -197,11 +358,17 @@ export class GpuCompositor {
         }
         drawFullscreenTriangle(gl);
         this.onDraw();
-        // The result becomes the next backdrop; the old backdrop is the next target.
-        [backdrop, target] = [target, backdrop];
+        if (borrowed && backdrop === borrowed) {
+          // The result becomes the next backdrop, but the cache texture leaves the rotation.
+          backdrop = target;
+          target = this.pool.acquire('rgba16f', canvas.width, canvas.height);
+        } else {
+          // The result becomes the next backdrop; the old backdrop is the next target.
+          [backdrop, target] = [target, backdrop];
+        }
       }
     } catch (error) {
-      this.pool.release(backdrop);
+      if (backdrop !== borrowed) this.pool.release(backdrop);
       this.pool.release(target);
       throw error;
     } finally {
@@ -228,10 +395,31 @@ export class GpuCompositor {
     return backdrop;
   }
 
+  /** The first index whose fragment differs from the previous composite, or -1 if unknown. */
+  private divergence(seed: string, keys: readonly string[]): number {
+    const last = this.lastKeys;
+    if (!last || last.seed !== seed) return -1;
+    const shared = Math.min(last.keys.length, keys.length);
+    let index = 0;
+    while (index < shared && last.keys[index] === keys[index]) index++;
+    return index;
+  }
+
+  private rememberKeys(seed: string, keys: readonly string[]): void {
+    this.lastKeys = { seed, keys: [...keys] };
+  }
+
+  private releaseCacheEntry(): void {
+    if (this.cacheEntry) this.pool.release(this.cacheEntry.texture);
+    this.cacheEntry = null;
+  }
+
   dispose(): void {
+    this.releaseCacheEntry();
     this.program.dispose();
     this.adjustmentProgram.dispose();
     this.maskViewProgram.dispose();
+    this.copyProgram.dispose();
     this.pool.release(this.noMask);
     this.pool.release(this.identityCurveLut);
   }
@@ -311,7 +499,9 @@ export class GpuCompositor {
   /** Validates the stack like the CPU reference and resolves every texture a draw needs. */
   private plan(layers: readonly Layer[], canvas: CanvasSize, textureFor: TextureLookup): Step[] {
     const steps: Step[] = [];
+    let index = -1;
     for (const layer of layers) {
+      index++;
       if (!layer.visible) continue;
       if (layer.kind === 'group') throw new NotYetSupportedError('GROUP', layer.id);
       if (layer.clipped) throw new NotYetSupportedError('CLIPPING', layer.id);
@@ -337,7 +527,7 @@ export class GpuCompositor {
             b: buildCurveLut(params.b),
           };
         }
-        steps.push({ kind: 'adjustment', layer, mask, curveLuts });
+        steps.push({ kind: 'adjustment', index, layer, mask, curveLuts });
         continue;
       }
 
@@ -364,7 +554,7 @@ export class GpuCompositor {
       ) {
         continue;
       }
-      steps.push({ kind: 'pixel', layer, pixels, mask });
+      steps.push({ kind: 'pixel', index, layer, pixels, mask });
     }
     return steps;
   }
@@ -372,6 +562,8 @@ export class GpuCompositor {
 
 interface PixelStep {
   kind: 'pixel';
+  /** Index of the layer in the composited array (cache levels count in array indices). */
+  index: number;
   layer: PixelLayer;
   pixels: PooledTexture;
   mask: PooledTexture | null;
@@ -379,6 +571,8 @@ interface PixelStep {
 
 interface AdjustmentStep {
   kind: 'adjustment';
+  /** Index of the layer in the composited array (cache levels count in array indices). */
+  index: number;
   layer: AdjustmentLayer;
   mask: PooledTexture | null;
   curveLuts: CurveLutData | null;
