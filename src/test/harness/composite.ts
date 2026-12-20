@@ -24,6 +24,7 @@ import {
   solidRgba,
   type Rgba8,
 } from '../fixtures/compositing/builders.ts';
+import * as groupCases from '../fixtures/compositing/groups/cases.ts';
 
 type Buffers = Map<string, Uint8ClampedArray | Uint8Array>;
 
@@ -266,6 +267,198 @@ export function compareFixture(name: string): FixtureComparison {
   };
 }
 
+/** Every exported group/clipping fixture, discovered from the fixture module itself. */
+export function groupFixtureNames(): string[] {
+  return Object.keys(groupCases)
+    .filter((name) => name.endsWith('Fixture'))
+    .sort();
+}
+
+/** Composites one M8-01 group/clipping fixture on the GPU and with the CPU reference. */
+export function compareGroupFixture(name: string): FixtureComparison {
+  const fixtures = groupCases as unknown as Record<
+    string,
+    (() => { doc: Document; buffers: Buffers }) | undefined
+  >;
+  const build = fixtures[name];
+  if (!build) throw new Error(`Unknown group fixture ${name}`);
+  const { doc, buffers } = build();
+  const r = renderer();
+  r.setDocument(doc, buffers);
+  const gpu = r.readComposite();
+  const cpu = compositeDocument(doc, buffers).toStraightRgba8();
+  return {
+    width: doc.width,
+    height: doc.height,
+    gpu: Array.from(gpu),
+    cpu: Array.from(cpu),
+    floatFallback: r.floatFallback,
+  };
+}
+
+export interface CacheIdentityResult {
+  /** Composite count including the initial frame. */
+  steps: number;
+  /** Human-readable byte differences between the cached and uncached runs. */
+  mismatches: string[];
+  cacheHits: number;
+  cacheMisses: number;
+}
+
+function compareFrameSequences(
+  cached: readonly number[][],
+  uncached: readonly number[][],
+  width: number,
+): string[] {
+  const mismatches: string[] = [];
+  if (cached.length !== uncached.length) {
+    mismatches.push(`step count ${cached.length} vs ${uncached.length}`);
+  }
+  const steps = Math.min(cached.length, uncached.length);
+  for (let step = 0; step < steps; step++) {
+    const a = cached[step]!;
+    const b = uncached[step]!;
+    let differences = 0;
+    let first = -1;
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      if (a[i] !== b[i]) {
+        differences++;
+        if (first < 0) first = i;
+      }
+    }
+    if (a.length !== b.length) {
+      mismatches.push(`step ${step}: length ${a.length} vs ${b.length}`);
+    } else if (differences > 0) {
+      const pixel = Math.floor(first / 4);
+      mismatches.push(
+        `step ${step}: ${differences} byte differences, first at (${pixel % width},${Math.floor(pixel / width)}) ch${first % 4}: ${a[first]} vs ${b[first]}`,
+      );
+    }
+  }
+  return mismatches.slice(0, 10);
+}
+
+/** Replays nested-group buffer replacements once, returning every composite. */
+function runNestedGroupCache(compositeCache: boolean): {
+  frames: number[][];
+  cacheHits: number;
+  cacheMisses: number;
+} {
+  const r = new Renderer({ passes: [], compositeCache });
+  r.attach(document.createElement('canvas'));
+  try {
+    const width = 2;
+    const height = 1;
+    const group = {
+      ...groupLayer('group', [pixelLayer('child')]),
+      blendMode: 'normal' as const,
+    };
+    const base = pixelLayer('base', { width, height });
+    const makeLayers = (topOpacity: number): Layer[] => [
+      base,
+      group,
+      pixelLayer('top', { width, height, opacity: topOpacity }),
+    ];
+    const buffers = buffersOf({
+      'base-pixels': solidRgba(width, height, BLACK),
+      'child-pixels': rgbaPixels([RED]),
+      'top-pixels': solidRgba(width, height, WHITE),
+    });
+    let layers = makeLayers(1);
+    const frames: number[][] = [];
+    const snap = (): void => {
+      r.setDocument(documentOf(width, height, layers), buffers);
+      frames.push(Array.from(r.readComposite()));
+    };
+    snap();
+    // Establish a cache entry below `top` that contains the group composite.
+    layers = makeLayers(0.75);
+    snap();
+    layers = makeLayers(0.5);
+    snap();
+    // Replacing only the nested child array must invalidate the group key. Without the
+    // recursive buffer identity in that key, the next frame reuses the stale group composite.
+    buffers.set('child-pixels', rgbaPixels([GREEN]));
+    snap();
+    buffers.set('child-pixels', rgbaPixels([BLUE]));
+    snap();
+    return { frames, cacheHits: r.stats.cacheHits, cacheMisses: r.stats.cacheMisses };
+  } finally {
+    r.dispose();
+  }
+}
+
+/** Cached and uncached nested-group edits are byte-identical (including buffer replacements). */
+export function verifyNestedGroupCache(): CacheIdentityResult {
+  const cached = runNestedGroupCache(true);
+  const uncached = runNestedGroupCache(false);
+  return {
+    steps: Math.min(cached.frames.length, uncached.frames.length),
+    mismatches: compareFrameSequences(cached.frames, uncached.frames, 2),
+    cacheHits: cached.cacheHits,
+    cacheMisses: cached.cacheMisses,
+  };
+}
+
+/** Replays edits inside a clipping chain once, returning every composite. */
+function runClippingCache(compositeCache: boolean): {
+  frames: number[][];
+  cacheHits: number;
+  cacheMisses: number;
+} {
+  const r = new Renderer({ passes: [], compositeCache });
+  r.attach(document.createElement('canvas'));
+  try {
+    const width = 1;
+    const height = 1;
+    const makeLayers = (topOpacity: number, clippedOpacity: number): Layer[] => [
+      pixelLayer('bottom'),
+      pixelLayer('base'),
+      pixelLayer('clipped', { clipped: true, opacity: clippedOpacity }),
+      pixelLayer('top', { opacity: topOpacity }),
+    ];
+    const buffers = buffersOf({
+      'bottom-pixels': rgbaPixels([BLACK]),
+      'base-pixels': rgbaPixels([BLUE]),
+      'clipped-pixels': rgbaPixels([RED]),
+      'top-pixels': rgbaPixels([WHITE]),
+    });
+    let layers = makeLayers(1, 1);
+    const frames: number[][] = [];
+    const snap = (): void => {
+      r.setDocument(documentOf(width, height, layers), buffers);
+      frames.push(Array.from(r.readComposite()));
+    };
+    snap();
+    // Cache the composite below `top`; it contains the whole clipping chain.
+    layers = makeLayers(0.75, 1);
+    snap();
+    layers = makeLayers(0.5, 1);
+    snap();
+    // A divergence on the clipped member lands inside the chain's key span. The cache boundary
+    // must round down to the base instead of treating the chain as content below the edit.
+    layers = makeLayers(0.5, 0.5);
+    snap();
+    layers = makeLayers(0.5, 0.25);
+    snap();
+    return { frames, cacheHits: r.stats.cacheHits, cacheMisses: r.stats.cacheMisses };
+  } finally {
+    r.dispose();
+  }
+}
+
+/** Cached and uncached clipping-chain edits are byte-identical across atomic cache boundaries. */
+export function verifyClippingCache(): CacheIdentityResult {
+  const cached = runClippingCache(true);
+  const uncached = runClippingCache(false);
+  return {
+    steps: Math.min(cached.frames.length, uncached.frames.length),
+    mismatches: compareFrameSequences(cached.frames, uncached.frames, 1),
+    cacheHits: cached.cacheHits,
+    cacheMisses: cached.cacheMisses,
+  };
+}
+
 /** `compositeLayers` (merge/flatten path) against the CPU reference for the mixed stack. */
 export function compareCompositeLayers(): { gpu: number[]; cpu: number[] } {
   const { doc, buffers } = mixedStack();
@@ -276,27 +469,6 @@ export function compareCompositeLayers(): { gpu: number[]; cpu: number[] } {
   const gpu = r.compositeLayers(subset, buffers);
   const cpu = compositeDocument({ ...doc, layers: subset }, buffers).toStraightRgba8();
   return { gpu: Array.from(gpu), cpu: Array.from(cpu) };
-}
-
-/** Error name/code from the GPU and the CPU reference for a document with a group. */
-export function unsupportedErrors(): { gpu: string; cpu: string } {
-  const doc = documentOf(1, 1, [pixelLayer('bottom'), groupLayer('group')]);
-  const buffers = buffersOf({ 'bottom-pixels': rgbaPixels([RED]) });
-  const describe = (run: () => unknown): string => {
-    try {
-      run();
-      return 'no error';
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      return error instanceof Error ? `${error.name}:${code ?? ''}` : String(error);
-    }
-  };
-  const r = renderer();
-  r.setDocument(doc, buffers);
-  return {
-    gpu: describe(() => r.readComposite()),
-    cpu: describe(() => compositeDocument(doc, buffers)),
-  };
 }
 
 export interface DrawCountTrace {
