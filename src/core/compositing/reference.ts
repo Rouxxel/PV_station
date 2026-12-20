@@ -1,10 +1,44 @@
-// CPU reference compositor: exact Float64 maths for the layer-onto-backdrop
-// formula of the architecture's "Compositing maths" section. It is the oracle
-// the GPU compositor and merge/flatten are tested against, so clarity wins
-// over speed.
+// CPU reference compositor: exact Float64 maths for the compositing model in
+// `documentation/architecture/ARCHITECTURE.md` §3. It is the oracle the GPU
+// compositor and merge/flatten are tested against, so clarity wins over speed.
 //
-// Phase 1 scope: flat stacks of pixel and adjustment layers. Groups and clipping
-// throw `NotYetSupportedError` until their dedicated issues extend this file.
+// Architecture reading implemented here:
+// - Pixel layers use `co_p = cs·as·(1 − ab) + cb_p·(1 − as) + as·ab·B(cb, cs)`
+//   and `ao = as + ab·(1 − as)`, with `as` scaled by opacity and mask.
+// - Adjustment layers evaluate `ca = f(cb)` on the straight backdrop colour and
+//   interpolate towards `ab·B(cb, ca)` by opacity·mask; alpha is unchanged.
+// - An isolated group (every group blend mode except Pass Through) composites
+//   its children onto a transparent buffer, then participates as one layer.
+//   Adjustments inside it therefore see only the group's own children.
+// - A Pass Through group keeps `before`, composites its children directly onto
+//   the backdrop (`after`), then uses `lerp(before, after, opacity·mask)` on
+//   the premultiplied channels. At opacity 1 with no enabled mask this is the
+//   identical operation sequence as the same stack ungrouped. In particular,
+//   adjustments inside Pass Through groups can see content below the group.
+// - A clipping chain is a base plus its consecutive clipped siblings. The base
+//   is first composited onto transparent with Normal blend, opacity 1 and its
+//   own mask. Clipped pixel layers then use the alpha-preserving source-atop
+//   formula `co_p = cb_p·(1 − as) + as·ab·B(cb, cs)`, `ao = ab`; clipped
+//   adjustments use the ordinary alpha-preserving adjustment rule inside that
+//   buffer. The chain participates through the base's blend mode and opacity.
+//   A hidden base hides the whole chain.
+//
+// Readings where the architecture is silent or has a necessary consequence:
+// - `locked` is an editing constraint only and has no compositing effect.
+// - Groups may be clipping bases but cannot themselves be clipped. Compositing
+//   any group base onto transparent necessarily isolates its content for the
+//   clipping chain. Since Pass Through has no blend function of its own, a
+//   Pass Through group used as a clipping base participates in the final step
+//   with Normal; this is the Photoshop-style reading of a clipping base whose
+//   own mode is purely organisational.
+// - The document model does not forbid an adjustment layer as a clipping base,
+//   but such a base contributes no alpha footprint to the transparent clipping
+//   buffer. The literal consequence of the architecture's step 1 is that the
+//   whole chain is transparent.
+// - Hidden clipped members are skipped without breaking the chain. A visible
+//   clipped layer encountered without a preceding unclipped sibling is invalid
+//   input (see `validateInvariants`) and raises `RangeError` rather than being
+//   composited as if it were unclipped.
 
 import { applyExposure, applyHsl, applyLevels, type Rgb } from '../adjustments/reference';
 import { buildCurveLut } from '../adjustments/curves';
@@ -12,8 +46,10 @@ import { BLEND_FUNCTIONS } from '../blend/blendModes';
 import type {
   AdjustmentLayer,
   AdjustmentParams,
+  BlendMode,
   BufferId,
   Document,
+  GroupLayer,
   Layer,
   PixelLayer,
   Rect,
@@ -65,8 +101,8 @@ export function compositeDocument(
 }
 
 /**
- * Composite an arbitrary flat layer list (index 0 = bottom) onto a transparent
- * backdrop of `canvas` size.
+ * Composite an arbitrary layer list (index 0 = bottom) onto a transparent
+ * backdrop of `canvas` size. Group children are composited recursively.
  */
 export function compositeLayers(
   layers: readonly Layer[],
@@ -79,18 +115,212 @@ export function compositeLayers(
   assertRect(rect, canvas);
 
   const out = new Float64Array(rect.width * rect.height * 4);
-  for (const layer of layers) {
-    // Hidden layers are skipped (a hidden clipping base hides its whole group).
-    if (!layer.visible) continue;
-    if (layer.kind === 'group') throw new NotYetSupportedError('GROUP', layer.id);
-    if (layer.clipped) throw new NotYetSupportedError('CLIPPING', layer.id);
-    if (layer.kind === 'adjustment') {
-      compositeAdjustmentLayer(out, rect, layer, buffers, canvas);
-      continue;
+  compositeStack(layers, out, rect, buffers, canvas);
+  return makeResult(rect.width, rect.height, out);
+}
+
+/**
+ * Composite a sibling list onto `out`, bottom to top. Clipped layers are consumed
+ * together with their nearest unclipped sibling below; a clipped layer encountered
+ * here therefore has no valid base.
+ */
+function compositeStack(
+  layers: readonly Layer[],
+  out: Float64Array,
+  rect: Rect,
+  buffers: PixelBuffers,
+  canvas: CompositeCanvas,
+): void {
+  let index = 0;
+  while (index < layers.length) {
+    const layer = layers[index]!;
+    if (layer.clipped) {
+      // Hidden layers are skipped even in malformed input. A visible one has no
+      // defined clipping surface without an unclipped sibling below it.
+      if (!layer.visible) {
+        index++;
+        continue;
+      }
+      throw new RangeError(`Clipped layer ${layer.id} has no unclipped sibling below it`);
     }
+
+    const clipped: Layer[] = [];
+    let next = index + 1;
+    while (next < layers.length && layers[next]!.clipped) {
+      clipped.push(layers[next]!);
+      next++;
+    }
+
+    if (clipped.length > 0) {
+      // A hidden base hides its whole clipping chain. Visibility of the chain
+      // members themselves is handled while compositing the chain.
+      if (layer.visible) compositeClippingChain(out, rect, layer, clipped, buffers, canvas);
+    } else if (layer.visible) {
+      compositeLayer(out, rect, layer, buffers, canvas);
+    }
+    index = next;
+  }
+}
+
+function compositeLayer(
+  out: Float64Array,
+  rect: Rect,
+  layer: Layer,
+  buffers: PixelBuffers,
+  canvas: CompositeCanvas,
+): void {
+  if (layer.kind === 'group') {
+    compositeGroupLayer(out, rect, layer, buffers, canvas);
+  } else if (layer.kind === 'adjustment') {
+    compositeAdjustmentLayer(out, rect, layer, buffers, canvas);
+  } else {
     compositePixelLayer(out, rect, layer, buffers, canvas);
   }
-  return makeResult(rect.width, rect.height, out);
+}
+
+function compositeGroupLayer(
+  out: Float64Array,
+  rect: Rect,
+  group: GroupLayer,
+  buffers: PixelBuffers,
+  canvas: CompositeCanvas,
+): void {
+  const mask = requireMask(group, buffers, canvas);
+  if (group.blendMode === 'pass-through') {
+    // Architecture §3: keep `before`, composite the children directly onto the
+    // backdrop (`after`), then interpolate all premultiplied channels. Even at
+    // zero opacity the children are composited first so missing/invalid buffers
+    // are diagnosed exactly as they are for flat zero-opacity layers.
+    const before = new Float64Array(out);
+    compositeStack(group.children, out, rect, buffers, canvas);
+    applyPassThroughParticipation(before, out, rect, group.opacity, mask, canvas);
+    return;
+  }
+
+  const isolated = new Float64Array(out.length);
+  compositeStack(group.children, isolated, rect, buffers, canvas);
+  compositePremultipliedSource(out, isolated, rect, group.blendMode, group.opacity, mask, canvas);
+}
+
+/** Apply the Pass Through group participation `lerp(before, after, opacity·mask)`. */
+function applyPassThroughParticipation(
+  before: Float64Array,
+  after: Float64Array,
+  rect: Rect,
+  opacity: number,
+  mask: Uint8ClampedArray | Uint8Array | null,
+  canvas: CompositeCanvas,
+): void {
+  for (let y = rect.y; y < rect.y + rect.height; y++) {
+    for (let x = rect.x; x < rect.x + rect.width; x++) {
+      const k = opacity * maskValueAt(mask, canvas, x, y);
+      if (k === 1) continue;
+      const dst = ((y - rect.y) * rect.width + (x - rect.x)) * 4;
+      for (let c = 0; c < 4; c++) {
+        after[dst + c] =
+          k === 0 ? before[dst + c]! : before[dst + c]! + (after[dst + c]! - before[dst + c]!) * k;
+      }
+    }
+  }
+}
+
+/**
+ * Composite an already-premultiplied same-size source buffer onto `out` as one
+ * layer. This is shared by isolated groups and completed clipping chains.
+ */
+function compositePremultipliedSource(
+  out: Float64Array,
+  source: Float64Array,
+  rect: Rect,
+  blendMode: BlendMode,
+  opacity: number,
+  mask: Uint8ClampedArray | Uint8Array | null,
+  canvas: CompositeCanvas,
+): void {
+  const blend = BLEND_FUNCTIONS[blendMode];
+  for (let y = rect.y; y < rect.y + rect.height; y++) {
+    for (let x = rect.x; x < rect.x + rect.width; x++) {
+      const dst = ((y - rect.y) * rect.width + (x - rect.x)) * 4;
+      const sourceAlpha = source[dst + 3]!;
+      const as = sourceAlpha * opacity * maskValueAt(mask, canvas, x, y);
+      if (as === 0) continue;
+
+      const ab = out[dst + 3]!;
+      for (let c = 0; c < 3; c++) {
+        const cs = sourceAlpha > 0 ? source[dst + c]! / sourceAlpha : 0;
+        const cbP = out[dst + c]!;
+        const cb = ab > 0 ? cbP / ab : 0;
+        out[dst + c] = cs * as * (1 - ab) + cbP * (1 - as) + as * ab * blend(cb, cs);
+      }
+      out[dst + 3] = as + ab * (1 - as);
+    }
+  }
+}
+
+/**
+ * Composite one clipping chain. The base's opacity is deliberately not applied
+ * while building the chain buffer: architecture §3 applies it once, to the
+ * chain as a whole, in the final participation step.
+ */
+function compositeClippingChain(
+  out: Float64Array,
+  rect: Rect,
+  base: Layer,
+  clipped: readonly Layer[],
+  buffers: PixelBuffers,
+  canvas: CompositeCanvas,
+): void {
+  const chain = new Float64Array(out.length);
+  compositeLayer(chain, rect, clippingBaseForShape(base), buffers, canvas);
+
+  for (const layer of clipped) {
+    if (!layer.visible) continue;
+    if (layer.kind === 'pixel') {
+      compositeClippedPixelLayer(chain, rect, layer, buffers, canvas);
+    } else if (layer.kind === 'adjustment') {
+      // Adjustment layers are already alpha-preserving. Applying the ordinary
+      // adjustment rule to the chain buffer scopes them to the base and the
+      // clipped layers below them, with no effect where the base is transparent.
+      compositeAdjustmentLayer(chain, rect, layer, buffers, canvas);
+    } else {
+      throw new RangeError(`Group ${layer.id} cannot be a clipped layer`);
+    }
+  }
+
+  compositePremultipliedSource(
+    out,
+    chain,
+    rect,
+    clippingChainBlendMode(base),
+    base.opacity,
+    null,
+    canvas,
+  );
+}
+
+/**
+ * Step 1 of the architecture's clipping-chain rule: the base is composited
+ * with Normal blend and opacity 1, but with its own mask. For a group base the
+ * internal group structure is preserved; only its participation is forced.
+ */
+function clippingBaseForShape(base: Layer): Layer {
+  if (base.kind === 'pixel') return { ...base, opacity: 1, blendMode: 'normal' };
+  if (base.kind === 'adjustment') return { ...base, opacity: 1, blendMode: 'normal' };
+  const blendMode: GroupLayer['blendMode'] =
+    base.blendMode === 'pass-through' ? 'pass-through' : 'normal';
+  return { ...base, opacity: 1, blendMode };
+}
+
+/**
+ * The final participation mode of a clipping chain. Pass Through is valid only
+ * as a group composition mode and has no `B(cb, cs)` function, so a Pass
+ * Through group base participates as Normal once its chain has been isolated.
+ */
+function clippingChainBlendMode(base: Layer): BlendMode {
+  if (base.kind === 'group') {
+    return base.blendMode === 'pass-through' ? 'normal' : base.blendMode;
+  }
+  return base.blendMode;
 }
 
 function compositePixelLayer(
@@ -104,10 +334,7 @@ function compositePixelLayer(
     throw new RangeError(`Layer ${layer.id} has a fractional offset; only integers are supported`);
   }
   const pixels = requireBuffer(buffers, layer.buffer, layer.width * layer.height * 4, layer.id);
-  const mask =
-    layer.mask && layer.mask.enabled
-      ? requireBuffer(buffers, layer.mask.buffer, canvas.width * canvas.height, layer.id)
-      : null;
+  const mask = requireMask(layer, buffers, canvas);
   const blend = BLEND_FUNCTIONS[layer.blendMode];
   const opacity = layer.opacity;
   if (opacity <= 0) return;
@@ -121,8 +348,7 @@ function compositePixelLayer(
   for (let y = y0; y < y1; y++) {
     for (let x = x0; x < x1; x++) {
       const src = ((y - layer.offsetY) * layer.width + (x - layer.offsetX)) * 4;
-      const maskValue = mask ? mask[y * canvas.width + x]! / 255 : 1;
-      const as = (pixels[src + 3]! / 255) * opacity * maskValue;
+      const as = (pixels[src + 3]! / 255) * opacity * maskValueAt(mask, canvas, x, y);
       if (as === 0) continue;
 
       const dst = ((y - rect.y) * rect.width + (x - rect.x)) * 4;
@@ -134,6 +360,48 @@ function compositePixelLayer(
         out[dst + c] = cs * as * (1 - ab) + cbP * (1 - as) + as * ab * blend(cb, cs);
       }
       out[dst + 3] = as + ab * (1 - as);
+    }
+  }
+}
+
+/** Alpha-preserving source-atop compositing for a clipped pixel layer. */
+function compositeClippedPixelLayer(
+  out: Float64Array,
+  rect: Rect,
+  layer: PixelLayer,
+  buffers: PixelBuffers,
+  canvas: CompositeCanvas,
+): void {
+  if (!Number.isInteger(layer.offsetX) || !Number.isInteger(layer.offsetY)) {
+    throw new RangeError(`Layer ${layer.id} has a fractional offset; only integers are supported`);
+  }
+  const pixels = requireBuffer(buffers, layer.buffer, layer.width * layer.height * 4, layer.id);
+  const mask = requireMask(layer, buffers, canvas);
+  const blend = BLEND_FUNCTIONS[layer.blendMode];
+  const opacity = layer.opacity;
+  if (opacity <= 0) return;
+
+  const x0 = Math.max(rect.x, layer.offsetX);
+  const y0 = Math.max(rect.y, layer.offsetY);
+  const x1 = Math.min(rect.x + rect.width, layer.offsetX + layer.width);
+  const y1 = Math.min(rect.y + rect.height, layer.offsetY + layer.height);
+
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) {
+      const src = ((y - layer.offsetY) * layer.width + (x - layer.offsetX)) * 4;
+      const as = (pixels[src + 3]! / 255) * opacity * maskValueAt(mask, canvas, x, y);
+      if (as === 0) continue;
+
+      const dst = ((y - rect.y) * rect.width + (x - rect.x)) * 4;
+      const ab = out[dst + 3]!;
+      if (ab === 0) continue;
+      for (let c = 0; c < 3; c++) {
+        const cs = pixels[src + c]! / 255;
+        const cbP = out[dst + c]!;
+        const cb = cbP / ab;
+        out[dst + c] = cbP * (1 - as) + as * ab * blend(cb, cs);
+      }
+      // Alpha is unchanged: the base owns the clipping chain's coverage.
     }
   }
 }
@@ -190,10 +458,7 @@ function compositeAdjustmentLayer(
   buffers: PixelBuffers,
   canvas: CompositeCanvas,
 ): void {
-  const mask =
-    layer.mask && layer.mask.enabled
-      ? requireBuffer(buffers, layer.mask.buffer, canvas.width * canvas.height, layer.id)
-      : null;
+  const mask = requireMask(layer, buffers, canvas);
   const opacity = layer.opacity;
   if (opacity <= 0) return;
   const adjust = adjustmentKernel(layer.adjustment);
@@ -201,8 +466,7 @@ function compositeAdjustmentLayer(
 
   for (let y = rect.y; y < rect.y + rect.height; y++) {
     for (let x = rect.x; x < rect.x + rect.width; x++) {
-      const maskValue = mask ? mask[y * canvas.width + x]! / 255 : 1;
-      const k = opacity * maskValue;
+      const k = opacity * maskValueAt(mask, canvas, x, y);
       if (k === 0) continue;
       const dst = ((y - rect.y) * rect.width + (x - rect.x)) * 4;
       const ab = out[dst + 3]!;
@@ -243,6 +507,25 @@ export function toStraightRgba8(premultiplied: Float64Array): Uint8ClampedArray 
     result[i + 3] = alpha;
   }
   return result;
+}
+
+function requireMask(
+  layer: Layer,
+  buffers: PixelBuffers,
+  canvas: CompositeCanvas,
+): Uint8ClampedArray | Uint8Array | null {
+  return layer.mask && layer.mask.enabled
+    ? requireBuffer(buffers, layer.mask.buffer, canvas.width * canvas.height, layer.id)
+    : null;
+}
+
+function maskValueAt(
+  mask: Uint8ClampedArray | Uint8Array | null,
+  canvas: CompositeCanvas,
+  x: number,
+  y: number,
+): number {
+  return mask ? mask[y * canvas.width + x]! / 255 : 1;
 }
 
 function requireBuffer(

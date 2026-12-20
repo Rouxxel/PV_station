@@ -115,12 +115,14 @@ test('compositeLayers matches the CPU reference and accepts extra buffers', asyn
   expect(mismatches(result.gpu, result.cpu, 17, TOLERANCE)).toEqual([]);
 });
 
-test('unsupported layers fail the same way as in the CPU reference', async ({ page }) => {
+test('groups composite on the CPU while the GPU still refuses them', async ({ page }) => {
+  // The CPU oracle supports groups and clipping since M8-01; the GPU compositor
+  // catches up in M8-02, which replaces this test with GPU/CPU parity cases.
   const errors = await page.evaluate(() =>
     (window.__harness?.['composite'] as CompositeHarness).unsupportedErrors(),
   );
-  expect(errors.cpu).toBe('NotYetSupportedError:GROUP');
-  expect(errors.gpu).toBe(errors.cpu);
+  expect(errors.cpu).toBe('no error');
+  expect(errors.gpu).toBe('NotYetSupportedError:GROUP');
 });
 
 test('render() draws only when the document, a buffer or the viewport changed', async ({
