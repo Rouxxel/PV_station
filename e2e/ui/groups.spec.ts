@@ -30,6 +30,8 @@ const LAYERS = [
 ] as const;
 
 test.beforeEach(async ({ page }) => {
+  // Dragging rows back-to-back must not race the rows' short FLIP settling animation.
+  await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto('/');
   await page.evaluate(() => localStorage.clear());
   await page.reload();
