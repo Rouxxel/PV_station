@@ -3,16 +3,21 @@
 // as a project. A failure shows an error dialog that names the file and changes nothing else.
 // Export opens the Export dialog, which runs the export itself.
 
+import { createId, setActiveLayer } from '../../../core/document/ops';
+import { findLayer, insertAt, parentOf, removeLayer } from '../../../core/document/tree';
+import type { Document, LayerId, PixelLayer } from '../../../core/document/types';
 import {
   chooseFileToOpen,
   failureTitle,
   isProjectPath,
   openProject,
+  placeImage,
   readImageFile,
   samePath,
   saveProject,
   saveProjectAs,
   type FileActionFailure,
+  type OpenedImage,
 } from '../../../io/fileActions';
 import {
   activateDocument,
@@ -21,8 +26,17 @@ import {
   newDocumentFromPixels,
   openLoadedDocument,
 } from '../../../state/actions/documents';
+import { commitStructure } from '../../../state/actions/layers';
+import { commitMove, isFloating } from '../../../state/actions/move';
+import {
+  beginTransform,
+  cancelTransform,
+  isTransforming,
+  TRANSFORM_TOOL_ID,
+} from '../../../state/actions/transform';
 import { openDialog } from '../../../state/actions/ui';
-import { getAppStore, type AppState } from '../../../state/store';
+import { getAppStore, type AppState, type AppStore } from '../../../state/store';
+import { activateTool } from '../../../tools/registry';
 import { openConfirm } from '../../dialogs/ConfirmDialog';
 import { EXPORT_DIALOG_ID } from '../../dialogs/ExportDialog';
 import type { MenuEntry } from '../menuModel';
@@ -33,6 +47,142 @@ function showFileError(failure: Pick<FileActionFailure, 'title' | 'reason'>): vo
     message: failure.reason,
     actions: [{ label: 'OK', variant: 'primary' }],
   });
+}
+
+// ---------------------------------------------------------------------------------------------
+// File > Place
+
+interface Placement {
+  documentId: string;
+  /** Document before the provisional insertion: the exact undo state of `Place`. */
+  before: Document;
+  /** Document with the placed layer inserted and active. */
+  after: Document;
+  layer: PixelLayer;
+  pixels: Uint8ClampedArray;
+  recorded: boolean;
+}
+
+/** Where a placed layer goes: directly above the active layer, else at the top of the root. */
+function slotAbove(doc: Document, id: LayerId | null): { parentId: LayerId | null; index: number } {
+  if (id !== null) {
+    const parent = parentOf(doc.layers, id);
+    if (parent !== undefined) {
+      const siblings = parent === null ? doc.layers : parent.children;
+      return {
+        parentId: parent?.id ?? null,
+        index: siblings.findIndex((layer) => layer.id === id) + 1,
+      };
+    }
+  }
+  return { parentId: null, index: doc.layers.length };
+}
+
+/**
+ * Inserts the decoded image provisionally (no history yet): centred at native size, directly
+ * above the active layer. Centring uses integer layer offsets because the compositor requires
+ * them; half-pixel cases bias towards the top-left.
+ */
+function insertPlacedLayer(image: OpenedImage, store: AppStore): Placement | null {
+  const state = store.getState();
+  const documentId = state.activeDocumentId;
+  const entry = documentId === null ? undefined : state.documents[documentId];
+  if (!entry || documentId === null) return null;
+  const before = entry.doc;
+  const layer: PixelLayer = {
+    id: createId(),
+    kind: 'pixel',
+    name: image.name,
+    visible: true,
+    locked: false,
+    opacity: 1,
+    mask: null,
+    clipped: false,
+    blendMode: 'normal',
+    buffer: createId(),
+    width: image.width,
+    height: image.height,
+    offsetX: Math.floor((before.width - image.width) / 2),
+    offsetY: Math.floor((before.height - image.height) / 2),
+  };
+  const { parentId, index } = slotAbove(before, before.activeLayerId);
+  const after = setActiveLayer(insertAt(before, layer, parentId, index), layer.id);
+  const bufferStore = new Map(state.bufferStore);
+  bufferStore.set(layer.buffer, image.pixels);
+  store.setState({
+    bufferStore,
+    documents: { ...state.documents, [documentId]: { ...entry, doc: after } },
+  });
+  return { documentId, before, after, layer, pixels: image.pixels, recorded: false };
+}
+
+/**
+ * Records the provisional insertion as `Place`. When the transform changed the pixels this step
+ * is immediately followed by `Free Transform`: undoing a transformed placement first restores the
+ * identity placement, and undoing once more removes the layer. An identity placement needs only
+ * this one step.
+ */
+function commitPlacement(placement: Placement, store: AppStore): boolean {
+  if (placement.recorded) return true;
+  if (store.getState().activeDocumentId !== placement.documentId) return false;
+  placement.recorded = commitStructure(store, 'Place', placement.before, placement.after, {
+    added: new Map([[placement.layer.buffer, placement.pixels]]),
+  });
+  return placement.recorded;
+}
+
+/** Removes an uncommitted placement, restoring the exact pre-place document when nothing else changed. */
+function discardPlacement(placement: Placement, store: AppStore): void {
+  const state = store.getState();
+  const entry = state.documents[placement.documentId];
+  let documents = state.documents;
+  if (entry && findLayer(entry.doc.layers, placement.layer.id)) {
+    const doc =
+      entry.doc === placement.after ? placement.before : removeLayer(entry.doc, placement.layer.id);
+    documents = { ...state.documents, [placement.documentId]: { ...entry, doc } };
+  }
+  const bufferStore = new Map(state.bufferStore);
+  bufferStore.delete(placement.layer.buffer);
+  store.setState({ documents, bufferStore });
+}
+
+/**
+ * File > Place: embeds the picked image as a pixel layer and opens Free Transform on it. The
+ * insertion stays provisional while the session is open. Enter records `Place` (then
+ * `Free Transform` when the box changed); Escape removes the layer like Photoshop, leaving no
+ * history step. A Move float is committed and an older transform is cancelled before picking.
+ */
+export async function placeFile(): Promise<void> {
+  const store = getAppStore();
+  if (store.getState().activeDocumentId === null) return;
+  if (isTransforming()) cancelTransform();
+  if (isFloating()) await commitMove();
+
+  const result = await placeImage();
+  if (result.status === 'cancelled') return;
+  if (result.status === 'failed') {
+    showFileError(result);
+    return;
+  }
+
+  const placement = insertPlacedLayer(result.image, store);
+  if (!placement) return;
+  const previous = store.getState().activeToolId;
+  const back = previous === TRANSFORM_TOOL_ID ? 'move' : previous;
+  const started = beginTransform(store, {
+    commitIdentity: true,
+    beforeCommit: () => commitPlacement(placement, store),
+    onEnd: (reason) => {
+      if (reason === 'cancel') discardPlacement(placement, store);
+      if (store.getState().activeToolId === TRANSFORM_TOOL_ID) activateTool(back, store);
+    },
+  });
+  if (!started) {
+    // A fully transparent image has nothing the transform session can lift; the layer still places.
+    commitPlacement(placement, store);
+    return;
+  }
+  activateTool(TRANSFORM_TOOL_ID, store);
 }
 
 /**
@@ -140,6 +290,14 @@ export const items: readonly MenuEntry[] = [
     label: 'Open…',
     shortcut: { keys: 'Ctrl+O', context: 'global' },
     run: () => void openFile(),
+  },
+  {
+    id: 'file.place',
+    menu: 'File',
+    order: 30,
+    label: 'Place…',
+    enabled: hasDocument,
+    run: () => void placeFile(),
   },
   { type: 'separator', id: 'file.save-separator', menu: 'File', order: 290 },
   {
