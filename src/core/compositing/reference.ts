@@ -3,16 +3,25 @@
 // the GPU compositor and merge/flatten are tested against, so clarity wins
 // over speed.
 //
-// Phase 1 scope: flat stacks of pixel layers. Groups, clipping and adjustment
-// layers throw `NotYetSupportedError` until their dedicated issues extend this
-// file.
+// Phase 1 scope: flat stacks of pixel and adjustment layers. Groups and clipping
+// throw `NotYetSupportedError` until their dedicated issues extend this file.
 
+import { applyExposure, applyHsl, applyLevels, type Rgb } from '../adjustments/reference';
+import { buildCurveLut } from '../adjustments/curves';
 import { BLEND_FUNCTIONS } from '../blend/blendModes';
-import type { BufferId, Document, Layer, PixelLayer, Rect } from '../document/types';
+import type {
+  AdjustmentLayer,
+  AdjustmentParams,
+  BufferId,
+  Document,
+  Layer,
+  PixelLayer,
+  Rect,
+} from '../document/types';
 
 export type PixelBuffers = ReadonlyMap<BufferId, Uint8ClampedArray | Uint8Array>;
 
-export type NotYetSupportedCode = 'GROUP' | 'CLIPPING' | 'ADJUSTMENT';
+export type NotYetSupportedCode = 'GROUP' | 'CLIPPING';
 
 export class NotYetSupportedError extends Error {
   readonly code: NotYetSupportedCode;
@@ -74,8 +83,11 @@ export function compositeLayers(
     // Hidden layers are skipped (a hidden clipping base hides its whole group).
     if (!layer.visible) continue;
     if (layer.kind === 'group') throw new NotYetSupportedError('GROUP', layer.id);
-    if (layer.kind === 'adjustment') throw new NotYetSupportedError('ADJUSTMENT', layer.id);
     if (layer.clipped) throw new NotYetSupportedError('CLIPPING', layer.id);
+    if (layer.kind === 'adjustment') {
+      compositeAdjustmentLayer(out, rect, layer, buffers, canvas);
+      continue;
+    }
     compositePixelLayer(out, rect, layer, buffers, canvas);
   }
   return makeResult(rect.width, rect.height, out);
@@ -122,6 +134,88 @@ function compositePixelLayer(
         out[dst + c] = cs * as * (1 - ab) + cbP * (1 - as) + as * ab * blend(cb, cs);
       }
       out[dst + 3] = as + ab * (1 - as);
+    }
+  }
+}
+
+type AdjustmentKernel = (r: number, g: number, b: number) => Rgb;
+
+/**
+ * Per-pixel adjustment function in straight 0..255 space. Curves is hoisted through the same
+ * byte LUTs the GPU uploads; unlike `adjustBlock`, nothing is byte-rounded before or after the
+ * adjustment because compositing stays in float until `toStraightRgba8`.
+ */
+function adjustmentKernel(adjustment: AdjustmentParams): AdjustmentKernel {
+  switch (adjustment.type) {
+    case 'hsl': {
+      const params = adjustment.params;
+      return (r, g, b) => applyHsl(r, g, b, params);
+    }
+    case 'curves': {
+      const luts = {
+        rgb: buildCurveLut(adjustment.params.rgb),
+        r: buildCurveLut(adjustment.params.r),
+        g: buildCurveLut(adjustment.params.g),
+        b: buildCurveLut(adjustment.params.b),
+      };
+      const lookup = (lut: Uint8Array, value: number): number =>
+        lut[Math.min(255, Math.max(0, Math.round(value)))]!;
+      return (r, g, b) => [
+        lookup(luts.r, lookup(luts.rgb, r)),
+        lookup(luts.g, lookup(luts.rgb, g)),
+        lookup(luts.b, lookup(luts.rgb, b)),
+      ];
+    }
+    case 'levels': {
+      const params = adjustment.params;
+      return (r, g, b) => applyLevels(r, g, b, params);
+    }
+    case 'exposure': {
+      const params = adjustment.params;
+      return (r, g, b) => applyExposure(r, g, b, params);
+    }
+  }
+}
+
+/**
+ * Architecture §3 adjustment step: `ca = f(cb)` on the un-premultiplied backdrop, then
+ * `co_p = lerp(cb_p, ab · B(cb, ca), opacity · mask)` with alpha unchanged. In particular a
+ * non-normal blend mode blends the adjusted image against the unadjusted backdrop instead of
+ * compositing it like a pixel layer (the Photoshop reading of an adjustment layer's mode).
+ */
+function compositeAdjustmentLayer(
+  out: Float64Array,
+  rect: Rect,
+  layer: AdjustmentLayer,
+  buffers: PixelBuffers,
+  canvas: CompositeCanvas,
+): void {
+  const mask =
+    layer.mask && layer.mask.enabled
+      ? requireBuffer(buffers, layer.mask.buffer, canvas.width * canvas.height, layer.id)
+      : null;
+  const opacity = layer.opacity;
+  if (opacity <= 0) return;
+  const adjust = adjustmentKernel(layer.adjustment);
+  const blend = BLEND_FUNCTIONS[layer.blendMode];
+
+  for (let y = rect.y; y < rect.y + rect.height; y++) {
+    for (let x = rect.x; x < rect.x + rect.width; x++) {
+      const maskValue = mask ? mask[y * canvas.width + x]! / 255 : 1;
+      const k = opacity * maskValue;
+      if (k === 0) continue;
+      const dst = ((y - rect.y) * rect.width + (x - rect.x)) * 4;
+      const ab = out[dst + 3]!;
+      if (ab <= 0) continue;
+
+      const cb: Rgb = [out[dst]! / ab, out[dst + 1]! / ab, out[dst + 2]! / ab];
+      const adjusted = adjust(cb[0] * 255, cb[1] * 255, cb[2] * 255);
+      for (let c = 0; c < 3; c++) {
+        const ca = adjusted[c]! / 255;
+        const adjustedPremultiplied = ab * blend(cb[c]!, ca);
+        out[dst + c] = out[dst + c]! * (1 - k) + adjustedPremultiplied * k;
+      }
+      // Alpha is unchanged by adjustment layers.
     }
   }
 }
