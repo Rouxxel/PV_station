@@ -34,8 +34,9 @@
 // lifted pixels). The buffer's own texture is never written; null ends the preview. While a
 // preview is set the overlay passes see no selection (the transform box replaces the ants).
 
-import type { Dab } from '../core/brush/dabs.ts';
+import { clipRect, unionRect, type Dab } from '../core/brush/dabs.ts';
 import type { BufferId, Document, Layer, PixelLayer, Rect } from '../core/document/types.ts';
+import { flatten } from '../core/document/tree.ts';
 import { fillGrey, type FillBlock } from '../core/fill/fillReference.ts';
 import { isGradientFill, type BlockFill } from '../core/fill/gradient.ts';
 import type { ResampleMethod } from '../core/geometry/resample.ts';
@@ -111,6 +112,8 @@ export interface RendererStats {
   cacheHits: number;
   /** Document composites that recomposited from the bottom (with caching on). */
   cacheMisses: number;
+  /** Dirty stroke regions recomputed and patched into the retained document composite. */
+  patchCount: number;
 }
 
 export interface RendererOptions {
@@ -197,6 +200,7 @@ export class Renderer {
     frameCount: 0,
     cacheHits: 0,
     cacheMisses: 0,
+    patchCount: 0,
   };
 
   private readonly passes: readonly OverlayPass[];
@@ -213,6 +217,8 @@ export class Renderer {
   private frameDirty = true;
   /** The stroke session in progress: its buffer and the CPU array the target came from. */
   private stroke: { bufferId: BufferId; source: BufferPixels | undefined } | null = null;
+  /** Document-space pixels of the retained composite that newer stroke dabs have invalidated. */
+  private strokeCompositeDirty: Rect | null = null;
   /** Mask shown alone instead of the composite (mask view), or null. */
   private maskView: BufferId | null = null;
   /** The Quick Mask buffer, or null outside Quick Mask. */
@@ -277,8 +283,20 @@ export class Renderer {
     const changed = this.syncBuffers(doc, buffers);
     this.sources = buffers;
     if (doc !== this.doc || changed) {
+      const previous = this.doc;
       this.doc = doc;
-      this.invalidateComposite();
+      // Document updates are immutable, so an unchanged layer array means selection/state metadata
+      // changed but the composite input did not. Keep the expensive texture in that case; overlay
+      // passes still need a frame because selection and guides are document metadata.
+      const sameComposite =
+        doc !== null &&
+        previous !== null &&
+        doc.width === previous.width &&
+        doc.height === previous.height &&
+        doc.layers === previous.layers &&
+        doc.colorSpace === previous.colorSpace;
+      if (changed || !sameComposite) this.invalidateComposite();
+      else this.frameDirty = true;
     }
   }
 
@@ -434,12 +452,22 @@ export class Renderer {
   /** Stamps dabs into the open session; the next `render()` shows them. */
   addStrokeDabs(dabs: readonly Dab[]): void {
     const state = this.state;
-    if (!this.stroke || !state || dabs.length === 0) return;
-    state.brush.addDabs(dabs);
+    if (!this.stroke || !state) return;
+    if (dabs.length === 0) {
+      // Brush spacing can advance the stroke without adding pixels on this input sample. Repaint
+      // anyway so every stroke input is acknowledged on the next display frame; the composite is
+      // unchanged and reused, so this is only the final canvas pass.
+      this.frameDirty = true;
+      return;
+    }
+    const added = state.brush.addDabs(dabs);
     this.strokeVersion++;
     // The Quick Mask is not in the composite: only the overlay needs a new frame.
-    if (this.stroke.bufferId === this.quickMask?.id) this.frameDirty = true;
-    else this.invalidateComposite();
+    if (this.stroke.bufferId === this.quickMask?.id) {
+      this.frameDirty = true;
+      return;
+    }
+    this.markStrokeCompositeDirty(added);
   }
 
   /**
@@ -638,19 +666,19 @@ export class Renderer {
 
   private documentComposite(): PooledTexture {
     const state = this.requireState();
+    const doc = this.doc;
+    if (!doc) throw new Error('No document is set');
+    const textures = this.requireBuffers();
+    const stroke = this.stroke;
+    const transform = this.transform;
+    const lookup = (id: string) => {
+      if (stroke?.bufferId === id) return state.brush.previewTexture;
+      if (transform?.bufferId === id) {
+        return this.transformTexture(state, doc) ?? textures.texture(id);
+      }
+      return textures.texture(id);
+    };
     if (!this.composite) {
-      const doc = this.doc;
-      if (!doc) throw new Error('No document is set');
-      const textures = this.requireBuffers();
-      const stroke = this.stroke;
-      const transform = this.transform;
-      const lookup = (id: string) => {
-        if (stroke?.bufferId === id) return state.brush.previewTexture;
-        if (transform?.bufferId === id) {
-          return this.transformTexture(state, doc) ?? textures.texture(id);
-        }
-        return textures.texture(id);
-      };
       const maskView = this.maskView;
       const mask =
         maskView !== null && bufferSpecs(doc.layers, doc).get(maskView)?.kind === 'mask'
@@ -665,8 +693,114 @@ export class Renderer {
           : undefined;
         this.composite = this.runCompositor(state, doc.layers, doc, lookup, cache);
       }
+      return this.composite;
+    }
+
+    // A stroke changes only its conservative dirty rectangle, and every compositing operation in
+    // Phase 1 is pixel-local. Recompute exactly that rectangle through the same layer-stack walk
+    // and copy it into the retained full composite, instead of recompositing every 4K layer on
+    // every pointer frame. Operations outside the rectangle never read or write any other pixel,
+    // so the result is identical to the full recomposite byte for byte.
+    const dirty = this.strokeCompositeDirty;
+    if (dirty) {
+      try {
+        this.patchCompositeRegion(state, doc, lookup, dirty);
+        this.strokeCompositeDirty = null;
+      } catch (error) {
+        // Never keep a composite whose dirty texels are unknown after a failed patch.
+        this.invalidateComposite();
+        throw error;
+      }
     }
     return this.composite;
+  }
+
+  /** Copies one freshly recomputed dirty document rectangle into the retained composite. */
+  private patchCompositeRegion(
+    state: GlState,
+    doc: Document,
+    lookup: (id: string) => PooledTexture | undefined,
+    rect: Rect,
+  ): void {
+    const composite = this.composite;
+    if (!composite) return;
+    const result = this.runCompositor(state, doc.layers, doc, lookup, undefined, rect);
+    this.stats.patchCount++;
+    const { gl } = this.requireContext();
+    try {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, result.framebuffer);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, composite.framebuffer);
+      gl.blitFramebuffer(
+        rect.x,
+        rect.y,
+        rect.x + rect.width,
+        rect.y + rect.height,
+        rect.x,
+        rect.y,
+        rect.x + rect.width,
+        rect.y + rect.height,
+        gl.COLOR_BUFFER_BIT,
+        gl.NEAREST,
+      );
+    } finally {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      state.pool.release(result);
+    }
+  }
+
+  /**
+   * Marks the document-space footprint of newly stamped target pixels. Unknown or unsupported
+   * previews fall back to the always-correct full invalidation; a footprint outside the document
+   * cannot change the canvas and requests no frame.
+   */
+  private markStrokeCompositeDirty(added: Rect | null): void {
+    if (!added) return;
+    if (this.maskView !== null) {
+      this.invalidateComposite();
+      return;
+    }
+    const footprint = this.strokeDocumentFootprint(added);
+    if (!footprint.known) {
+      this.invalidateComposite();
+      return;
+    }
+    if (!footprint.rect) return;
+    if (!this.composite) {
+      this.invalidateComposite();
+      return;
+    }
+    this.strokeCompositeDirty = unionRect(this.strokeCompositeDirty, footprint.rect);
+    this.frameDirty = true;
+  }
+
+  /** Every document-space rect through which the stroke target participates in the layer tree. */
+  private strokeDocumentFootprint(rect: Rect): { known: boolean; rect: Rect | null } {
+    const stroke = this.stroke;
+    const doc = this.doc;
+    if (!stroke || !doc) return { known: false, rect: null };
+    let known = false;
+    let footprint: Rect | null = null;
+    for (const layer of flatten(doc.layers)) {
+      if (layer.kind === 'pixel' && layer.buffer === stroke.bufferId) {
+        if (!Number.isInteger(layer.offsetX) || !Number.isInteger(layer.offsetY)) {
+          return { known: false, rect: null };
+        }
+        known = true;
+        const moved = {
+          x: rect.x + layer.offsetX,
+          y: rect.y + layer.offsetY,
+          width: rect.width,
+          height: rect.height,
+        };
+        footprint = unionRect(footprint, clipRect(moved, doc.width, doc.height));
+      }
+      if (layer.mask?.buffer === stroke.bufferId) {
+        known = true;
+        footprint = unionRect(footprint, clipRect(rect, doc.width, doc.height));
+      }
+    }
+    return { known, rect: footprint };
   }
 
   /**
@@ -813,10 +947,11 @@ export class Renderer {
     canvas: CanvasSize,
     lookup: (id: string) => PooledTexture | undefined,
     cache?: CompositeCacheInput,
+    region?: Rect,
   ): PooledTexture {
     const textures = this.requireBuffers();
     const before = textures.uploads;
-    const result = state.compositor.composite(layers, canvas, lookup, cache);
+    const result = state.compositor.composite(layers, canvas, lookup, cache, region);
     // Lazy re-uploads (after a context restore) happen inside the lookup.
     this.stats.uploadCount += textures.uploads - before;
     this.stats.compositeCount++;
@@ -866,7 +1001,9 @@ export class Renderer {
         else this.stats.cacheMisses++;
       },
     );
-    const brush = new BrushEngine(gl, pool);
+    // The renderer's passes establish their own framebuffer, program, texture and fixed-function
+    // state on every frame, so the hot stroke path does not need to save and restore it twice.
+    const brush = new BrushEngine(gl, pool, { isolateState: false });
     const present = createProgram(gl, PRESENT_VERTEX_SHADER, PRESENT_FRAGMENT_SHADER);
     const quad = gl.createVertexArray();
     this.state = { pool, compositor, brush, present, quad };
@@ -913,6 +1050,7 @@ export class Renderer {
     this.transformTextures = null;
     this.composite = null;
     this.stroke = null;
+    this.strokeCompositeDirty = null;
     this.frameDirty = true;
     if (destroy) {
       // The document and its CPU sources are kept, so a later attach uploads them again.
@@ -957,6 +1095,7 @@ export class Renderer {
   private invalidateComposite(): void {
     if (this.composite && this.state) this.state.pool.release(this.composite);
     this.composite = null;
+    this.strokeCompositeDirty = null;
     this.frameDirty = true;
   }
 }

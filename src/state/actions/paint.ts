@@ -227,7 +227,10 @@ export function strokeTo(points: readonly StrokePoint[]): void {
   const dabs = points.flatMap((point) =>
     stroke.state.addPoint({ x: point.x - offsetX, y: point.y - offsetY, pressure: point.pressure }),
   );
-  if (dabs.length > 0) stroke.renderer.addStrokeDabs(dabs);
+  // Brush spacing means many input samples advance the stroke without emitting a dab. Still hand
+  // those samples to the renderer: presenting on the input cadence keeps pointer latency bounded,
+  // while an unchanged stroke reuses the retained composite and costs only the final canvas pass.
+  stroke.renderer.addStrokeDabs(dabs);
 }
 
 /** `pixels` (a `rect`-sized block) pasted into a copy of `buffer`. */

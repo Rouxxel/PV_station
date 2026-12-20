@@ -14,9 +14,12 @@
 // so a stroke matches the CPU reference within 1-2/255; without them it falls back to R8 and
 // every overlapping dab re-quantises the mask to 8 bits.
 //
-// GL state: every public method restores the bindings and the fixed-function state it touches
-// (framebuffers, viewport, program, texture units 0-2, VAO, array buffer, blend, scissor, clear
-// colour), so the engine can run between renderer passes.
+// GL state: by default every public method restores the bindings and the fixed-function state it
+// touches (framebuffers, viewport, program, texture units 0-2, VAO, array buffer, blend, scissor,
+// clear colour), so the engine can run between arbitrary GL passes. The renderer opts out of that
+// per-operation isolation because its compositor and present passes already establish every piece
+// of state they use; saving/restoring dozens of immutable values on every dab batch costs several
+// milliseconds at 4K.
 
 import {
   clipRect,
@@ -38,6 +41,11 @@ import {
 } from './shaders/brush.glsl.ts';
 
 export type StrokeParams = StrokeApplyParams;
+
+export interface BrushEngineOptions {
+  /** True (the default) restores external GL state around every operation. */
+  isolateState?: boolean;
+}
 
 export interface StrokeResult {
   /** Target with the stroke applied; owned by the caller (release it to the pool). */
@@ -77,11 +85,14 @@ export class BrushEngine {
   private readonly dabBuffer: WebGLBuffer;
   private mask: MaskTexture | null = null;
   private stroke: ActiveStroke | null = null;
+  private readonly isolateState: boolean;
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
     private readonly pool: TexturePool,
+    options: BrushEngineOptions = {},
   ) {
+    this.isolateState = options.isolateState !== false;
     this.dabProgram = createProgram(gl, DAB_VERTEX_SHADER, DAB_FRAGMENT_SHADER);
     this.applyProgram = createProgram(gl, FULLSCREEN_VERTEX_SHADER, APPLY_FRAGMENT_SHADER);
     this.dabBuffer = gl.createBuffer();
@@ -143,13 +154,13 @@ export class BrushEngine {
     this.stroke = { target, result, params: { ...params }, clip, dirty: null, stale: null };
   }
 
-  /** Stamps dabs into the stroke mask; the result texture follows on the next preview/end. */
-  addDabs(dabs: readonly Dab[]): void {
+  /** Stamps dabs into the stroke mask; returns the target-space rect they touched. */
+  addDabs(dabs: readonly Dab[]): Rect | null {
     const stroke = this.requireStroke();
     const { gl } = this;
     const { width, height } = stroke.target;
     const visible = dabs.filter((dab) => clipRect(dabRect(dab), width, height) !== null);
-    if (visible.length === 0) return;
+    if (visible.length === 0) return null;
 
     const data = new Float32Array(visible.length * FLOATS_PER_DAB);
     let added: Rect | null = null;
@@ -159,7 +170,7 @@ export class BrushEngine {
     });
 
     const mask = this.maskFor(width, height);
-    withSavedState(gl, () => {
+    this.runDabPass(() => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, mask.framebuffer);
       gl.viewport(0, 0, width, height);
       gl.disable(gl.SCISSOR_TEST);
@@ -177,6 +188,7 @@ export class BrushEngine {
     });
     stroke.dirty = unionRect(stroke.dirty, added);
     stroke.stale = unionRect(stroke.stale, added);
+    return added;
   }
 
   /** The target with the stroke so far applied (owned by the engine until `endStroke`). */
@@ -228,7 +240,7 @@ export class BrushEngine {
         ? APPLY_MODE.eraseColor
         : APPLY_MODE.paintColor;
 
-    withSavedState(gl, () => {
+    this.runApplyPass(() => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, stroke.result.framebuffer);
       gl.viewport(0, 0, stroke.target.width, stroke.target.height);
       gl.enable(gl.SCISSOR_TEST);
@@ -259,6 +271,18 @@ export class BrushEngine {
       drawFullscreenTriangle(gl);
     });
     stroke.stale = null;
+  }
+
+  /** Runs a dab pass with external-state isolation unless this engine is renderer-owned. */
+  private runDabPass(draw: () => void): void {
+    if (this.isolateState) withSavedState(this.gl, draw);
+    else draw();
+  }
+
+  /** Runs an apply pass with external-state isolation unless this engine is renderer-owned. */
+  private runApplyPass(draw: () => void): void {
+    if (this.isolateState) withSavedState(this.gl, draw);
+    else draw();
   }
 
   private requireStroke(): ActiveStroke {
