@@ -285,6 +285,15 @@ function LockIcon() {
   );
 }
 
+/** Group collapse glyph: right while collapsed, down while expanded. */
+function ChevronIcon({ collapsed }: { collapsed: boolean }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path d={collapsed ? 'M6 4l4 4-4 4' : 'M4 6l4 4 4-4'} />
+    </svg>
+  );
+}
+
 export interface LayerRowProps {
   layer: Layer;
   depth: number;
@@ -293,12 +302,15 @@ export interface LayerRowProps {
   editing: boolean;
   /** Part of the rows being dragged (1px accent outline, AESTHETICS §7.2). */
   dragging?: boolean;
+  /** A drag is poised to drop inside this group. */
+  dropInside?: boolean;
   docWidth: number;
   docHeight: number;
   buffers: BufferStore;
   onSelect(event: MouseEvent, layer: Layer): void;
   onToggleVisible(layer: Layer): void;
   onToggleLocked(layer: Layer): void;
+  onToggleCollapse(layer: Layer): void;
   onStartRename(layer: Layer): void;
   /** `name` is null when the edit was cancelled. Returns false to keep editing (rejected). */
   onFinishRename(layer: Layer, name: string | null): boolean;
@@ -364,6 +376,7 @@ export function LayerRow(props: LayerRowProps) {
       data-locked={layer.locked ? '' : undefined}
       data-kind={layer.kind}
       data-dragging={props.dragging ? '' : undefined}
+      data-drop-inside={props.dropInside ? '' : undefined}
       onMouseDown={(event) => {
         if (event.button !== 0 || editing) return;
         props.onSelect(event, layer);
@@ -380,7 +393,26 @@ export function LayerRow(props: LayerRowProps) {
       >
         {layer.visible ? <EyeIcon /> : null}
       </button>
-      <span className="layer-row__indent" style={{ width: depth * 12 }} aria-hidden="true" />
+      <span
+        className="layer-row__indent"
+        style={{ width: depth * 12 + (layer.kind === 'group' ? 12 : 0) }}
+      >
+        {layer.kind === 'group' ? (
+          <span className="layer-row__chevron-slot">
+            <button
+              type="button"
+              className="layer-row__chevron"
+              tabIndex={-1}
+              aria-label={layer.collapsed ? 'Expand group' : 'Collapse group'}
+              aria-expanded={!layer.collapsed}
+              onMouseDown={(event) => event.stopPropagation()}
+              onClick={() => props.onToggleCollapse(layer)}
+            >
+              <ChevronIcon collapsed={layer.collapsed} />
+            </button>
+          </span>
+        ) : null}
+      </span>
       <span
         className="layer-row__visual"
         data-part="layer"

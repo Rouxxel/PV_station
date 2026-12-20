@@ -37,6 +37,7 @@ import {
   type LayerNotice,
 } from '../../state/actions/layers';
 import { ADJUSTMENT_LAYER_NAMES, addAdjustmentLayer } from '../../state/actions/adjustments';
+import { setGroupCollapsed } from '../../state/actions/groups';
 import { isMacPlatform } from '../shortcuts';
 import { getAppStore, useAppStore, type AppState } from '../../state/store';
 import { useTooltip } from '../toolbar/tooltip';
@@ -606,7 +607,10 @@ export function LayersPanel() {
     setDrag(next);
   };
 
-  /** Drop target under the pointer: the row hit and which half of it. */
+  /**
+   * Drop target under the pointer. Pixel rows split in half; on a group row the central band
+   * means "inside the group", while the outer quarters remain ordinary above/below insertions.
+   */
   const dropTarget = (clientY: number, ids: readonly LayerId[]): DragState['target'] => {
     const list = listRef.current;
     const current = getAppStore().getState();
@@ -621,7 +625,12 @@ export function LayersPanel() {
     let position: DropPosition;
     if (element) {
       const rect = element.getBoundingClientRect();
-      position = clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+      const ratio = (clientY - rect.top) / rect.height;
+      if (element.dataset.kind === 'group') {
+        position = ratio < 0.25 ? 'above' : ratio > 0.75 ? 'below' : 'inside';
+      } else {
+        position = ratio < 0.5 ? 'above' : 'below';
+      }
     } else if (clientY < elements[0]!.getBoundingClientRect().top) {
       element = elements[0]!;
       position = 'above';
@@ -704,7 +713,11 @@ export function LayersPanel() {
       else if (event.clientY > rect.bottom - AUTOSCROLL_EDGE) list.scrollTop += 4;
     }
     const target = dropTarget(event.clientY, state.ids);
-    updateDrag({ ...state, target, lineTop: target ? lineOffset(target) : 0 });
+    updateDrag({
+      ...state,
+      target,
+      lineTop: target && target.position !== 'inside' ? lineOffset(target) : 0,
+    });
   };
 
   const onListPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -785,6 +798,7 @@ export function LayersPanel() {
               selected={doc.selectedLayerIds.includes(layer.id)}
               editing={layer.id === editingId}
               dragging={drag?.ids.includes(layer.id) ?? false}
+              dropInside={drag?.target?.position === 'inside' && drag.target.id === layer.id}
               docWidth={doc.width}
               docHeight={doc.height}
               buffers={buffers}
@@ -795,11 +809,14 @@ export function LayersPanel() {
               onToggleLocked={(target) => {
                 setLocked(target.id, !target.locked);
               }}
+              onToggleCollapse={(target) => {
+                if (target.kind === 'group') setGroupCollapsed(target.id, !target.collapsed);
+              }}
               onStartRename={(target) => setEditingId(target.id)}
               onFinishRename={finishRename}
             />
           ))}
-          {drag?.target ? (
+          {drag?.target && drag.target.position !== 'inside' ? (
             <div
               className="layers-panel__insert"
               aria-hidden="true"

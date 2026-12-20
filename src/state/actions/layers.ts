@@ -222,7 +222,7 @@ export type MergeNotice =
   | 'GROUPS, CLIPPING AND ADJUSTMENTS CANNOT BE MERGED YET';
 
 /** Why a layer edit (merges included) was refused, for brief panel feedback (`LAYER LOCKED`). */
-export type LayerNotice = MergeNotice | 'CANNOT DELETE THE LAST LAYER';
+export type LayerNotice = MergeNotice | 'CANNOT DELETE THE LAST LAYER' | 'GROUP NESTING LIMIT';
 
 const noticeListeners = new Set<(notice: LayerNotice) => void>();
 
@@ -506,13 +506,14 @@ function isWithin(layers: readonly Layer[], id: LayerId, ancestorId: LayerId): b
   return false;
 }
 
-export type DropPosition = 'above' | 'below';
+export type DropPosition = 'above' | 'below' | 'inside';
 
 /**
  * Drag & drop: moves the selected layers (keeping their order) directly above or below
- * `targetId`, among the target's siblings (undo label `Move Layers`). A group target places the
- * layers next to the group, not inside it. Returns false when nothing moved, the target is one
- * of the moved layers (or inside one), or a moved layer is locked.
+ * `targetId`, among the target's siblings, or — with `inside` on a group target — at the top of
+ * that group (undo label `Move Layers`). Returns false when nothing moved, the target is one of
+ * the moved layers (or inside one), or a moved layer is locked. Moves that would nest a group
+ * deeper than the maximum are refused with the standard panel notice.
  */
 export function reorderLayer(
   targetId: LayerId,
@@ -522,23 +523,29 @@ export function reorderLayer(
   const active = activeDoc(store);
   if (!active) return false;
   const doc = active[1];
-  if (!findLayer(doc.layers, targetId)) throw new Error(`Layer not found: ${targetId}`);
+  const targetLayer = findLayer(doc.layers, targetId);
+  if (!targetLayer) throw new Error(`Layer not found: ${targetId}`);
   const moving = movableSelection(doc);
   if (!moving || moving.length === 0) return false;
   if (moving.some((layer) => isWithin(doc.layers, targetId, layer.id))) return false;
-  const parentId = parentOf(doc.layers, targetId)?.id ?? null;
-  // Above: insert top -> bottom, each directly above the target; below: bottom -> top, each
-  // directly below it. Either way the moved layers keep their relative order.
+  if (position === 'inside' && targetLayer.kind !== 'group') return false;
+  const parentId = position === 'inside' ? targetId : (parentOf(doc.layers, targetId)?.id ?? null);
+  // Above: insert top -> bottom, each directly above the target; below or inside: bottom -> top.
+  // Either way the moved layers keep their relative order, ending at the group's top for inside.
   const sequence = position === 'above' ? [...moving].reverse() : moving;
   let next = doc;
   try {
     for (const layer of sequence) {
       const remaining = siblingsOf(next, parentId).filter((sibling) => sibling.id !== layer.id);
       const target = remaining.findIndex((sibling) => sibling.id === targetId);
-      next = moveLayer(next, layer.id, parentId, position === 'above' ? target + 1 : target);
+      const index =
+        position === 'inside' ? remaining.length : position === 'above' ? target + 1 : target;
+      next = moveLayer(next, layer.id, parentId, index);
     }
   } catch (error) {
-    if (error instanceof TreeError) return false;
+    if (error instanceof TreeError) {
+      return error.code === 'DEPTH_EXCEEDED' ? refuse('GROUP NESTING LIMIT') : false;
+    }
     throw error;
   }
   return commitMove(store, doc, next);

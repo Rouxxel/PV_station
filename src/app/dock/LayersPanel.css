@@ -79,6 +79,7 @@
 }
 
 .layer-row__eye,
+.layer-row__chevron,
 .layer-row__lock {
   display: flex;
   flex: 0 0 20px;
@@ -99,12 +100,14 @@
 }
 
 .layer-row__eye:hover,
+.layer-row__chevron:hover,
 .layer-row__lock:hover {
   border-color: var(--hairline-strong);
   color: var(--text-1);
 }
 
 .layer-row__eye:active,
+.layer-row__chevron:active,
 .layer-row__lock:active {
   background: var(--surface-recessed);
 }
@@ -123,8 +126,27 @@
   color: var(--text-2);
 }
 
+/* One 12px step per nesting level. A group's chevron occupies the final step of its own
+   indentation, so a child thumbnail aligns exactly with its expanded parent's thumbnail. */
 .layer-row__indent {
+  display: flex;
   flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+/* The 20px pointer target overlaps the spare row padding while the layout slot stays 12px. */
+.layer-row__chevron-slot {
+  position: relative;
+  flex: 0 0 12px;
+  width: 12px;
+  height: 20px;
+}
+
+.layer-row__chevron {
+  position: absolute;
+  top: 0;
+  left: -4px;
 }
 
 .layer-row__visual {
@@ -242,6 +264,13 @@
 
 .layers-panel__list[data-dragging] .layer-row:hover {
   box-shadow: none;
+}
+
+/* Dropping onto a group's centre highlights the whole row; edge drops still use the line. */
+.layer-row[data-drop-inside] {
+  background: var(--surface-recessed);
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: calc(-1 * var(--line));
 }
 
 /* Drop target: a 2px orange insertion line centred on the seam. */
