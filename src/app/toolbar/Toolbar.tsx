@@ -35,6 +35,8 @@ const ICONS: Record<string, ReactNode> = {
   gradient: <path d="M2.5 3.5H13.5V12.5H2.5ZM6 3.5V12.5M9 3.5V12.5M11 3.5V12.5" />,
   // A tipped bucket (a diamond with its paint level and handle) and a drip.
   'paint-bucket': <path d="M7.5 2.5L12.5 7.5L8 12L3 7ZM3 7H12.5M5.5 4.5L3.5 2.5M14 10V12.5" />,
+  // Two interlocking crop corners.
+  crop: <path d="M4.5 1.5V11.5H14.5M1.5 4.5H11.5V14.5" />,
 };
 
 function ToolIcon({ tool }: { tool: Tool }) {
@@ -53,11 +55,15 @@ function ToolIcon({ tool }: { tool: Tool }) {
   );
 }
 
-/** Toolbar slots in registry order: a grouped tool's slot sits where its first member does. */
+/**
+ * Toolbar slots in registry order: a grouped tool's slot sits where its first member does.
+ * Hidden tools (modes entered from a command, e.g. Free Transform) get no slot.
+ */
 function toolSlots(tools: readonly Tool[]): Tool[][] {
   const slots: Tool[][] = [];
   const byGroup = new Map<string, Tool[]>();
   for (const tool of tools) {
+    if (tool.hidden) continue;
     if (tool.group === undefined) {
       slots.push([tool]);
       continue;

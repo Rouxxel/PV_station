@@ -52,6 +52,17 @@ export type ToolOptionValue = number | string | boolean;
 /** A tool's current options: every schema key with its stored value or default. */
 export type ToolOptionValues = Readonly<Record<string, ToolOptionValue>>;
 
+/** A button on the options bar that runs a tool command. */
+export interface ToolOptionsAction {
+  /** Unique within the tool. */
+  key: string;
+  /** Accessible name and tooltip, e.g. `'Commit transform'`. */
+  label: string;
+  /** Glyph name for the options bar (`'commit'` = check mark, `'cancel'` = cross). */
+  icon: 'commit' | 'cancel';
+  run(): void;
+}
+
 /** One pointer sample in both document and canvas coordinates (see `input.ts`). */
 export interface ToolPointer {
   /** Document pixels (fractional). */
@@ -157,6 +168,13 @@ export interface Tool {
   /** Icon name for the toolbar. */
   icon?: string;
   optionsSchema: readonly ToolOption[];
+  /** Buttons shown after the options (e.g. Free Transform's Commit / Cancel). */
+  optionsActions?: readonly ToolOptionsAction[];
+  /**
+   * A mode entered from a command rather than picked from the toolbar (e.g. Free Transform):
+   * no toolbar button; it is made active and left by its command.
+   */
+  hidden?: boolean;
   onActivate?(ctx: ToolActivationContext): void;
   onDeactivate?(ctx: ToolActivationContext): void;
   onPointerDown?(p: ToolPointer, ctx: ToolContext): void;

@@ -27,11 +27,18 @@
 // document, so a headless renderer can serve Edit > Fill / Stroke and the Gradient tool (a
 // `GradientFill` selects the linear/radial source; its points are in target pixels and its
 // `origin` places the block in the target).
+//
+// Free Transform: `setTransformPreview(preview)` replaces one pixel buffer in the composite with
+// `resample(source, inverse)` (the `Resampler` pass, run from the untouched source texture
+// whenever the preview changes) composited over the preview's `base` (the layer without the
+// lifted pixels). The buffer's own texture is never written; null ends the preview. While a
+// preview is set the overlay passes see no selection (the transform box replaces the ants).
 
 import type { Dab } from '../core/brush/dabs.ts';
-import type { BufferId, Document, Layer, Rect } from '../core/document/types.ts';
+import type { BufferId, Document, Layer, PixelLayer, Rect } from '../core/document/types.ts';
 import { fillGrey, type FillBlock } from '../core/fill/fillReference.ts';
 import { isGradientFill, type BlockFill } from '../core/fill/gradient.ts';
+import type { ResampleMethod } from '../core/geometry/resample.ts';
 import { docToClipMatrix, type Mat3, type Viewport } from '../core/geometry/viewport.ts';
 import { BrushEngine, type StrokeParams } from './brushEngine.ts';
 import { GpuCompositor } from './compositor.ts';
@@ -52,6 +59,7 @@ import {
   type BufferSpec,
   type CanvasSize,
 } from './pixels.ts';
+import { Resampler } from './resampler.ts';
 import { PRESENT_FRAGMENT_SHADER, PRESENT_VERTEX_SHADER } from './shaders/composite.glsl.ts';
 import { BLEND_MODE_INDEX, FILL_FRAGMENT_SHADER, FILL_SOURCE } from './shaders/fill.glsl.ts';
 
@@ -135,6 +143,34 @@ export interface StrokeReadback {
   pixels: BufferPixels;
 }
 
+/** A Free Transform preview: what to draw in place of one pixel buffer (see the header). */
+export interface TransformPreview {
+  readonly bufferId: BufferId;
+  /** Buffer-sized straight RGBA8 under the transformed pixels, or null = transparent. */
+  readonly base: BufferPixels | null;
+  /** The untouched source pixels (straight RGBA8). */
+  readonly source: {
+    readonly pixels: BufferPixels;
+    readonly width: number;
+    readonly height: number;
+  };
+  /** Buffer pixel -> source pixel. */
+  readonly inverse: Mat3;
+  readonly method: ResampleMethod;
+}
+
+/** GPU copies of a transform preview's source and base, kept while their arrays stay the same. */
+interface TransformTextures {
+  source: BufferPixels;
+  sourceTexture: PooledTexture;
+  base: BufferPixels | null;
+  baseTexture: PooledTexture | null;
+}
+
+/** Ids of the two-layer stack that merges a transform preview over its base. */
+const TRANSFORM_BASE_ID = 'transform-preview.base';
+const TRANSFORM_FLOAT_ID = 'transform-preview.float';
+
 /** Per-context GL objects; rebuilt on attach and after a context restore. */
 interface GlState {
   readonly pool: TexturePool;
@@ -171,6 +207,11 @@ export class Renderer {
   private quickMask: QuickMaskBuffer | null = null;
   /** Fill pass program, compiled on first use (per context). */
   private fillProgram: Program | null = null;
+  /** The Free Transform preview, its uploaded inputs and its cached result (per context). */
+  private transform: TransformPreview | null = null;
+  private transformTextures: TransformTextures | null = null;
+  private transformResult: PooledTexture | null = null;
+  private resampler: Resampler | null = null;
 
   constructor(options: RendererOptions = {}) {
     this.forceRgba8 = options.forceRgba8 ?? false;
@@ -264,6 +305,19 @@ export class Renderer {
     this.invalidateComposite();
   }
 
+  /**
+   * Shows `preview` (a Free Transform session) in place of its buffer, or ends the preview with
+   * null. The source and base upload once per array; the resample re-runs per preview object.
+   */
+  setTransformPreview(preview: TransformPreview | null): void {
+    if (preview === this.transform) return;
+    const previous = this.transform;
+    this.transform = preview;
+    this.releaseTransformResult();
+    if (!preview || preview.bufferId !== previous?.bufferId) this.releaseTransformTextures();
+    this.invalidateComposite();
+  }
+
   setViewport(viewport: Viewport): void {
     if (this.viewport && sameViewport(this.viewport, viewport)) return;
     this.viewport = viewport;
@@ -305,7 +359,8 @@ export class Renderer {
       this.present(state, composite, this.doc, viewport, docToClip);
     }
     const quickMask = this.quickMaskTexture(state);
-    const passDoc = quickMask && this.doc?.selection ? { ...this.doc, selection: null } : this.doc;
+    const hideSelection = (quickMask !== null || this.transform !== null) && !!this.doc?.selection;
+    const passDoc = hideSelection && this.doc ? { ...this.doc, selection: null } : this.doc;
     const ctx: OverlayPassContext = { gl, viewport, docToClip, document: passDoc, quickMask };
     for (const pass of this.passes) {
       pass.draw(ctx);
@@ -546,6 +601,7 @@ export class Renderer {
 
   /** Releases every GL resource and detaches from the canvas. */
   dispose(): void {
+    this.transform = null;
     this.releaseGl(true);
     this.buffers = null;
     this.doc = null;
@@ -560,8 +616,14 @@ export class Renderer {
       if (!doc) throw new Error('No document is set');
       const textures = this.requireBuffers();
       const stroke = this.stroke;
-      const lookup = (id: string) =>
-        stroke?.bufferId === id ? state.brush.previewTexture : textures.texture(id);
+      const transform = this.transform;
+      const lookup = (id: string) => {
+        if (stroke?.bufferId === id) return state.brush.previewTexture;
+        if (transform?.bufferId === id) {
+          return this.transformTexture(state, doc) ?? textures.texture(id);
+        }
+        return textures.texture(id);
+      };
       const maskView = this.maskView;
       const mask =
         maskView !== null && bufferSpecs(doc.layers, doc).get(maskView)?.kind === 'mask'
@@ -575,6 +637,99 @@ export class Renderer {
       }
     }
     return this.composite;
+  }
+
+  /**
+   * The current transform preview as a buffer-sized texture: the source resampled through the
+   * preview's inverse map, composited over its base. Undefined when the buffer is not a pixel
+   * buffer of `doc`.
+   */
+  private transformTexture(state: GlState, doc: Document): PooledTexture | undefined {
+    const preview = this.transform;
+    if (!preview) return undefined;
+    if (this.transformResult) return this.transformResult;
+    const spec = bufferSpecs(doc.layers, doc).get(preview.bufferId);
+    if (spec?.kind !== 'rgba') return undefined;
+    if (preview.base && preview.base.length !== spec.width * spec.height * 4) return undefined;
+    const { gl } = this.requireContext();
+    const { pool } = state;
+    // Uploads bind the active unit: keep them on unit 0, before any draw binds it.
+    gl.activeTexture(gl.TEXTURE0);
+    let inputs = this.transformTextures;
+    if (inputs?.source !== preview.source.pixels) {
+      if (inputs) pool.release(inputs.sourceTexture);
+      const { pixels, width, height } = preview.source;
+      inputs = {
+        source: pixels,
+        sourceTexture: pool.upload(pixels, width, height),
+        base: inputs?.base ?? null,
+        baseTexture: inputs?.baseTexture ?? null,
+      };
+      this.transformTextures = inputs;
+      this.stats.uploadCount++;
+    }
+    if (inputs.base !== preview.base) {
+      if (inputs.baseTexture) pool.release(inputs.baseTexture);
+      inputs.base = preview.base;
+      inputs.baseTexture = preview.base ? pool.upload(preview.base, spec.width, spec.height) : null;
+      if (preview.base) this.stats.uploadCount++;
+    }
+    this.resampler ??= new Resampler(gl, pool);
+    const resampled = this.resampler.resampleTexture(
+      inputs.sourceTexture,
+      spec.width,
+      spec.height,
+      preview.inverse,
+      preview.method,
+    );
+    this.stats.drawCount++;
+    let result = resampled;
+    const baseTexture = inputs.baseTexture;
+    if (baseTexture) {
+      const layer = (id: string, buffer: string): PixelLayer => ({
+        id,
+        name: id,
+        kind: 'pixel',
+        visible: true,
+        locked: false,
+        opacity: 1,
+        mask: null,
+        clipped: false,
+        blendMode: 'normal',
+        buffer,
+        width: spec.width,
+        height: spec.height,
+        offsetX: 0,
+        offsetY: 0,
+      });
+      const merge = (id: string) =>
+        id === TRANSFORM_BASE_ID ? baseTexture : id === TRANSFORM_FLOAT_ID ? resampled : undefined;
+      try {
+        result = state.compositor.composite(
+          [layer('base', TRANSFORM_BASE_ID), layer('float', TRANSFORM_FLOAT_ID)],
+          spec,
+          merge,
+        );
+      } finally {
+        pool.release(resampled);
+      }
+      this.stats.compositeCount++;
+    }
+    this.transformResult = result;
+    return result;
+  }
+
+  private releaseTransformResult(): void {
+    if (this.transformResult && this.state) this.state.pool.release(this.transformResult);
+    this.transformResult = null;
+  }
+
+  private releaseTransformTextures(): void {
+    const inputs = this.transformTextures;
+    this.transformTextures = null;
+    if (!inputs || !this.state) return;
+    this.state.pool.release(inputs.sourceTexture);
+    if (inputs.baseTexture) this.state.pool.release(inputs.baseTexture);
   }
 
   private runCompositor(
@@ -657,6 +812,9 @@ export class Renderer {
         state.compositor.dispose();
         state.present.dispose();
         this.fillProgram?.dispose();
+        this.resampler?.dispose();
+        this.releaseTransformResult();
+        this.releaseTransformTextures();
         gl.deleteVertexArray(state.quad);
         state.pool.dispose();
       } else {
@@ -665,6 +823,10 @@ export class Renderer {
     }
     this.state = null;
     this.fillProgram = null;
+    // Pooled textures are gone with the pool (deleted or lost); the preview re-uploads lazily.
+    this.resampler = null;
+    this.transformResult = null;
+    this.transformTextures = null;
     this.composite = null;
     this.stroke = null;
     this.frameDirty = true;

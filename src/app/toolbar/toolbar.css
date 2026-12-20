@@ -96,8 +96,8 @@
 
 .swatches__mini svg {
   display: block;
-  width: var(--sp-3);
-  height: var(--sp-3);
+  width: var(--sp-4);
+  height: var(--sp-4);
   fill: none;
   stroke: currentColor;
   stroke-width: 1;
@@ -180,6 +180,22 @@
   border-radius: 0;
   box-shadow: inset 0 0 0 1px var(--surface-1);
   cursor: pointer;
+}
+
+/* Square command buttons after the fields (Free Transform's Commit / Cancel). */
+.options-bar__action {
+  width: var(--h-control);
+  padding: 0;
+}
+
+.options-bar__glyph {
+  width: var(--sp-4);
+  height: var(--sp-4);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
 }
 
 /* Recessed select (§5.7): looks like a numeric field, mono caret. */
