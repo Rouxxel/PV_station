@@ -1,9 +1,14 @@
-// Layer > New > Group and the Group/Ungroup commands for the layer tree.
+// Layer > New > Group, the Group/Ungroup commands and the clipping-mask toggle.
 
+import {
+  canReleaseClippingMask,
+  canToggleClippingMask,
+  toggleActiveClippingMask,
+} from '../../../state/actions/clipping';
 import { addGroup, groupLayers, ungroupLayers } from '../../../state/actions/groups';
 import { topSelectedLayers } from '../../../state/actions/layers';
 import type { Document } from '../../../core/document/types';
-import type { AppState } from '../../../state/store';
+import { getAppStore, type AppState } from '../../../state/store';
 import type { MenuEntry } from '../menuModel';
 
 function activeDoc(state: AppState): Document | undefined {
@@ -23,6 +28,22 @@ function canGroupLayers(state: AppState): boolean {
 function canUngroupLayers(state: AppState): boolean {
   const doc = activeDoc(state);
   return doc !== undefined && topSelectedLayers(doc).some((layer) => layer.kind === 'group');
+}
+
+function canToggleClipping(state: AppState): boolean {
+  const doc = activeDoc(state);
+  return doc !== undefined && canToggleClippingMask(doc);
+}
+
+/**
+ * Photoshop exposes clipping as one command whose name changes with the active layer. The menu
+ * row object is stable, so this getter is evaluated whenever the open menu re-renders.
+ */
+function clippingLabel(): string {
+  const doc = activeDoc(getAppStore().getState());
+  return doc !== undefined && canReleaseClippingMask(doc)
+    ? 'Release Clipping Mask'
+    : 'Create Clipping Mask';
 }
 
 export const items: readonly MenuEntry[] = [
@@ -58,6 +79,19 @@ export const items: readonly MenuEntry[] = [
     enabled: canUngroupLayers,
     run: () => {
       ungroupLayers();
+    },
+  },
+  {
+    id: 'layer.clipping-mask',
+    menu: 'Layer',
+    order: 57,
+    get label() {
+      return clippingLabel();
+    },
+    shortcut: { keys: 'Ctrl+Alt+G', context: 'global' },
+    enabled: canToggleClipping,
+    run: () => {
+      toggleActiveClippingMask();
     },
   },
 ];

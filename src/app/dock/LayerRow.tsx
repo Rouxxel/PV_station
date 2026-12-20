@@ -8,6 +8,7 @@ import {
 } from 'react';
 import type { AdjustmentLayer, Layer, PixelLayer } from '../../core/document/types';
 import { CHECKER_DARK, CHECKER_LIGHT } from '../../render/renderer';
+import { toggleClippingMask } from '../../state/actions/clipping';
 import { normalizeLayerName, selectLayer } from '../../state/actions/layers';
 import {
   effectiveMaskUi,
@@ -294,6 +295,15 @@ function ChevronIcon({ collapsed }: { collapsed: boolean }) {
   );
 }
 
+/** Clipping glyph: a small down-right arrow in the row's monoline icon style. */
+function ClipGlyph() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+      <path d="M2.5 2.5l7 7M4.5 9.5h5v-5" />
+    </svg>
+  );
+}
+
 export interface LayerRowProps {
   layer: Layer;
   depth: number;
@@ -375,6 +385,7 @@ export function LayerRow(props: LayerRowProps) {
       data-hidden={layer.visible ? undefined : ''}
       data-locked={layer.locked ? '' : undefined}
       data-kind={layer.kind}
+      data-clipped={layer.clipped ? '' : undefined}
       data-dragging={props.dragging ? '' : undefined}
       data-drop-inside={props.dropInside ? '' : undefined}
       onMouseDown={(event) => {
@@ -395,8 +406,15 @@ export function LayerRow(props: LayerRowProps) {
       </button>
       <span
         className="layer-row__indent"
-        style={{ width: depth * 12 + (layer.kind === 'group' ? 12 : 0) }}
+        style={{
+          width: depth * 12 + (layer.kind === 'group' ? 12 : 0) + (layer.clipped ? 12 : 0),
+        }}
       >
+        {layer.clipped ? (
+          <span className="layer-row__clip-slot" aria-hidden="true">
+            <ClipGlyph />
+          </span>
+        ) : null}
         {layer.kind === 'group' ? (
           <span className="layer-row__chevron-slot">
             <button
@@ -467,6 +485,21 @@ export function LayerRow(props: LayerRowProps) {
       >
         <LockIcon />
       </button>
+      <span
+        className="layer-row__clip-boundary"
+        aria-hidden="true"
+        onPointerDown={(event) => {
+          if (event.button !== 0 || !event.altKey || editing) return;
+          event.preventDefault();
+          event.stopPropagation();
+          toggleClippingMask(layer.id);
+        }}
+        onMouseDown={(event) => {
+          if (event.button !== 0 || !event.altKey || editing) return;
+          event.preventDefault();
+          event.stopPropagation();
+        }}
+      />
     </div>
   );
 }

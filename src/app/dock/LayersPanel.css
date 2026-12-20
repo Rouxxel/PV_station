@@ -135,6 +135,17 @@
   justify-content: flex-end;
 }
 
+/* Clipped rows take one further 12px step for the down-right clipping arrow. */
+.layer-row__clip-slot {
+  display: flex;
+  flex: 0 0 12px;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 20px;
+  color: var(--text-2);
+}
+
 /* The 20px pointer target overlaps the spare row padding while the layout slot stays 12px. */
 .layer-row__chevron-slot {
   position: relative;
@@ -147,6 +158,16 @@
   position: absolute;
   top: 0;
   left: -4px;
+}
+
+/* Alt-click strip centred on the seam below a row (Photoshop's clipping-boundary gesture). */
+.layer-row__clip-boundary {
+  position: absolute;
+  right: 0;
+  bottom: -2px;
+  left: 0;
+  z-index: 3;
+  height: 5px;
 }
 
 .layer-row__visual {
