@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { BlendMode, Layer } from '../document/types';
+import {
+  defaultCurvesParams,
+  defaultExposureParams,
+  defaultHslParams,
+  defaultLevelsParams,
+} from '../adjustments/types';
+import type { AdjustmentLayer, AdjustmentParams, BlendMode, Layer } from '../document/types';
 import {
   BACKDROP_RGB8,
   EXPECTED_BLEND,
@@ -281,11 +287,192 @@ describe('compositeDocument: rect option', () => {
   });
 });
 
+describe('compositeDocument: adjustment layers', () => {
+  function adjustment(
+    id: string,
+    params: AdjustmentParams,
+    overrides: Partial<Omit<AdjustmentLayer, 'kind' | 'id' | 'adjustment'>> = {},
+  ): AdjustmentLayer {
+    return { ...adjustmentLayer(id), adjustment: params, ...overrides };
+  }
+
+  function compositeOneBase(
+    base: Rgba8,
+    params: AdjustmentParams,
+    adjustmentOverrides: Partial<Omit<AdjustmentLayer, 'kind' | 'id' | 'adjustment'>> = {},
+    width = 1,
+  ): CompositeResult {
+    const doc = documentOf(width, 1, [
+      pixelLayer('base', { width }),
+      adjustment('adj', params, adjustmentOverrides),
+    ]);
+    const buffers = buffersOf({ 'base-pixels': solidRgba(width, 1, base) });
+    return compositeDocument(doc, buffers);
+  }
+
+  it('applies each of the four adjustment types to the composite below it', () => {
+    const hsl = defaultHslParams();
+    hsl.master.hue = 120;
+    const levels = defaultLevelsParams();
+    levels.rgb = { inBlack: 0, inWhite: 255, gamma: 1, outBlack: 255, outWhite: 0 };
+    const zeroCurve = [
+      { x: 0, y: 0 },
+      { x: 255, y: 0 },
+    ];
+    const curves = defaultCurvesParams();
+    curves.rgb = zeroCurve;
+    curves.r = zeroCurve;
+    curves.g = zeroCurve;
+    curves.b = zeroCurve;
+    const exposure = defaultExposureParams();
+    exposure.exposure = 1;
+
+    const cases: [string, AdjustmentParams, Rgba8, number[]][] = [
+      ['hsl', { type: 'hsl', params: hsl }, RED, [0, 255, 0, 255]],
+      ['levels', { type: 'levels', params: levels }, [10, 128, 255, 255], [245, 127, 0, 255]],
+      ['curves', { type: 'curves', params: curves }, [10, 128, 250, 255], [0, 0, 0, 255]],
+      ['exposure', { type: 'exposure', params: exposure }, [64, 32, 16, 255], [128, 64, 32, 255]],
+    ];
+    for (const [label, params, base, expected] of cases) {
+      expect(straight(compositeOneBase(base, params)), label).toEqual(expected);
+    }
+  });
+
+  it('does not adjust layers above it', () => {
+    const exposure = defaultExposureParams();
+    exposure.exposure = 1;
+    const grey: Rgba8 = [64, 64, 64, 255];
+    const doc = documentOf(1, 1, [
+      pixelLayer('base'),
+      adjustment('adj', { type: 'exposure', params: exposure }),
+      pixelLayer('top'),
+    ]);
+    const result = compositeDocument(
+      doc,
+      buffersOf({ 'base-pixels': rgbaPixels([RED]), 'top-pixels': rgbaPixels([grey]) }),
+    );
+    // The opaque top layer stays 64 grey; applying the adjustment above it would double it.
+    expect(straight(result)).toEqual([...grey]);
+  });
+
+  it('adjusts straight colour but leaves alpha unchanged', () => {
+    const exposure = defaultExposureParams();
+    exposure.exposure = 1;
+    const result = compositeOneBase([64, 32, 16, 128], { type: 'exposure', params: exposure });
+    const alpha = 128 / 255;
+    expectPremultiplied(premultipliedAt(result, 0, 0), [
+      (alpha * 128) / 255,
+      (alpha * 64) / 255,
+      (alpha * 32) / 255,
+      alpha,
+    ]);
+  });
+
+  it('interpolates between the backdrop and the adjustment at opacity 0.5', () => {
+    const exposure = defaultExposureParams();
+    exposure.exposure = 1;
+    const result = compositeOneBase(
+      [64, 32, 16, 255],
+      { type: 'exposure', params: exposure },
+      {
+        opacity: 0.5,
+      },
+    );
+    expect(straight(result)).toEqual([96, 48, 24, 255]);
+  });
+
+  it('scales the adjustment per pixel by its document-space mask', () => {
+    const exposure = defaultExposureParams();
+    exposure.exposure = 1;
+    const doc = documentOf(3, 1, [
+      pixelLayer('base', { width: 3 }),
+      adjustment(
+        'adj',
+        { type: 'exposure', params: exposure },
+        {
+          mask: { buffer: 'mask', enabled: true },
+        },
+      ),
+    ]);
+    const result = compositeDocument(
+      doc,
+      buffersOf({
+        'base-pixels': solidRgba(3, 1, [64, 32, 16, 255]),
+        mask: maskValues([0, 128, 255]),
+      }),
+    );
+    const k = 128 / 255;
+    expect(straight(result)).toEqual([
+      64,
+      32,
+      16,
+      255,
+      Math.round(64 + 64 * k),
+      Math.round(32 + 32 * k),
+      Math.round(16 + 16 * k),
+      255,
+      128,
+      64,
+      32,
+      255,
+    ]);
+  });
+
+  it('blends the adjusted image against the unadjusted backdrop for non-normal modes', () => {
+    const exposure = defaultExposureParams();
+    exposure.exposure = 0.5;
+    const result = compositeOneBase(
+      [64, 32, 16, 255],
+      { type: 'exposure', params: exposure },
+      {
+        blendMode: 'difference',
+      },
+    );
+    const gain = Math.pow(2, 0.5);
+    // difference(cb, ca) = ca - cb here; a normal-composite reading would instead output ca.
+    expectPremultiplied(premultipliedAt(result, 0, 0), [
+      ((gain - 1) * 64) / 255,
+      ((gain - 1) * 32) / 255,
+      ((gain - 1) * 16) / 255,
+      1,
+    ]);
+  });
+
+  it('skips a fully masked or zero-opacity adjustment without touching the backdrop', () => {
+    const exposure = defaultExposureParams();
+    exposure.exposure = 20;
+    const zeroOpacity = compositeOneBase(
+      [64, 32, 16, 255],
+      { type: 'exposure', params: exposure },
+      {
+        opacity: 0,
+      },
+    );
+    expect(straight(zeroOpacity)).toEqual([64, 32, 16, 255]);
+
+    const doc = documentOf(1, 1, [
+      pixelLayer('base'),
+      adjustment(
+        'adj',
+        { type: 'exposure', params: exposure },
+        {
+          mask: { buffer: 'mask', enabled: true },
+        },
+      ),
+    ]);
+    const masked = compositeDocument(
+      doc,
+      buffersOf({ 'base-pixels': rgbaPixels([[64, 32, 16, 255]]), mask: maskValues([0]) }),
+    );
+    expect(straight(masked)).toEqual([64, 32, 16, 255]);
+  });
+});
+
 describe('compositeDocument: unsupported and invalid input', () => {
-  const cases: [string, Layer, 'GROUP' | 'CLIPPING' | 'ADJUSTMENT'][] = [
+  const cases: [string, Layer, 'GROUP' | 'CLIPPING'][] = [
     ['group', groupLayer('g'), 'GROUP'],
-    ['adjustment', adjustmentLayer('adj'), 'ADJUSTMENT'],
     ['clipped pixel layer', pixelLayer('clip', { clipped: true }), 'CLIPPING'],
+    ['clipped adjustment layer', { ...adjustmentLayer('clipadj'), clipped: true }, 'CLIPPING'],
   ];
 
   it.each(cases)('throws NotYetSupportedError for a %s', (_label, layer, code) => {

@@ -4,6 +4,7 @@ import {
   adjustmentLayer,
   buffersOf,
   documentOf,
+  groupLayer,
   pixelLayer,
   solidRgba,
 } from '../test/fixtures/compositing/builders';
@@ -41,7 +42,7 @@ describe('magic wand sample sources', () => {
   });
 
   it('returns null for All Layers when the CPU compositor does not support the document', () => {
-    const doc = documentOf(2, 2, [adjustmentLayer('adj')]);
+    const doc = documentOf(2, 2, [groupLayer('group')]);
     expect(wandSource(doc, new Map(), 'all')).toBeNull();
   });
 });
