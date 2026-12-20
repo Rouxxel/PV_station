@@ -1,4 +1,5 @@
-// Workspace UI state: theme, panel and ruler visibility (persisted by the store) and the open dialog.
+// Workspace UI state: theme and panel visibility (persisted by the store), rulers, guides and
+// snapping, and the open dialog.
 
 import { getAppStore, type AppStore, type Theme } from '../store';
 
@@ -18,6 +19,25 @@ export function togglePanel(id: string, store: AppStore = getAppStore()): void {
 export function toggleRulers(store: AppStore = getAppStore()): void {
   const { ui } = store.getState();
   store.setState({ ui: { ...ui, rulers: !ui.rulers } });
+}
+
+/** View > Show Guides: shows or hides the guides of every document (never part of exports). */
+export function toggleGuidesVisible(store: AppStore = getAppStore()): void {
+  const { ui } = store.getState();
+  store.setState({ ui: { ...ui, guidesVisible: !ui.guidesVisible } });
+}
+
+/** Shows the guides (a new guide dragged from a ruler makes them visible). */
+export function showGuides(store: AppStore = getAppStore()): void {
+  const { ui } = store.getState();
+  if (ui.guidesVisible) return;
+  store.setState({ ui: { ...ui, guidesVisible: true } });
+}
+
+/** View > Snap: switches snapping on or off. */
+export function toggleSnap(store: AppStore = getAppStore()): void {
+  const { ui } = store.getState();
+  store.setState({ ui: { ...ui, snap: !ui.snap } });
 }
 
 /** Opens the modal dialog registered under `id` (replacing any open one). */

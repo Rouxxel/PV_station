@@ -1,10 +1,12 @@
 // Top and left rulers: one 2D canvas each, in document pixels, following the active document's
 // viewport. Zero sits on the document origin; tick density adapts to the zoom. A hairline marks
-// the pointer position while it is over the canvas.
+// the pointer position while it is over the canvas. A primary drag that starts on a ruler pulls a
+// new guide out of it (top ruler: horizontal guide, left ruler: vertical guide; see `Guides.tsx`).
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
 import type { Viewport } from '../../core/geometry/viewport';
 import { useAppStore } from '../../state/store';
+import { Guides, startGuideDrag } from './Guides';
 import { useViewport } from './viewportState';
 import './Rulers.css';
 
@@ -268,6 +270,19 @@ export function Rulers({ orientation }: { orientation: RulerOrientation }) {
     };
   }, [visible, orientation]);
 
+  const onPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0 || !visible) return;
+    const started = startGuideDrag({
+      axis: orientation === 'top' ? 'y' : 'x',
+      guideId: null,
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      captureTarget: event.currentTarget,
+    });
+    if (started) event.preventDefault();
+  };
+
   return (
     <section
       ref={sectionRef}
@@ -275,6 +290,7 @@ export function Rulers({ orientation }: { orientation: RulerOrientation }) {
       data-slot={`ruler-${orientation}`}
       data-visible={visible ? 'true' : 'false'}
       aria-label={orientation === 'top' ? 'Horizontal ruler' : 'Vertical ruler'}
+      onPointerDown={onPointerDown}
     >
       {visible ? (
         <canvas
@@ -283,6 +299,8 @@ export function Rulers({ orientation }: { orientation: RulerOrientation }) {
           data-slot={`ruler-${orientation}-surface`}
         />
       ) : null}
+      {/* Guide interaction is canvas-wide: mounted once, with the top ruler (always rendered). */}
+      {orientation === 'top' ? <Guides /> : null}
     </section>
   );
 }
