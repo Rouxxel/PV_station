@@ -24,28 +24,6 @@
   color: var(--text-2);
 }
 
-.properties-panel__placeholder {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
-  min-height: 96px;
-  padding: var(--sp-2);
-}
-
-.properties-panel__placeholder span {
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--type-label-size);
-  line-height: var(--type-label-lh);
-  font-weight: 500;
-  letter-spacing: var(--track-label);
-  text-transform: uppercase;
-  color: var(--text-2);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 /* Dense panel readouts; the controls themselves keep their canonical geometry. */
 .properties-panel__body .fader .numfield__box {
   width: 56px;
@@ -122,4 +100,196 @@
 
 .exposure-controls .fader {
   max-width: 100%;
+}
+
+/* Curves and Levels channel selectors. */
+.adjustment-channels {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-1);
+}
+
+.adjustment-channel {
+  height: 20px;
+  min-width: 0;
+  padding: 0;
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  box-shadow:
+    inset 0 1px 0 var(--hairline-highlight),
+    0 1px 0 var(--shadow-hard);
+  color: var(--text-1);
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-micro);
+}
+
+.adjustment-channel:hover:not(:disabled) {
+  background: var(--surface-raised-hover);
+}
+
+.adjustment-channel:active:not(:disabled),
+.adjustment-channel[aria-pressed='true'] {
+  transform: translateY(1px);
+  background: var(--surface-recessed);
+  box-shadow:
+    inset 0 1px 0 var(--shadow-hard),
+    inset 0 -2px 0 var(--accent-signal);
+}
+
+.adjustment-channel:disabled {
+  border-color: var(--hairline);
+  background: var(--surface-2);
+  box-shadow: none;
+  color: var(--text-3);
+  cursor: default;
+}
+
+.adjustment-channel:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+/* Curves: colour-critical graph. The pasteboard token is strictly neutral and flat. */
+.curves-controls__graph-frame {
+  display: flex;
+  width: 100%;
+}
+
+.curves-controls__graph {
+  display: block;
+  width: 100%;
+  max-width: 240px;
+  aspect-ratio: 1 / 1;
+  background: var(--pasteboard);
+  border: var(--line) solid var(--hairline-strong);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+  touch-action: none;
+  user-select: none;
+}
+
+.curves-controls__graph:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+.curves-controls__grid {
+  stroke: var(--hairline);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.curves-controls__curve {
+  fill: none;
+  stroke: var(--text-1);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.curves-controls__point {
+  fill: var(--surface-raised);
+  stroke: var(--text-1);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.curves-controls__point[data-selected] {
+  fill: var(--accent-signal);
+  stroke: var(--accent-signal);
+}
+
+.curves-controls__readouts {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-2);
+  width: 100%;
+  max-width: 240px;
+}
+
+.curves-controls__count {
+  margin-left: auto;
+  padding-bottom: 3px;
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+  line-height: var(--type-label-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-label);
+  color: var(--text-2);
+}
+
+.curves-controls__hint {
+  max-width: 240px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-micro);
+  text-transform: uppercase;
+  color: var(--text-3);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Levels: colour-critical histogram. Flat, neutral and texture-free per AESTHETICS §2.4/§6.2. */
+.levels-controls__histogram {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  width: 100%;
+  max-width: 240px;
+}
+
+.levels-controls__histogram-graph {
+  display: block;
+  width: 100%;
+  height: 96px;
+  background: var(--pasteboard);
+  border: var(--line) solid var(--hairline-strong);
+  box-shadow: inset 0 1px 0 var(--shadow-hard);
+}
+
+.levels-controls__histogram-grid {
+  stroke: var(--hairline);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+
+.levels-controls__histogram-fill {
+  fill: var(--text-1);
+  opacity: 0.68;
+}
+
+.levels-controls__histogram-caption,
+.levels-controls__output-title {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: var(--type-micro-size);
+  line-height: var(--type-micro-lh);
+  font-weight: 500;
+  letter-spacing: var(--track-micro);
+  text-transform: uppercase;
+  color: var(--text-3);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.levels-controls__output-title {
+  width: 100%;
+  max-width: 240px;
+  padding-top: var(--sp-1);
+  border-top: var(--line) solid var(--hairline);
+  color: var(--text-2);
+}
+
+.levels-controls__faders {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  max-width: 240px;
 }

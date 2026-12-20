@@ -54,8 +54,6 @@ test.beforeEach(async ({ page }) => {
   await waitForViewport(page);
 });
 
-const propertiesBody = (page: Page) =>
-  page.locator('[data-slot="properties"] .properties-panel__body');
 const saveCell = (page: Page) => page.locator('[data-slot="status"] [data-cell="save"]');
 const topMenu = (page: Page, name: string) =>
   page.getByRole('menubar').getByRole('menuitem', { name, exact: true });
@@ -180,12 +178,11 @@ test('Layer > New Adjustment Layer creates all four types above the active layer
   await expect(page.locator('[data-kind="adjustment"] .layer-row__glyph')).toHaveCount(4);
   await expect(page.locator('[data-kind="adjustment"] canvas.layer-row__thumb')).toHaveCount(0);
 
-  // Curves and Levels are renderable, serializable adjustment layers already; their editors are
-  // explicit placeholders until the next update. Exposure and HSL own live controls.
+  // Every adjustment type now exposes its editor from the same rows.
   await page.locator('.layer-row__name', { hasText: 'Curves' }).click();
-  await expect(propertiesBody(page)).toContainText('CONTROLS IN THE NEXT UPDATE');
+  await expect(page.getByTestId('curves-controls')).toBeVisible();
   await page.locator('.layer-row__name', { hasText: 'Levels' }).click();
-  await expect(propertiesBody(page)).toContainText('CONTROLS IN THE NEXT UPDATE');
+  await expect(page.getByTestId('levels-controls')).toBeVisible();
   await page.locator('.layer-row__name', { hasText: 'Exposure' }).click();
   await expect(page.getByTestId('exposure-controls')).toBeVisible();
   await page.locator('.layer-row__name', { hasText: 'HSL' }).click();
