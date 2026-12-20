@@ -763,28 +763,35 @@ export class Renderer {
   }
 
   /**
-   * Cache fragments for the per-level composite cache, one per layer. A fragment covers every
-   * prop of the layer object (the JSON serialisation — over-invalidating props like `name`
+   * Cache fragments for the per-level composite cache, one per top-level layer. A fragment covers
+   * every prop of the layer object (the JSON serialisation — over-invalidating props like `name`
    * only cost a miss), the identity of the arrays behind its buffers (a replaced array is new
-   * pixels) and a version of any live stroke/transform substitution of those buffers. Fragments
-   * never carry pixel data themselves, so computing them stays cheap on every drag frame.
+   * pixels) and a version of any live stroke/transform substitution of those buffers. Groups
+   * collect buffer identities recursively, so nested content invalidates exactly like flat content.
+   * Fragments never carry pixel data themselves, so computing them stays cheap on every drag frame.
    */
   private layerKeys(layers: readonly Layer[]): string[] {
-    return layers.map((layer) => {
-      let key = JSON.stringify(layer);
+    const appendBufferKeys = (layer: Layer, key: { value: string }): void => {
       const stroke = this.stroke;
       const transform = this.transform;
       if (layer.kind === 'pixel') {
-        key += `~b${this.bufferToken(layer.buffer)}`;
-        if (stroke?.bufferId === layer.buffer) key += `~s${this.strokeVersion}`;
-        if (transform?.bufferId === layer.buffer) key += `~t${this.transformVersion}`;
+        key.value += `~b${this.bufferToken(layer.buffer)}`;
+        if (stroke?.bufferId === layer.buffer) key.value += `~s${this.strokeVersion}`;
+        if (transform?.bufferId === layer.buffer) key.value += `~t${this.transformVersion}`;
       }
       if (layer.mask) {
-        key += `~m${this.bufferToken(layer.mask.buffer)}`;
-        if (stroke?.bufferId === layer.mask.buffer) key += `~s${this.strokeVersion}`;
-        if (transform?.bufferId === layer.mask.buffer) key += `~t${this.transformVersion}`;
+        key.value += `~m${this.bufferToken(layer.mask.buffer)}`;
+        if (stroke?.bufferId === layer.mask.buffer) key.value += `~s${this.strokeVersion}`;
+        if (transform?.bufferId === layer.mask.buffer) key.value += `~t${this.transformVersion}`;
       }
-      return key;
+      if (layer.kind === 'group') {
+        for (const child of layer.children) appendBufferKeys(child, key);
+      }
+    };
+    return layers.map((layer) => {
+      const key = { value: JSON.stringify(layer) };
+      appendBufferKeys(layer, key);
+      return key.value;
     });
   }
 
