@@ -11,11 +11,18 @@ import {
   zoomOut,
   type Viewport,
 } from '../../core/geometry/viewport';
+import { setTransformOverlay } from '../../render/passes/transform.pass';
 import { Renderer } from '../../render/renderer';
 import { commit } from '../../state/actions/history';
 import { maskViewBuffer, subscribeMaskUi } from '../../state/actions/masks';
 import { commitMove, isFloating } from '../../state/actions/move';
 import { quickMaskBuffer } from '../../state/actions/selection';
+import {
+  subscribeTransform,
+  transformOverlay,
+  transformPreview,
+  TRANSFORM_TOOL_ID,
+} from '../../state/actions/transform';
 import { getAppStore, useAppStore, type AppStore } from '../../state/store';
 import { PAINT_TOOL_IDS, stepBrushSize } from '../../tools/brush';
 import { tool as handTool } from '../../tools/hand';
@@ -55,7 +62,7 @@ function wheelPixels(delta: number, mode: number, pagePx: number): number {
 }
 
 /** Active tools that keep Ctrl (Cmd)-drag to themselves instead of the temporary Move. */
-const NO_TEMPORARY_MOVE = new Set(['move', 'hand', 'zoom']);
+const NO_TEMPORARY_MOVE = new Set(['move', 'hand', 'zoom', TRANSFORM_TOOL_ID]);
 
 /** The modifier that turns a drag into the temporary Move: Ctrl, Cmd (Meta) on macOS. */
 function moveModifier(event: KeyboardEvent | PointerEvent): boolean {
@@ -221,6 +228,9 @@ class CanvasController {
     renderer.setQuickMask(quickMaskBuffer(this.store));
     renderer.setDocument(doc, this.store.getState().bufferStore);
     renderer.setMaskView(maskViewBuffer(this.store));
+    // Free Transform: the session's live preview replaces its layer, the box goes on top.
+    renderer.setTransformPreview(transformPreview(this.store));
+    setTransformOverlay(transformOverlay(this.store));
     renderer.setViewport(viewport ?? this.blankViewport());
     try {
       return renderer.render();
@@ -338,6 +348,7 @@ class CanvasController {
         }
       }),
       subscribeMaskUi(() => this.requestFrame()),
+      subscribeTransform(() => this.requestFrame()),
       this.renderer?.subscribePasses(() => this.requestFrame()) ?? (() => {}),
       viewportStore.subscribe((state, previous) => {
         const id = this.store.getState().activeDocumentId;

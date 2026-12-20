@@ -184,6 +184,9 @@ describe('menu model', () => {
       'separator',
       'Fill…',
       'Stroke…',
+      'separator',
+      'Free Transform',
+      'submenu',
     ]);
     const view = menus.find((m) => m.name === 'View')!;
     expect(view.nodes[0]).toMatchObject({ type: 'submenu', label: 'Theme' });
