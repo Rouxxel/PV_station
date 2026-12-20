@@ -5,12 +5,13 @@
 // instrumented counters per frame. Everything takes and returns plain data for page.evaluate.
 
 import { defaultHslParams } from '../../core/adjustments/types.ts';
-import { defaultBrushParams } from '../../core/brush/dabs.ts';
+import { defaultBrushParams, type Dab } from '../../core/brush/dabs.ts';
 import type { AdjustmentLayer, Document, Layer, PixelLayer } from '../../core/document/types.ts';
 import { Renderer, type RendererStats } from '../../render/renderer.ts';
 import {
   buffersOf,
   documentOf,
+  groupLayer,
   pixelLayer,
   solidRgba,
   type Rgba8,
@@ -101,6 +102,80 @@ function baseStack(): Stack {
     'mid-pixels': noise(WIDTH, HEIGHT, 0xc002),
     'mid-mask': mask,
     'top-pixels': solidRgba(WIDTH, HEIGHT, SOLID),
+  });
+  return { layers, buffers };
+}
+
+/**
+ * A compact stack that exercises every spatially local compositing path a stroke preview can
+ * cross: masks, mixed blend modes, a clipping chain, a translucent Pass Through group and an
+ * adjustment above the painted bottom layer.
+ */
+function strokePreviewStack(): Stack {
+  const mask = (seed: number): Uint8Array => {
+    const values = new Uint8Array(WIDTH * HEIGHT);
+    for (let i = 0; i < values.length; i++) values[i] = (seed + i * 11) % 256;
+    return values;
+  };
+  const layers: Layer[] = [
+    // The stroke target is offset and reused higher in the stack at another offset: the dirty
+    // rectangle test then covers coordinate translation and unioning every use, not only 0,0.
+    pixelLayer('base', { width: WIDTH, height: HEIGHT, offsetX: 2, offsetY: 1 }),
+    pixelLayer('clip-base', {
+      width: WIDTH,
+      height: HEIGHT,
+      opacity: 0.9,
+      mask: { buffer: 'clip-base-mask', enabled: true },
+    }),
+    pixelLayer('clipped', {
+      width: WIDTH,
+      height: HEIGHT,
+      clipped: true,
+      blendMode: 'screen',
+      opacity: 0.8,
+    }),
+    {
+      ...groupLayer('pass', [
+        pixelLayer('inner', {
+          width: WIDTH,
+          height: HEIGHT,
+          blendMode: 'multiply',
+          opacity: 0.75,
+          mask: { buffer: 'inner-mask', enabled: true },
+        }),
+        adjustment('inner-hsl', hsl(-30), { opacity: 0.9 }),
+      ]),
+      opacity: 0.85,
+    },
+    pixelLayer('base-echo', {
+      width: WIDTH,
+      height: HEIGHT,
+      buffer: 'base-pixels',
+      offsetX: -3,
+      offsetY: 2,
+      blendMode: 'overlay',
+      opacity: 0.6,
+    }),
+    adjustment('top-exposure', exposure(0.35), {
+      opacity: 0.85,
+      mask: { buffer: 'exposure-mask', enabled: true },
+    }),
+    pixelLayer('top', {
+      width: WIDTH,
+      height: HEIGHT,
+      blendMode: 'exclusion',
+      opacity: 0.9,
+    }),
+  ];
+  const buffers: Buffers = buffersOf({
+    'base-pixels': noise(WIDTH, HEIGHT, 0xd101),
+    'clip-base-pixels': noise(WIDTH, HEIGHT, 0xd102),
+    'clip-base-mask': mask(17),
+    'clipped-pixels': noise(WIDTH, HEIGHT, 0xd103),
+    'inner-pixels': noise(WIDTH, HEIGHT, 0xd104),
+    'inner-mask': mask(71),
+    'exposure-mask': mask(131),
+    'top-pixels': noise(WIDTH, HEIGHT, 0xd105),
   });
   return { layers, buffers };
 }
@@ -293,6 +368,130 @@ export function verifyByteIdentical(): ByteIdentityResult {
     cacheHits: cachedRun.stats.cacheHits,
     cacheMisses: cachedRun.stats.cacheMisses,
   };
+}
+
+/** Metadata-only document edits reuse the retained composite instead of recompositing it. */
+export function metadataCompositeReused(): {
+  compositeCount: number;
+  identical: boolean;
+} {
+  const r = new Renderer({ passes: [] });
+  r.attach(document.createElement('canvas'));
+  try {
+    const { layers, buffers } = baseStack();
+    const doc = documentOf(WIDTH, HEIGHT, layers);
+    r.setDocument(doc, buffers);
+    const before = Array.from(r.readComposite());
+    r.setDocument({ ...doc, activeLayerId: 'mid', selectedLayerIds: ['mid'] }, buffers);
+    const after = Array.from(r.readComposite());
+    return {
+      compositeCount: r.stats.compositeCount,
+      identical: before.every((value, index) => value === after[index]),
+    };
+  } finally {
+    r.dispose();
+  }
+}
+
+export interface StrokePreviewIdentityResult {
+  /** Number of stroke batches compared, including one spacing-only empty batch. */
+  steps: number;
+  /** Human-readable mismatch descriptions (empty = every preview byte-identical). */
+  mismatches: string[];
+  /** Dirty-region patches the normal renderer actually used. */
+  patchCount: number;
+}
+
+function byteMismatch(label: string, a: number[], b: number[]): string | null {
+  if (a.length !== b.length) return `${label}: length ${a.length} vs ${b.length}`;
+  let differences = 0;
+  let first = -1;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      differences++;
+      if (first < 0) first = i;
+    }
+  }
+  if (differences === 0) return null;
+  const pixel = Math.floor(first / 4);
+  return `${label}: ${differences} byte differences, first at (${pixel % WIDTH},${Math.floor(pixel / WIDTH)}) ch${first % 4}: ${a[first]} vs ${b[first]}`;
+}
+
+/**
+ * Compares live stroke previews two ways at every batch: the production renderer patches its
+ * retained composite dirty rectangle, while the control renderer is fully invalidated and
+ * recomposites the same in-progress stroke from the bottom. The document deliberately crosses
+ * masks, clipping, Pass Through and adjustment passes, so any scissor/patch byte drift is visible.
+ */
+export function strokePreviewByteIdentical(): StrokePreviewIdentityResult {
+  const patched = new Renderer({ passes: [] });
+  const control = new Renderer({ passes: [] });
+  patched.attach(document.createElement('canvas'));
+  control.attach(document.createElement('canvas'));
+  try {
+    const { layers, buffers } = strokePreviewStack();
+    const doc = (): Document => documentOf(WIDTH, HEIGHT, layers);
+    patched.setDocument(doc(), buffers);
+    control.setDocument(doc(), buffers);
+    void patched.readComposite();
+    void control.readComposite();
+
+    const base = layers.find((layer) => layer.id === 'base') as PixelLayer;
+    const params = {
+      ...defaultBrushParams(),
+      size: 7,
+      color: [250, 40, 40] as readonly [number, number, number],
+    };
+    if (!patched.beginStroke(base.buffer, params)) throw new Error('patched beginStroke failed');
+    if (!control.beginStroke(base.buffer, params)) throw new Error('control beginStroke failed');
+
+    const batches: readonly (readonly Dab[])[] = [
+      [{ x: 6, y: 6, size: 7, flowAlpha: 0.65 }],
+      [],
+      [
+        { x: 10, y: 8, size: 7, flowAlpha: 0.65 },
+        { x: 14, y: 10, size: 7, flowAlpha: 0.65 },
+      ],
+      [{ x: 19, y: 12, size: 7, flowAlpha: 0.65 }],
+      [{ x: 8, y: 13, size: 7, flowAlpha: 0.65 }],
+    ];
+    const mismatches: string[] = [];
+    const patchStart = patched.stats.patchCount;
+    batches.forEach((batch, index) => {
+      patched.addStrokeDabs(batch);
+      control.addStrokeDabs(batch);
+      const actual = Array.from(patched.readComposite());
+      // A fresh root array defeats metadata/layer reuse in the control renderer and forces the
+      // always-correct full recomposite. The layer objects themselves are immutable and identical.
+      control.setDocument(documentOf(WIDTH, HEIGHT, [...layers]), buffers);
+      const expected = Array.from(control.readComposite());
+      const mismatch = byteMismatch(`batch ${index}`, actual, expected);
+      if (mismatch) mismatches.push(mismatch);
+    });
+
+    const patchedReadback = patched.endStroke();
+    const controlReadback = control.endStroke();
+    if (JSON.stringify(patchedReadback?.rect) !== JSON.stringify(controlReadback?.rect)) {
+      mismatches.push(
+        `readback rect ${JSON.stringify(patchedReadback?.rect)} vs ${JSON.stringify(controlReadback?.rect)}`,
+      );
+    } else if (patchedReadback && controlReadback) {
+      const mismatch = byteMismatch(
+        'readback',
+        Array.from(patchedReadback.pixels),
+        Array.from(controlReadback.pixels),
+      );
+      if (mismatch) mismatches.push(mismatch);
+    }
+    return {
+      steps: batches.length,
+      mismatches: mismatches.slice(0, 10),
+      patchCount: patched.stats.patchCount - patchStart,
+    };
+  } finally {
+    patched.dispose();
+    control.dispose();
+  }
 }
 
 export interface DragFrame {

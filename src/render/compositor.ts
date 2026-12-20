@@ -24,6 +24,7 @@ import type {
   GroupLayer,
   Layer,
   PixelLayer,
+  Rect,
 } from '../core/document/types.ts';
 import {
   createProgram,
@@ -209,6 +210,11 @@ export class GpuCompositor {
   private cacheEntry: CacheEntry | null = null;
   /** The layer fragments of the most recent cached composite, for divergence detection. */
   private lastKeys: { seed: string; keys: readonly string[] } | null = null;
+  /** Program/viewport state within one compositing walk; outside GL work may change both. */
+  private activeProgram: Program | null = null;
+  private drawSurfaceKey: string | null = null;
+  /** Uniform values are program state in GL; repeated layers often leave many of them unchanged. */
+  private readonly uniformValues = new WeakMap<Program, Map<string, number | string>>();
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
@@ -311,16 +317,25 @@ export class GpuCompositor {
    * byte-identical either way — a hit only skips recomputing what the exact same operations
    * produced before. Calls without `cache` (merge/flatten, transform merges) neither use nor
    * disturb the cache.
+   *
+   * With `region` only that document rectangle is rasterized. Because every compositing operation
+   * is pixel-local, those texels are identical to a full composite; texels outside it in the
+   * returned texture are undefined. Region draws are for dirty-rect patching and never touch the
+   * full-composite cache.
    */
   composite(
     layers: readonly Layer[],
     canvas: CanvasSize,
     textureFor: TextureLookup,
     cache?: CompositeCacheInput,
+    region?: Rect,
   ): PooledTexture {
     const steps = this.plan(layers, canvas, textureFor);
-    if (!cache || cache.layerKeys.length !== layers.length) {
-      return this.draw(steps, canvas, null);
+    const drawCanvas = compositeCanvas(canvas, region);
+    // Region draws exist to patch one dirty document rectangle. Their intermediate textures are
+    // valid only inside that rectangle, so they must never populate or consult the full-cache.
+    if (region || !cache || cache.layerKeys.length !== layers.length) {
+      return this.draw(steps, drawCanvas, null);
     }
 
     const keys = cache.layerKeys;
@@ -337,7 +352,7 @@ export class GpuCompositor {
     this.onCache(hit);
     if (hit && entry) {
       this.rememberKeys(seed, keys);
-      return this.draw(steps, canvas, { texture: entry.texture, level: entry.level });
+      return this.draw(steps, drawCanvas, { texture: entry.texture, level: entry.level });
     }
 
     // Miss. The first index whose fragment differs from the previous composite is where the
@@ -349,7 +364,7 @@ export class GpuCompositor {
     if (divergence > 0 && divergence < keys.length) {
       const prefix = this.draw(
         steps.filter((step) => step.endIndex <= divergence),
-        canvas,
+        drawCanvas,
         null,
       );
       this.releaseCacheEntry();
@@ -359,13 +374,13 @@ export class GpuCompositor {
         keys: keys.slice(0, divergence),
         texture: prefix,
       };
-      return this.draw(steps, canvas, { texture: prefix, level: divergence });
+      return this.draw(steps, drawCanvas, { texture: prefix, level: divergence });
     }
 
     // Nothing worth caching (first composite, or the change starts at the bottom layer): the
     // stale entry can never hit again for this content, so its memory goes back to the pool.
     this.releaseCacheEntry();
-    return this.draw(steps, canvas, null);
+    return this.draw(steps, drawCanvas, null);
   }
 
   /**
@@ -380,6 +395,10 @@ export class GpuCompositor {
     start: { texture: PooledTexture; level: number } | null,
   ): PooledTexture {
     const active = start ? steps.filter((step) => step.endIndex > start.level) : steps;
+    // Other renderer work runs between compositing walks, so only state inside this walk can be
+    // deduplicated. The first pass of each walk therefore still establishes every required state.
+    this.activeProgram = null;
+    this.drawSurfaceKey = null;
     try {
       return this.compositeSteps(active, canvas, start?.texture ?? null);
     } finally {
@@ -553,14 +572,76 @@ export class GpuCompositor {
     });
   }
 
+  /** Binds `target` and establishes the viewport/scissor/blend state once per distinct surface. */
+  private prepareTarget(target: PooledTexture, canvas: CanvasSize): void {
+    const { gl } = this;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+    const region = (canvas as CompositeCanvas).region;
+    const key = region
+      ? `${canvas.width}x${canvas.height}:${region.x},${region.y},${region.width},${region.height}`
+      : `${canvas.width}x${canvas.height}`;
+    if (this.drawSurfaceKey === key) return;
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    applyScissor(gl, canvas);
+    gl.disable(gl.BLEND);
+    this.drawSurfaceKey = key;
+  }
+
+  /** Switches programs only when the walk actually changes shader. */
+  private useProgram(program: Program): void {
+    if (this.activeProgram === program) return;
+    program.use();
+    this.activeProgram = program;
+  }
+
+  /** Sets a scalar uniform when its program-local value differs. */
+  private uniform1i(program: Program, name: string, value: number): void {
+    const location = program.uniform(name);
+    if (!location) return;
+    const key = `${name}:i`;
+    const values = this.valuesForUniformCache(program);
+    if (values.get(key) === value) return;
+    this.gl.uniform1i(location, value);
+    values.set(key, value);
+  }
+
+  /** Sets a float uniform when its program-local value differs. */
+  private uniform1f(program: Program, name: string, value: number): void {
+    const location = program.uniform(name);
+    if (!location) return;
+    const key = `${name}:f`;
+    const values = this.valuesForUniformCache(program);
+    if (values.get(key) === value) return;
+    this.gl.uniform1f(location, value);
+    values.set(key, value);
+  }
+
+  /** Sets an integer pair uniform when its program-local value differs. */
+  private uniform2i(program: Program, name: string, x: number, y: number): void {
+    const location = program.uniform(name);
+    if (!location) return;
+    const key = `${name}:2i`;
+    const value = `${x},${y}`;
+    const values = this.valuesForUniformCache(program);
+    if (values.get(key) === value) return;
+    this.gl.uniform2i(location, x, y);
+    values.set(key, value);
+  }
+
+  private valuesForUniformCache(program: Program): Map<string, number | string> {
+    let values = this.uniformValues.get(program);
+    if (!values) {
+      values = new Map();
+      this.uniformValues.set(program, values);
+    }
+    return values;
+  }
+
   /** A freshly cleared transparent canvas-sized target. */
   private transparentTexture(canvas: CanvasSize): PooledTexture {
     const { gl } = this;
     const texture = this.pool.acquire('rgba16f', canvas.width, canvas.height);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, texture.framebuffer);
-    gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.disable(gl.BLEND);
+    this.prepareTarget(texture, canvas);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     return texture;
@@ -571,11 +652,8 @@ export class GpuCompositor {
     const { gl } = this;
     const copy = this.pool.acquire('rgba16f', canvas.width, canvas.height);
     try {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, copy.framebuffer);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.disable(gl.SCISSOR_TEST);
-      gl.disable(gl.BLEND);
-      this.copyProgram.use();
+      this.prepareTarget(copy, canvas);
+      this.useProgram(this.copyProgram);
       bindTexture(gl, BACKDROP_UNIT, source);
       drawFullscreenTriangle(gl);
       this.onDraw();
@@ -604,20 +682,17 @@ export class GpuCompositor {
     const { canvas } = input;
     const target = this.pool.acquire('rgba16f', canvas.width, canvas.height);
     try {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.disable(gl.SCISSOR_TEST);
-      gl.disable(gl.BLEND);
+      this.prepareTarget(target, canvas);
       const program = input.clipped ? this.clippedProgram : this.program;
-      program.use();
+      this.useProgram(program);
       bindTexture(gl, BACKDROP_UNIT, input.backdrop);
       bindTexture(gl, LAYER_UNIT, input.source);
       bindTexture(gl, MASK_UNIT, input.mask ?? this.noMask);
-      gl.uniform1i(program.uniform('u_hasMask'), input.mask ? 1 : 0);
-      gl.uniform1f(program.uniform('u_opacity'), input.opacity);
-      gl.uniform2i(program.uniform('u_layerOffset'), input.offsetX, input.offsetY);
-      gl.uniform2i(program.uniform('u_layerSize'), input.sourceWidth, input.sourceHeight);
-      gl.uniform1i(program.uniform('u_mode'), BLEND_MODE_INDEX[input.blendMode]);
+      this.uniform1i(program, 'u_hasMask', input.mask ? 1 : 0);
+      this.uniform1f(program, 'u_opacity', input.opacity);
+      this.uniform2i(program, 'u_layerOffset', input.offsetX, input.offsetY);
+      this.uniform2i(program, 'u_layerSize', input.sourceWidth, input.sourceHeight);
+      this.uniform1i(program, 'u_mode', BLEND_MODE_INDEX[input.blendMode]);
       drawFullscreenTriangle(gl);
       this.onDraw();
       return target;
@@ -638,23 +713,17 @@ export class GpuCompositor {
     let luts: CurveLutTextures | null = null;
     try {
       if (step.curveLuts) luts = this.uploadCurveLuts(step.curveLuts);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.disable(gl.SCISSOR_TEST);
-      gl.disable(gl.BLEND);
-      this.adjustmentProgram.use();
+      this.prepareTarget(target, canvas);
+      this.useProgram(this.adjustmentProgram);
       bindTexture(gl, BACKDROP_UNIT, backdrop);
       bindTexture(gl, MASK_UNIT, step.mask ?? this.noMask);
       bindTexture(gl, CURVE_RGB_UNIT, luts?.rgb ?? this.identityCurveLut);
       bindTexture(gl, CURVE_R_UNIT, luts?.r ?? this.identityCurveLut);
       bindTexture(gl, CURVE_G_UNIT, luts?.g ?? this.identityCurveLut);
       bindTexture(gl, CURVE_B_UNIT, luts?.b ?? this.identityCurveLut);
-      gl.uniform1i(this.adjustmentProgram.uniform('u_hasMask'), step.mask ? 1 : 0);
-      gl.uniform1f(this.adjustmentProgram.uniform('u_opacity'), step.layer.opacity);
-      gl.uniform1i(
-        this.adjustmentProgram.uniform('u_mode'),
-        BLEND_MODE_INDEX[step.layer.blendMode],
-      );
+      this.uniform1i(this.adjustmentProgram, 'u_hasMask', step.mask ? 1 : 0);
+      this.uniform1f(this.adjustmentProgram, 'u_opacity', step.layer.opacity);
+      this.uniform1i(this.adjustmentProgram, 'u_mode', BLEND_MODE_INDEX[step.layer.blendMode]);
       this.setAdjustmentUniforms(step.layer);
       drawFullscreenTriangle(gl);
       this.onDraw();
@@ -678,16 +747,13 @@ export class GpuCompositor {
     const { gl } = this;
     const target = this.pool.acquire('rgba16f', canvas.width, canvas.height);
     try {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.disable(gl.SCISSOR_TEST);
-      gl.disable(gl.BLEND);
-      this.passThroughProgram.use();
+      this.prepareTarget(target, canvas);
+      this.useProgram(this.passThroughProgram);
       bindTexture(gl, BACKDROP_UNIT, before);
       bindTexture(gl, LAYER_UNIT, after);
       bindTexture(gl, MASK_UNIT, mask ?? this.noMask);
-      gl.uniform1i(this.passThroughProgram.uniform('u_hasMask'), mask ? 1 : 0);
-      gl.uniform1f(this.passThroughProgram.uniform('u_opacity'), opacity);
+      this.uniform1i(this.passThroughProgram, 'u_hasMask', mask ? 1 : 0);
+      this.uniform1f(this.passThroughProgram, 'u_opacity', opacity);
       drawFullscreenTriangle(gl);
       this.onDraw();
       return target;
@@ -715,6 +781,9 @@ export class GpuCompositor {
     gl.activeTexture(gl.TEXTURE0);
     gl.useProgram(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.disable(gl.SCISSOR_TEST);
+    this.activeProgram = null;
+    this.drawSurfaceKey = null;
   }
 
   /** The first index whose fragment differs from the previous composite, or -1 if unknown. */
@@ -1076,6 +1145,41 @@ function requireTexture(textureFor: TextureLookup, id: BufferId, layerId: string
   const texture = textureFor(id);
   if (!texture) throw new Error(`Buffer ${id} of layer ${layerId} is missing`);
   return texture;
+}
+
+interface CompositeCanvas extends CanvasSize {
+  /** Dirty document rectangle being recomputed, or null for a full composite. */
+  readonly region: Rect | null;
+}
+
+/** The draw context of one composite: full-canvas, or clipped to one dirty document rectangle. */
+function compositeCanvas(canvas: CanvasSize, region?: Rect): CompositeCanvas {
+  if (!region) return { ...canvas, region: null };
+  const valid =
+    [region.x, region.y, region.width, region.height].every(Number.isInteger) &&
+    region.x >= 0 &&
+    region.y >= 0 &&
+    region.width >= 1 &&
+    region.height >= 1 &&
+    region.x + region.width <= canvas.width &&
+    region.y + region.height <= canvas.height;
+  if (!valid) {
+    throw new RangeError(
+      `Composite region ${JSON.stringify(region)} is outside the ${canvas.width}x${canvas.height} canvas.`,
+    );
+  }
+  return { ...canvas, region };
+}
+
+/** Restricts rasterization to the composite's dirty rectangle (full canvas when there is none). */
+function applyScissor(gl: WebGL2RenderingContext, canvas: CanvasSize): void {
+  const region = (canvas as CompositeCanvas).region;
+  if (!region) {
+    gl.disable(gl.SCISSOR_TEST);
+    return;
+  }
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(region.x, region.y, region.width, region.height);
 }
 
 function bindTexture(gl: WebGL2RenderingContext, unit: number, texture: PooledTexture): void {

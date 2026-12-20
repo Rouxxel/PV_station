@@ -25,6 +25,25 @@ test('cached and uncached renders are byte-identical across 50 mixed edits', asy
   expect(result.cacheMisses).toBeGreaterThan(0);
 });
 
+test('metadata-only document edits reuse the retained composite', async ({ page }) => {
+  const result = await page.evaluate(() =>
+    (window.__harness?.['compositeCache'] as CacheHarness).metadataCompositeReused(),
+  );
+  expect(result.compositeCount).toBe(1);
+  expect(result.identical).toBe(true);
+});
+
+test('dirty-region stroke previews are byte-identical to full recomposites', async ({ page }) => {
+  const result = await page.evaluate(() =>
+    (window.__harness?.['compositeCache'] as CacheHarness).strokePreviewByteIdentical(),
+  );
+  expect(result.steps).toBe(5);
+  // Four non-empty batches patch the retained composite; the empty batch proves spacing-only
+  // input frames do not disturb it. Any fallback to a full recomposite would make this count 0.
+  expect(result.patchCount).toBe(4);
+  expect(result.mismatches).toEqual([]);
+});
+
 test('the layers below a dragged adjustment composite once per drag, not once per frame', async ({
   page,
 }) => {
