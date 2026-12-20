@@ -1,5 +1,5 @@
-// Whole-document image operations (Crop, Image Size and Canvas Size; Rotate, Flip, Trim and
-// Reveal All extend this module). Every operation is pure: it takes the document and its buffers
+// Whole-document image operations (Crop, Image Size, Canvas Size, Rotate, Flip, Trim and
+// Reveal All). Every operation is pure: it takes the document and its buffers
 // and returns the new document plus the buffers it changed, never mutating its inputs.
 //
 // Shared contract (`ImageOpResult`):
@@ -23,9 +23,11 @@
 //   outside `[0, size]` are removed.
 // - The selection is cut to the new canvas too; nothing left selected = no selection (null).
 //
-// Image Size (`imageSize`) and Canvas Size (`canvasSize`) document their rules on the functions.
+// Image Size (`imageSize`), Canvas Size (`canvasSize`) and the later exact/canvas-bounds
+// operations document their rules on the functions.
 
 import type { Rgb } from '../color/convert';
+import { compositeDocument } from '../compositing/reference';
 import { resample, resampleAlpha, type ResampleMethod } from '../geometry/resample';
 import type { Mat3 } from '../geometry/viewport';
 import { computeBounds } from '../selection/selection';
@@ -527,6 +529,440 @@ export function canvasSize(
     height,
     layers: visit(doc.layers),
     guides,
+    selection,
+  };
+  return { doc: next, buffers: changed };
+}
+
+// --- Rotate and Flip -------------------------------------------------------------------------
+
+/** Exact canvas rotations (no resampling). */
+export type RotateCanvasRotation = '90cw' | '90ccw' | '180';
+
+/** Exact canvas flips (no resampling). */
+export type FlipCanvasAxis = 'horizontal' | 'vertical';
+
+type ExactPixelOp = 'rotate-cw' | 'rotate-ccw' | 'rotate-180' | 'flip-horizontal' | 'flip-vertical';
+
+function exactDimensions(
+  width: number,
+  height: number,
+  op: ExactPixelOp,
+): { width: number; height: number } {
+  return op === 'rotate-cw' || op === 'rotate-ccw'
+    ? { width: height, height: width }
+    : { width, height };
+}
+
+/**
+ * Exact whole-pixel permutation of a `width` × `height` buffer. The output array has the same
+ * concrete typed-array type as the input; no sample is interpolated or otherwise changed.
+ */
+function permuteExact<T extends Pixels>(
+  pixels: T,
+  width: number,
+  height: number,
+  channels: number,
+  op: ExactPixelOp,
+): T {
+  const { width: outWidth, height: outHeight } = exactDimensions(width, height, op);
+  const out = new (pixels.constructor as new (length: number) => T)(
+    outWidth * outHeight * channels,
+  );
+  // Destination coordinates are affine in the source coordinates with coefficients in {-1,0,1}.
+  let ax = 0;
+  let bx = 0;
+  let cx = 0;
+  let ay = 0;
+  let by = 0;
+  let cy = 0;
+  switch (op) {
+    case 'rotate-cw':
+      bx = -1;
+      cx = height - 1;
+      ay = 1;
+      break;
+    case 'rotate-ccw':
+      bx = 1;
+      ay = -1;
+      cy = width - 1;
+      break;
+    case 'rotate-180':
+      ax = -1;
+      cx = width - 1;
+      by = -1;
+      cy = height - 1;
+      break;
+    case 'flip-horizontal':
+      ax = -1;
+      cx = width - 1;
+      by = 1;
+      break;
+    case 'flip-vertical':
+      ax = 1;
+      by = -1;
+      cy = height - 1;
+      break;
+  }
+  for (let y = 0; y < height; y++) {
+    const rowX = cx + bx * y;
+    const rowY = cy + by * y;
+    for (let x = 0; x < width; x++) {
+      const dx = rowX + ax * x;
+      const dy = rowY + ay * x;
+      const source = (y * width + x) * channels;
+      const target = (dy * outWidth + dx) * channels;
+      for (let c = 0; c < channels; c++) out[target + c] = pixels[source + c]!;
+    }
+  }
+  return out;
+}
+
+function transformPixelPlacement(
+  layer: PixelLayer,
+  docWidth: number,
+  docHeight: number,
+  op: ExactPixelOp,
+): { width: number; height: number; offsetX: number; offsetY: number } {
+  switch (op) {
+    case 'rotate-cw':
+      return {
+        width: layer.height,
+        height: layer.width,
+        offsetX: docHeight - layer.offsetY - layer.height,
+        offsetY: layer.offsetX,
+      };
+    case 'rotate-ccw':
+      return {
+        width: layer.height,
+        height: layer.width,
+        offsetX: layer.offsetY,
+        offsetY: docWidth - layer.offsetX - layer.width,
+      };
+    case 'rotate-180':
+      return {
+        width: layer.width,
+        height: layer.height,
+        offsetX: docWidth - layer.offsetX - layer.width,
+        offsetY: docHeight - layer.offsetY - layer.height,
+      };
+    case 'flip-horizontal':
+      return {
+        width: layer.width,
+        height: layer.height,
+        offsetX: docWidth - layer.offsetX - layer.width,
+        offsetY: layer.offsetY,
+      };
+    case 'flip-vertical':
+      return {
+        width: layer.width,
+        height: layer.height,
+        offsetX: layer.offsetX,
+        offsetY: docHeight - layer.offsetY - layer.height,
+      };
+  }
+}
+
+/** Continuous document-coordinate transform of one guide (`axis: 'x'` is a vertical guide). */
+function transformGuide(
+  guide: Guide,
+  docWidth: number,
+  docHeight: number,
+  op: ExactPixelOp,
+): Guide {
+  switch (op) {
+    case 'rotate-cw':
+      return guide.axis === 'x'
+        ? { ...guide, axis: 'y', position: guide.position }
+        : { ...guide, axis: 'x', position: docHeight - guide.position };
+    case 'rotate-ccw':
+      return guide.axis === 'x'
+        ? { ...guide, axis: 'y', position: docWidth - guide.position }
+        : { ...guide, axis: 'x', position: guide.position };
+    case 'rotate-180':
+      return {
+        ...guide,
+        position: (guide.axis === 'x' ? docWidth : docHeight) - guide.position,
+      };
+    case 'flip-horizontal':
+      return guide.axis === 'x' ? { ...guide, position: docWidth - guide.position } : { ...guide };
+    case 'flip-vertical':
+      return guide.axis === 'y' ? { ...guide, position: docHeight - guide.position } : { ...guide };
+  }
+}
+
+function transformSelectionExact(
+  selection: Selection | null,
+  doc: Document,
+  op: ExactPixelOp,
+): Selection | null {
+  if (!selection || selection.width !== doc.width || selection.height !== doc.height) return null;
+  const { width, height } = exactDimensions(doc.width, doc.height, op);
+  const alpha = permuteExact(selection.alpha, doc.width, doc.height, 1, op);
+  const bounds = computeBounds(alpha, width, height);
+  return bounds ? { width, height, alpha, bounds } : null;
+}
+
+/**
+ * Applies one exact pixel permutation to every pixel-layer buffer, every document-sized mask and
+ * the selection, and maps layer offsets and guides through the same canvas transform. Pixel
+ * layers keep their whole buffers, including pixels outside the canvas.
+ */
+function exactCanvasTransform(
+  doc: Document,
+  buffers: BufferSource,
+  op: ExactPixelOp,
+): ImageOpResult {
+  const { width, height } = exactDimensions(doc.width, doc.height, op);
+  const changed = new Map<BufferId, Pixels>();
+
+  const transformMask = (layer: Layer): void => {
+    if (!layer.mask || changed.has(layer.mask.buffer)) return;
+    const id = layer.mask.buffer;
+    const pixels = requireBuffer(buffers, id, doc.width * doc.height);
+    changed.set(id, permuteExact(pixels, doc.width, doc.height, 1, op));
+  };
+
+  const visit = (layers: readonly Layer[]): Layer[] =>
+    layers.map((layer): Layer => {
+      transformMask(layer);
+      if (layer.kind === 'group') return { ...layer, children: visit(layer.children) };
+      if (layer.kind !== 'pixel') return layer;
+      const pixels = requireBuffer(buffers, layer.buffer, layer.width * layer.height * 4);
+      changed.set(layer.buffer, permuteExact(pixels, layer.width, layer.height, 4, op));
+      return { ...layer, ...transformPixelPlacement(layer, doc.width, doc.height, op) };
+    });
+
+  const next: Document = {
+    ...doc,
+    width,
+    height,
+    layers: visit(doc.layers),
+    guides: doc.guides.map((guide) => transformGuide(guide, doc.width, doc.height, op)),
+    selection: transformSelectionExact(doc.selection, doc, op),
+  };
+  return { doc: next, buffers: changed };
+}
+
+/**
+ * Image > Rotate Canvas: an exact 90° clockwise, 90° counter-clockwise or 180° permutation of
+ * the whole canvas. Width and height swap for the quarter turns; no resampling takes place.
+ */
+export function rotateCanvas(
+  doc: Document,
+  buffers: BufferSource,
+  rotation: RotateCanvasRotation,
+): ImageOpResult {
+  const op = rotation === '90cw' ? 'rotate-cw' : rotation === '90ccw' ? 'rotate-ccw' : 'rotate-180';
+  return exactCanvasTransform(doc, buffers, op);
+}
+
+/** Image > Flip Canvas Horizontal / Vertical: an exact mirror of the whole canvas. */
+export function flipCanvas(
+  doc: Document,
+  buffers: BufferSource,
+  axis: FlipCanvasAxis,
+): ImageOpResult {
+  return exactCanvasTransform(
+    doc,
+    buffers,
+    axis === 'horizontal' ? 'flip-horizontal' : 'flip-vertical',
+  );
+}
+
+// --- Trim ------------------------------------------------------------------------------------
+
+/** What Trim removes: transparent border pixels, or pixels exactly equal to the top-left one. */
+export type TrimBasedOn = 'transparent' | 'top-left-pixel';
+
+export interface TrimOptions {
+  basedOn: TrimBasedOn;
+  top: boolean;
+  bottom: boolean;
+  left: boolean;
+  right: boolean;
+}
+
+function stripUniform(
+  pixels: Uint8ClampedArray,
+  basedOn: TrimBasedOn,
+  key: readonly number[] | null,
+): boolean {
+  for (let i = 0; i < pixels.length; i += 4) {
+    if (basedOn === 'transparent') {
+      if (pixels[i + 3] !== 0) return false;
+    } else {
+      for (let c = 0; c < 4; c++) if (pixels[i + c] !== key?.[c]) return false;
+    }
+  }
+  return true;
+}
+
+function compositeStrip(doc: Document, buffers: BufferSource, rect: Rect): Uint8ClampedArray {
+  return compositeDocument(doc, buffers, { rect }).toStraightRgba8();
+}
+
+function rowUniform(
+  doc: Document,
+  buffers: BufferSource,
+  y: number,
+  basedOn: TrimBasedOn,
+  key: readonly number[] | null,
+): boolean {
+  return stripUniform(
+    compositeStrip(doc, buffers, { x: 0, y, width: doc.width, height: 1 }),
+    basedOn,
+    key,
+  );
+}
+
+function columnUniform(
+  doc: Document,
+  buffers: BufferSource,
+  x: number,
+  basedOn: TrimBasedOn,
+  key: readonly number[] | null,
+): boolean {
+  return stripUniform(
+    compositeStrip(doc, buffers, { x, y: 0, width: 1, height: doc.height }),
+    basedOn,
+    key,
+  );
+}
+
+/**
+ * Image > Trim: finds the maximal uniform border in the flattened visible composite and crops it
+ * away like Crop with Delete Cropped Pixels on. Each side is optional. A document whose whole
+ * canvas is uniform is left unchanged (a 0-sized document cannot exist), as is one without a
+ * removable border.
+ */
+export function trim(doc: Document, buffers: BufferSource, options: TrimOptions): ImageOpResult {
+  const key =
+    options.basedOn === 'top-left-pixel'
+      ? Array.from(compositeStrip(doc, buffers, { x: 0, y: 0, width: 1, height: 1 }))
+      : null;
+  let top = 0;
+  let bottom = 0;
+  let left = 0;
+  let right = 0;
+  if (options.top) {
+    while (top < doc.height && rowUniform(doc, buffers, top, options.basedOn, key)) top++;
+  }
+  if (options.bottom) {
+    while (
+      bottom < doc.height &&
+      rowUniform(doc, buffers, doc.height - 1 - bottom, options.basedOn, key)
+    ) {
+      bottom++;
+    }
+  }
+  if (options.left) {
+    while (left < doc.width && columnUniform(doc, buffers, left, options.basedOn, key)) left++;
+  }
+  if (options.right) {
+    while (
+      right < doc.width &&
+      columnUniform(doc, buffers, doc.width - 1 - right, options.basedOn, key)
+    ) {
+      right++;
+    }
+  }
+
+  // Photoshop refuses a trim that would consume the whole canvas; this is a no-op too.
+  if (left + right >= doc.width || top + bottom >= doc.height) {
+    return { doc, buffers: new Map() };
+  }
+  const rect = {
+    x: left,
+    y: top,
+    width: doc.width - left - right,
+    height: doc.height - top - bottom,
+  };
+  if (rect.x === 0 && rect.y === 0 && rect.width === doc.width && rect.height === doc.height) {
+    return { doc, buffers: new Map() };
+  }
+  return crop(doc, buffers, rect, { deleteCropped: true });
+}
+
+// --- Reveal All ------------------------------------------------------------------------------
+
+function collectPixelLayers(layers: readonly Layer[], into: PixelLayer[] = []): PixelLayer[] {
+  for (const layer of layers) {
+    if (layer.kind === 'pixel') into.push(layer);
+    if (layer.kind === 'group') collectPixelLayers(layer.children, into);
+  }
+  return into;
+}
+
+/**
+ * Image > Reveal All: grows the canvas to the union of the current canvas and every pixel layer's
+ * bounds — visible and hidden layers alike, so no pixels are ever discarded. Layer buffers are
+ * kept byte-for-byte and only offsets shift; document-sized masks are extended with white (the
+ * revealed area is not hidden), the selection is extended with transparency and guides shift.
+ * Returns the input document unchanged when nothing lies outside the canvas.
+ */
+export function revealAll(doc: Document, buffers: BufferSource): ImageOpResult {
+  const pixels = collectPixelLayers(doc.layers);
+  if (pixels.length === 0) return { doc, buffers: new Map() };
+  let minX = 0;
+  let minY = 0;
+  let maxX = doc.width;
+  let maxY = doc.height;
+  for (const layer of pixels) {
+    minX = Math.min(minX, layer.offsetX);
+    minY = Math.min(minY, layer.offsetY);
+    maxX = Math.max(maxX, layer.offsetX + layer.width);
+    maxY = Math.max(maxY, layer.offsetY + layer.height);
+  }
+  const left = Math.floor(minX);
+  const top = Math.floor(minY);
+  const right = Math.ceil(maxX);
+  const bottom = Math.ceil(maxY);
+  if (left === 0 && top === 0 && right === doc.width && bottom === doc.height) {
+    return { doc, buffers: new Map() };
+  }
+  const width = right - left;
+  const height = bottom - top;
+  assertDocumentSize(width, height);
+  const dx = -left;
+  const dy = -top;
+  const changed = new Map<BufferId, Pixels>();
+
+  const extendMask = (layer: Layer): void => {
+    if (!layer.mask || changed.has(layer.mask.buffer)) return;
+    const id = layer.mask.buffer;
+    const mask = requireBuffer(buffers, id, doc.width * doc.height);
+    changed.set(id, reframe(mask, doc.width, doc.height, width, height, dx, dy, 1, [255]));
+  };
+
+  const visit = (layers: readonly Layer[]): Layer[] =>
+    layers.map((layer): Layer => {
+      extendMask(layer);
+      if (layer.kind === 'group') return { ...layer, children: visit(layer.children) };
+      if (layer.kind !== 'pixel') return layer;
+      return { ...layer, offsetX: layer.offsetX + dx, offsetY: layer.offsetY + dy };
+    });
+
+  let selection = doc.selection;
+  if (selection) {
+    if (selection.width === doc.width && selection.height === doc.height) {
+      const alpha = reframe(selection.alpha, doc.width, doc.height, width, height, dx, dy, 1, [0]);
+      const bounds = computeBounds(alpha, width, height);
+      selection = bounds ? { width, height, alpha, bounds } : null;
+    } else {
+      selection = null;
+    }
+  }
+
+  const next: Document = {
+    ...doc,
+    width,
+    height,
+    layers: visit(doc.layers),
+    guides: doc.guides.map((guide) => ({
+      ...guide,
+      position: guide.position + (guide.axis === 'x' ? dx : dy),
+    })),
     selection,
   };
   return { doc: next, buffers: changed };
