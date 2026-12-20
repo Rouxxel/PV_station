@@ -118,6 +118,19 @@ describe('snapRect', () => {
       targetY: null,
     });
   });
+
+  it('can restrict box snapping to the edges', () => {
+    const targets = [x(100)];
+    const rect = { x: 75, y: 0, width: 40, height: 10 };
+    // The centre at 95 would reach x = 100, but neither edge is within range.
+    expect(snapRect(rect, targets, { zoom: 1 }).targetX).toBe(targets[0]);
+    expect(snapRect(rect, targets, { zoom: 1, rectCentre: false })).toEqual({
+      dx: 0,
+      dy: 0,
+      targetX: null,
+      targetY: null,
+    });
+  });
 });
 
 describe('snapTargets', () => {

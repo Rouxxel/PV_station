@@ -19,6 +19,7 @@ import { cropHandlePoints, setCropPreview } from '../render/passes/crop.pass';
 import { fitViewport } from '../app/canvas/viewportState';
 import { cropDocument } from '../state/actions/imageOps';
 import type { AppStore } from '../state/store';
+import { clearSnapDragLines, snapDragPoint, snapDragRect } from './shared/snapping';
 import type { Tool, ToolContext, ToolPointer } from './types';
 
 export const CROP_TOOL_ID = 'crop';
@@ -138,10 +139,23 @@ function sync(store: AppStore): void {
   show(store);
 }
 
-function snap(p: ToolPointer, doc: Document): Point {
+function canvasPoint(p: ToolPointer, doc: Document): Point {
   return {
-    x: clamp(Math.round(p.docX), 0, doc.width),
-    y: clamp(Math.round(p.docY), 0, doc.height),
+    x: clamp(p.docX, 0, doc.width),
+    y: clamp(p.docY, 0, doc.height),
+  };
+}
+
+/**
+ * A point snapped to targets, still clamped to the canvas. Snapped axes land exactly on their
+ * target; unsnapped axes stay whole-pixel. The snap threshold is evaluated before rounding, so
+ * it remains six screen pixels at every zoom.
+ */
+function snappedPoint(ctx: ToolContext, point: Point, axes?: readonly ('x' | 'y')[]): Point {
+  const snapped = snapDragPoint(ctx, point, axes ? { axes } : {});
+  return {
+    x: clamp(snapped.targetX ? snapped.x : Math.round(snapped.x), 0, ctx.doc.width),
+    y: clamp(snapped.targetY ? snapped.y : Math.round(snapped.y), 0, ctx.doc.height),
   };
 }
 
@@ -190,23 +204,52 @@ const HANDLE_EDGES: readonly (readonly [boolean, boolean, boolean, boolean])[] =
   [true, false, false, false],
 ];
 
-function dragRect(d: Drag, current: Point, doc: Document): Rect {
+function dragRect(d: Drag, p: ToolPointer, ctx: ToolContext): Rect {
+  const doc = ctx.doc;
+  const current = canvasPoint(p, doc);
   const r = d.startRect;
-  if (d.kind === 'new') return rectFrom(d.start.x, d.start.y, current.x, current.y);
+  if (d.kind === 'new') {
+    const end = snappedPoint(ctx, current);
+    return rectFrom(d.start.x, d.start.y, end.x, end.y);
+  }
   if (d.kind === 'move') {
-    return {
+    const raw = {
       ...r,
       x: clamp(r.x + current.x - d.start.x, 0, doc.width - r.width),
       y: clamp(r.y + current.y - d.start.y, 0, doc.height - r.height),
+    };
+    // Unsnapped axes keep the established whole-pixel move; snapped axes use the precise
+    // pointer position so the screen-pixel threshold is not quantised away by that rounding.
+    const base = {
+      x: clamp(r.x + Math.round(current.x) - Math.round(d.start.x), 0, doc.width - r.width),
+      y: clamp(r.y + Math.round(current.y) - Math.round(d.start.y), 0, doc.height - r.height),
+    };
+    // Crop rectangles snap by their edges only (their centre is not a crop affordance).
+    const snapped = snapDragRect(ctx, raw, { rectCentre: false });
+    return {
+      ...r,
+      x: snapped.targetX ? clamp(raw.x + snapped.dx, 0, doc.width - r.width) : base.x,
+      y: snapped.targetY ? clamp(raw.y + snapped.dy, 0, doc.height - r.height) : base.y,
     };
   }
   const [left, top, right, bottom] = HANDLE_EDGES[d.index]!;
   const dx = current.x - d.start.x;
   const dy = current.y - d.start.y;
-  const x0 = clamp(r.x + (left ? dx : 0), 0, doc.width);
-  const y0 = clamp(r.y + (top ? dy : 0), 0, doc.height);
-  const x1 = clamp(r.x + r.width + (right ? dx : 0), 0, doc.width);
-  const y1 = clamp(r.y + r.height + (bottom ? dy : 0), 0, doc.height);
+  let x0 = clamp(r.x + (left ? dx : 0), 0, doc.width);
+  let y0 = clamp(r.y + (top ? dy : 0), 0, doc.height);
+  let x1 = clamp(r.x + r.width + (right ? dx : 0), 0, doc.width);
+  let y1 = clamp(r.y + r.height + (bottom ? dy : 0), 0, doc.height);
+  // Snap the moving edge coordinate rather than the pointer itself: a press inside the handle's
+  // grab radius keeps its offset instead of jumping onto the handle.
+  const axes: ('x' | 'y')[] = [];
+  if (left || right) axes.push('x');
+  if (top || bottom) axes.push('y');
+  const probe = { x: left ? x0 : x1, y: top ? y0 : y1 };
+  const snapped = snappedPoint(ctx, probe, axes);
+  if (left) x0 = snapped.x;
+  if (right) x1 = snapped.x;
+  if (top) y0 = snapped.y;
+  if (bottom) y1 = snapped.y;
   return rectFrom(x0, y0, x1, y1);
 }
 
@@ -214,6 +257,7 @@ function reset(store: AppStore): boolean {
   const doc = activeDocument(store);
   const changed = drag !== null || (state !== null && !state.pristine);
   drag = null;
+  clearSnapDragLines();
   state = doc ? wholeCanvas(doc) : null;
   show(store);
   return changed;
@@ -272,23 +316,25 @@ export const tool: Tool = {
     unsubscribe = null;
     state = null;
     drag = null;
+    clearSnapDragLines();
     setCropPreview(null);
   },
   onPointerDown(p, ctx) {
     if (p.pointerType === 'mouse' && (p.buttons & 1) === 0) return;
     const s = ensureState(ctx.doc);
-    const point = snap(p, ctx.doc);
+    const point = canvasPoint(p, ctx.doc);
     const handle = hitHandle(p, ctx, s.rect);
     let kind: DragKind;
     if (handle >= 0) kind = { kind: 'handle', index: handle };
     else if (!s.pristine && inside({ x: p.docX, y: p.docY }, s.rect)) kind = { kind: 'move' };
     else kind = { kind: 'new' };
-    drag = { ...kind, pointerId: p.pointerId, start: point, startRect: { ...s.rect } };
+    const start = kind.kind === 'new' ? snappedPoint(ctx, point) : point;
+    drag = { ...kind, pointerId: p.pointerId, start, startRect: { ...s.rect } };
     show(ctx.actions.store);
   },
   onPointerMove(p, ctx) {
     if (!drag || p.pointerId !== drag.pointerId || !matches(ctx.doc)) return;
-    const rect = dragRect(drag, snap(p, ctx.doc), ctx.doc);
+    const rect = dragRect(drag, p, ctx);
     if (drag.kind === 'new' && (rect.width === 0 || rect.height === 0)) return;
     state!.rect = rect;
     state!.pristine = false;
@@ -296,9 +342,10 @@ export const tool: Tool = {
   },
   onPointerUp(p, ctx) {
     if (!drag || p.pointerId !== drag.pointerId || !matches(ctx.doc)) return;
-    const rect = dragRect(drag, snap(p, ctx.doc), ctx.doc);
+    const rect = dragRect(drag, p, ctx);
     const kind = drag.kind;
     drag = null;
+    clearSnapDragLines();
     if (rect.width === 0 || rect.height === 0) {
       // A click (or a collapsed rectangle): back to the whole canvas.
       if (kind === 'new') state = wholeCanvas(ctx.doc);

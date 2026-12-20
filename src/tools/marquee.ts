@@ -34,6 +34,7 @@ import {
   isQuickMaskState,
 } from '../state/actions/selection';
 import { getAppStore, type AppStore } from '../state/store';
+import { clearSnapDragLines, snapDragPoint } from './shared/snapping';
 import type { Tool, ToolContext, ToolOption, ToolOptionValues, ToolPointer } from './types';
 
 export type MarqueeShape = 'rect' | 'ellipse';
@@ -211,8 +212,17 @@ interface Drag {
   latchAlt: boolean;
 }
 
-function snap(p: ToolPointer): Point {
-  return { x: Math.round(p.docX), y: Math.round(p.docY) };
+/**
+ * The pointer as a marquee coordinate: snapped axes land exactly on their target, unsnapped
+ * axes keep the tool's whole-document-pixel grid (the snap threshold is evaluated before rounding,
+ * so six screen pixels mean the same thing at every zoom).
+ */
+function snappedPixel(ctx: ToolContext, p: ToolPointer): Point {
+  const snapped = snapDragPoint(ctx, { x: p.docX, y: p.docY });
+  return {
+    x: snapped.targetX ? snapped.x : Math.round(snapped.x),
+    y: snapped.targetY ? snapped.y : Math.round(snapped.y),
+  };
 }
 
 function geometry(options: ToolOptionValues, constrain: boolean, fromCentre: boolean) {
@@ -243,11 +253,16 @@ export function createMarqueeTool(shape: MarqueeShape): Tool {
     if (drag.latchAlt && !p.altKey) drag.latchAlt = false;
     const constrain = p.shiftKey && !drag.latchShift;
     const fromCentre = p.altKey && !drag.latchAlt;
-    return marqueeRect(drag.start, snap(p), geometry(ctx.options, constrain, fromCentre));
+    return marqueeRect(
+      drag.start,
+      snappedPixel(ctx, p),
+      geometry(ctx.options, constrain, fromCentre),
+    );
   }
 
   function cancel(): void {
     drag = null;
+    clearSnapDragLines();
     setSelectionPreview(null);
   }
 
@@ -269,9 +284,10 @@ export function createMarqueeTool(shape: MarqueeShape): Tool {
         activeSelection(ctx.doc) !== null,
         ctx.actions.store,
       );
+      const start = snappedPixel(ctx, p);
       drag = {
         pointerId: p.pointerId,
-        start: snap(p),
+        start,
         mode: picked.mode,
         latchShift: picked.usedShift,
         latchAlt: picked.usedAlt,

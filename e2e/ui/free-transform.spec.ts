@@ -389,6 +389,13 @@ test('Esc after handle drags and numeric edits leaves the pixels byte-identical'
   const id = await openFixture(page, block());
   const before = await layerPixels(page);
   const labelBefore = (await historyState(page)).undoLabel;
+  // This test checks exact drag deltas, not snapping; at 1000 % the document centre is within
+  // the six-screen-pixel snap threshold of the small drag below.
+  await page.evaluate(async () => {
+    const storeModule = (await import('/src/state/store.ts' as string)) as StoreModule;
+    const store = storeModule.getAppStore();
+    store.setState({ ui: { ...store.getState().ui, snap: false } });
+  });
   await freeTransform(page);
   // Drag the bottom-right corner handle out (proportional), then the box itself, then rotate.
   await mouseDrag(page, id, [

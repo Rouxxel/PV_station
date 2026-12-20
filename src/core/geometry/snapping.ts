@@ -33,6 +33,8 @@ export interface SnapOptions {
   thresholdScreenPx?: number;
   /** `false` (snapping switched off) returns the input unchanged. Defaults to true. */
   enabled?: boolean;
+  /** Whether `snapRect` also tries the box's centre lines. Defaults to true. */
+  rectCentre?: boolean;
 }
 
 export interface SnapResult {
@@ -121,8 +123,13 @@ export function snapRect(
   targets: readonly SnapTarget[],
   options: SnapOptions,
 ): RectSnapResult {
-  const xs = [rect.x, rect.x + rect.width / 2, rect.x + rect.width];
-  const ys = [rect.y, rect.y + rect.height / 2, rect.y + rect.height];
+  const centre = options.rectCentre !== false;
+  const xs = centre
+    ? [rect.x, rect.x + rect.width / 2, rect.x + rect.width]
+    : [rect.x, rect.x + rect.width];
+  const ys = centre
+    ? [rect.y, rect.y + rect.height / 2, rect.y + rect.height]
+    : [rect.y, rect.y + rect.height];
   const x = nearest(xs, 'x', targets, options);
   const y = nearest(ys, 'y', targets, options);
   return {
