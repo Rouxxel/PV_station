@@ -26,16 +26,22 @@
 
 //   changes no pixel records nothing.
 
-// - Quick Mask: while it is on, Fill and Stroke are disabled (`canFill`/`canStroke` false, the
+// - Quick Mask: while it is on, Fill and the Gradient paint the Quick Mask buffer instead of a
 
-//   actions return false). The selection is being edited as the Quick Mask buffer then, so
+//   layer (PRD §2.6): grey levels (the colour's luminance) over the whole buffer, no selection
 
-//   neither a layer fill nor a selection-shaped stroke would be what the user sees.
+//   clip, one `Fill`/`Gradient` step recorded by `commitQuickMaskStroke` (`marksDirty: false`).
+
+//   Stroke and the Paint Bucket (`fillRegion`) stay disabled in Quick Mask (`canStroke` false,
+
+//   the actions return false): a selection-shaped band or a flood region of the layer pixels
+
+//   would not be what the user sees while editing the selection as a mask.
 
 // - Gradient (the Gradient tool): `applyGradient` runs the same pipeline with a gradient source
 //   (`src/core/fill/gradient.ts`): coverage = the selection (or the whole target), one `Gradient`
-//   step, disabled in Quick Mask like Fill. Its points arrive in document px and are moved into
-//   the target's pixels (layer offset) before the engine runs; the block origin goes with them.
+//   step. Its points arrive in document px and are moved into the target's pixels (layer
+//   offset) before the engine runs; the block origin goes with them.
 
 import { findLayer } from '../../core/document/ops';
 
@@ -74,7 +80,13 @@ import { getPaintTarget } from './masks';
 
 import { resolveTarget, selectionClip } from './paint';
 
-import { activeSelection, isQuickMask, isQuickMaskState } from './selection';
+import {
+  activeSelection,
+  commitQuickMaskStroke,
+  isQuickMask,
+  isQuickMaskState,
+  quickMaskAlpha,
+} from './selection';
 
 export type { StrokeLocation } from '../../core/fill/fillReference';
 
@@ -201,24 +213,34 @@ function activeDoc(state: AppState): [string, Document] | null {
   return id === null || !entry ? null : [id, entry.doc];
 }
 
-/** Whether Edit > Fill can run: an active document whose paint target accepts pixels. */
+/**
+ * Whether Edit > Fill can run: an active document whose paint target accepts pixels, or one in
+ * Quick Mask (the fill paints the Quick Mask buffer).
+ */
 
 export function canFill(state: AppState): boolean {
   const active = activeDoc(state);
 
-  if (!active || isQuickMaskState(state)) return false;
+  if (!active) return false;
+
+  if (isQuickMaskState(state)) return true;
 
   const [id, doc] = active;
 
   return resolveTarget(doc, getPaintTarget(id, doc)) !== null;
 }
 
-/** Whether Edit > Stroke can run: as Fill, plus an active selection. */
+/** Whether Edit > Stroke can run: as Fill, plus an active selection; never in Quick Mask. */
 
 export function canStroke(state: AppState): boolean {
   const active = activeDoc(state);
 
-  return active !== null && activeSelection(active[1]) !== null && canFill(state);
+  return (
+    active !== null &&
+    !isQuickMaskState(state) &&
+    activeSelection(active[1]) !== null &&
+    canFill(state)
+  );
 }
 
 /** True when the active layer is locked (the reason Fill/Stroke refuse). */
@@ -288,6 +310,52 @@ export function blockFillReference(
   return isGradientFill(fill)
     ? gradientBlockReference(block, coverage, fill)
     : fillBlockReference(block, coverage, fill);
+}
+
+/** Runs `fill` on `block` with `fillEngine`, falling back to the CPU reference. */
+function runFill(
+  block: FillBlock,
+  coverage: Uint8Array | null,
+  fill: BlockFill,
+  fillEngine: FillEngine | null,
+): Uint8Array | Uint8ClampedArray {
+  let filled: Uint8Array | Uint8ClampedArray | null = null;
+  if (fillEngine) {
+    try {
+      filled = fillEngine(block, coverage, fill);
+    } catch (error) {
+      console.error(error);
+      filled = null;
+    }
+  }
+  if (filled && filled.length === block.pixels.length) {
+    keepUncovered(filled, block, coverage);
+    return filled;
+  }
+  return blockFillReference(block, coverage, fill);
+}
+
+/**
+ * Quick Mask: fills the whole Quick Mask buffer (grey levels, no selection clip) with
+ * `docFill` and records one clean step labelled `label`. Resolves to false outside Quick Mask
+ * or when no value would change.
+ */
+async function fillQuickMask(
+  label: string,
+  docFill: BlockFill,
+  store: AppStore,
+  fillEngine: FillEngine | null,
+): Promise<boolean> {
+  const active = activeDoc(store.getState());
+  const before = quickMaskAlpha(store);
+  if (!active || !before) return false;
+  const { width, height } = active[1];
+  const rect = { x: 0, y: 0, width, height };
+  const block: FillBlock = { pixels: before.slice(), width, height, channels: 1 };
+  const filled = runFill(block, null, placeFill(docFill, 0, 0, rect), fillEngine);
+  if (sameBytes(filled, before)) return false;
+  const after = filled instanceof Uint8Array ? filled : new Uint8Array(filled);
+  return commitQuickMaskStroke(label, rect, before, after, store);
 }
 
 /**
@@ -366,23 +434,7 @@ async function fillTarget(
 
   const fill = placeFill(docFill, target.offsetX, target.offsetY, rect);
 
-  let filled: Uint8Array | Uint8ClampedArray | null = null;
-
-  if (fillEngine) {
-    try {
-      filled = fillEngine(block, blockCoverage, fill);
-    } catch (error) {
-      console.error(error);
-
-      filled = null;
-    }
-  }
-
-  if (filled && filled.length === block.pixels.length) {
-    keepUncovered(filled, block, blockCoverage);
-  } else {
-    filled = blockFillReference(block, blockCoverage, fill);
-  }
+  const filled = runFill(block, blockCoverage, fill, fillEngine);
 
   if (sameBytes(filled, block.pixels)) return false;
 
@@ -399,7 +451,9 @@ async function fillTarget(
 
  * Edit > Fill: fills the selection (or the whole layer/mask without one) with the chosen
 
- * contents, opacity and blend mode as one `Fill` step. Resolves to false (changing nothing) when
+ * contents, opacity and blend mode as one `Fill` step; in Quick Mask it fills the whole Quick
+
+ * Mask buffer with the colour's luminance instead. Resolves to false (changing nothing) when
 
  * the target refuses, the colour is invalid or no pixel would change.
 
@@ -422,6 +476,10 @@ export async function fillSelection(
 
   if (!color) return false;
 
+  const solid: SolidFill = { color, opacity: options.opacity, blendMode: options.blendMode };
+
+  if (isQuickMask(store)) return fillQuickMask('Fill', solid, store, fillEngine);
+
   const selection = activeSelection(active[1]);
 
   return fillTarget(
@@ -429,7 +487,7 @@ export async function fillSelection(
 
     selection?.alpha ?? null,
 
-    { color, opacity: options.opacity, blendMode: options.blendMode },
+    solid,
 
     store,
 
@@ -525,8 +583,9 @@ export async function fillRegion(
 /**
  * The Gradient tool: fills the selection (or the whole layer/mask without one) with a linear or
  * radial gradient from the foreground colour to the background colour or to transparent, as
- * one `Gradient` step. Resolves to false (changing nothing) on a refusing target, in Quick Mask,
- * for invalid colours or when no pixel would change.
+ * one `Gradient` step; in Quick Mask it paints the whole Quick Mask buffer with the gradient's
+ * luminance instead. Resolves to false (changing nothing) on a refusing target, for invalid
+ * colours or when no pixel would change.
  */
 export async function applyGradient(
   options: GradientOptions,
@@ -540,16 +599,12 @@ export async function applyGradient(
   const bg = hexRgb(state.colors.bg);
   if (!fg || !bg) return false;
   const [from, to] = gradientStops(fg, bg, options.colors, options.reverse);
+  const fill: BlockFill = {
+    gradient: { shape: options.shape, start: options.start, end: options.end, from, to },
+    opacity: options.opacity,
+    blendMode: options.blendMode,
+  };
+  if (isQuickMask(store)) return fillQuickMask('Gradient', fill, store, fillEngine);
   const selection = activeSelection(active[1]);
-  return fillTarget(
-    'Gradient',
-    selection?.alpha ?? null,
-    {
-      gradient: { shape: options.shape, start: options.start, end: options.end, from, to },
-      opacity: options.opacity,
-      blendMode: options.blendMode,
-    },
-    store,
-    fillEngine,
-  );
+  return fillTarget('Gradient', selection?.alpha ?? null, fill, store, fillEngine);
 }

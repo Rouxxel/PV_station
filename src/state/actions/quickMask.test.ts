@@ -6,18 +6,36 @@ import type { StrokeParams, StrokeReadback, StrokeRenderer } from '../../tools/t
 import { createAppStore, type AppStore } from '../store';
 import { activateDocument, closeDocument, openLoadedDocument } from './documents';
 import { redo, undo } from './history';
+import {
+  applyGradient,
+  canFill,
+  canStroke,
+  fillRegion,
+  fillSelection,
+  strokeSelection,
+} from './fill';
 import { beginStroke, endStroke, strokeTo, type StrokeBrush } from './paint';
 import {
+  applySelectionShape,
+  canDeselect,
+  canInvertSelection,
+  canModifySelection,
+  canReselect,
   commitQuickMaskStroke,
+  deselect,
   ENTER_QUICK_MASK_LABEL,
   enterQuickMask,
   EXIT_QUICK_MASK_LABEL,
   exitQuickMask,
+  invertSelection,
   isQuickMask,
   isQuickMaskState,
   QUICK_MASK_BUFFER_ID,
   quickMaskAlpha,
   quickMaskBuffer,
+  modifySelection,
+  reselect,
+  selectAll,
   setSelection,
   toggleQuickMask,
 } from './selection';
@@ -197,5 +215,123 @@ describe('painting in Quick Mask', () => {
     );
     // Painting black over black changes nothing: no step.
     expect(await endStroke()).toBe(false);
+  });
+});
+
+describe('selection commands in Quick Mask', () => {
+  it('edit the Quick Mask buffer, one clean step each, and exit as the selection', () => {
+    const store = setup();
+    enterQuickMask(store);
+    const all = new Array(W * H).fill(255);
+    const none = new Array(W * H).fill(0);
+    expect(canDeselect(store.getState())).toBe(false);
+    expect(canInvertSelection(store.getState())).toBe(true);
+    expect(canModifySelection(store.getState())).toBe(false);
+
+    expect(selectAll(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(all);
+    expect(entry(store).history.undoLabel).toBe('Select All');
+    expect(entry(store).doc.selection).toBeNull();
+    expect(isQuickMask(store)).toBe(true);
+    // Nothing changes: no step.
+    expect(selectAll(store)).toBe(false);
+
+    expect(deselect(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(none);
+    expect(canReselect(store.getState())).toBe(true);
+    expect(reselect(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(all);
+    expect(invertSelection(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(none);
+    expect(invertSelection(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(all);
+
+    const shape = selectionFromAlpha(W, H, painted(new Uint8Array(W * H), RECT, 255));
+    expect(applySelectionShape(shape, 'new', 0, 'Rectangular Marquee', store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual([...shape.alpha]);
+    expect(applySelectionShape(shape, 'subtract', 0, 'Rectangular Marquee', store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(none);
+    expect(applySelectionShape(shape, 'add', 0, 'Rectangular Marquee', store)).toBe(true);
+    expect(modifySelection('expand', 1, store)).toBe(true);
+    expect(entry(store).history.undoLabel).toBe('Expand Selection');
+    const expanded = selectionFromAlpha(W, H, quickMaskAlpha(store)!);
+    expect(expanded.bounds).toEqual({ x: 1, y: 0, width: 5, height: 4 });
+    expect(entry(store).dirty).toBe(false);
+
+    expect(undo(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual([...shape.alpha]);
+    expect(redo(store)).toBe(true);
+
+    selectAll(store);
+    expect(exitQuickMask(store)).toBe(true);
+    expect(entry(store).doc.selection?.bounds).toEqual({ x: 0, y: 0, width: W, height: H });
+    expect(entry(store).dirty).toBe(false);
+  });
+});
+
+describe('Fill and Gradient in Quick Mask', () => {
+  it('paint grey levels into the whole buffer as clean steps; Stroke and the bucket refuse', async () => {
+    const store = setup();
+    const alpha = new Uint8Array(W * H);
+    alpha[0] = 255;
+    setSelection(selectionFromAlpha(W, H, alpha), 'Set Selection', store);
+    expect(canFill(store.getState())).toBe(false);
+    enterQuickMask(store);
+    expect(canFill(store.getState())).toBe(true);
+    expect(canStroke(store.getState())).toBe(false);
+
+    // No selection clip: the whole buffer turns 50 % grey.
+    expect(
+      await fillSelection({ contents: 'grey', opacity: 1, blendMode: 'normal' }, store, null),
+    ).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(new Array(W * H).fill(128));
+    expect(entry(store).history.undoLabel).toBe('Fill');
+    expect(entry(store).dirty).toBe(false);
+
+    const everything = new Uint8Array(W * H).fill(255);
+    expect(
+      await fillRegion(
+        'Paint Bucket',
+        everything,
+        { color: [255, 255, 255], opacity: 1, blendMode: 'normal' },
+        store,
+        null,
+      ),
+    ).toBe(false);
+    expect(
+      await strokeSelection(
+        { width: 1, location: 'inside', color: '#ffffff', opacity: 1, blendMode: 'normal' },
+        store,
+        null,
+      ),
+    ).toBe(false);
+
+    // Black (fg) → white (bg) from left to right.
+    expect(
+      await applyGradient(
+        {
+          shape: 'linear',
+          colors: 'fg-bg',
+          reverse: false,
+          start: { x: 0, y: 0 },
+          end: { x: W, y: 0 },
+          opacity: 1,
+          blendMode: 'normal',
+        },
+        store,
+        null,
+      ),
+    ).toBe(true);
+    expect(entry(store).history.undoLabel).toBe('Gradient');
+    const ramp = quickMaskAlpha(store)!;
+    for (let x = 1; x < W; x++) expect(ramp[x]!).toBeGreaterThan(ramp[x - 1]!);
+    for (let y = 1; y < H; y++) expect(ramp[y * W + 3]).toBe(ramp[3]);
+
+    expect(exitQuickMask(store)).toBe(true);
+    expect([...entry(store).doc.selection!.alpha]).toEqual([...ramp]);
+    expect(entry(store).dirty).toBe(false);
+    expect(undo(store)).toBe(true);
+    expect(undo(store)).toBe(true);
+    expect([...quickMaskAlpha(store)!]).toEqual(new Array(W * H).fill(128));
   });
 });

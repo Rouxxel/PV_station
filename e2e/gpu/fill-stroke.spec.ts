@@ -539,7 +539,9 @@ test('fill refuses a locked layer and fills masks with grey', async ({ page }) =
   expect(await buffer(page, 'mask-paint')).toEqual(result.after);
 });
 
-test('Fill and Stroke are disabled in Quick Mask', async ({ page }) => {
+test('in Quick Mask, Fill paints the Quick Mask buffer and Stroke is disabled', async ({
+  page,
+}) => {
   await openDocument(page);
 
   await selectRect(page, 8, 9, 23, 22);
@@ -563,7 +565,9 @@ test('Fill and Stroke are disabled in Quick Mask', async ({ page }) => {
 
     const enabled = [fill.canFill(state), fill.canStroke(state)];
 
-    const filled = await fill.fillSelection({ contents: 'black', opacity: 1, blendMode: 'normal' });
+    const filled = await fill.fillSelection({ contents: 'white', opacity: 1, blendMode: 'normal' });
+
+    const white = selection.quickMaskAlpha()!.every((v) => v === 255);
 
     const stroked = await fill.strokeSelection({
       width: 2,
@@ -581,15 +585,25 @@ test('Fill and Stroke are disabled in Quick Mask', async ({ page }) => {
 
     selection.exitQuickMask();
 
-    return { entered, enabled, filled, stroked, unchanged, after: fill.canFill(app.getState()) };
+    return {
+      entered,
+      enabled,
+      filled,
+      white,
+      stroked,
+      unchanged,
+      after: fill.canFill(app.getState()),
+    };
   });
 
   expect(result).toEqual({
     entered: true,
 
-    enabled: [false, false],
+    enabled: [true, false],
 
-    filled: false,
+    filled: true,
+
+    white: true,
 
     stroked: false,
 
