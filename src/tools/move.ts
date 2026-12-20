@@ -6,6 +6,8 @@
 // the canvas (menus, panels, tabs). Escape drops the whole float or drag. The work happens in
 // `state/actions/move`.
 
+import { findLayer } from '../core/document/ops';
+import type { Rect } from '../core/document/types';
 import {
   beginMove,
   cancelMove,
@@ -16,6 +18,8 @@ import {
   moveTo,
   nudge,
 } from '../state/actions/move';
+import { activeSelection } from '../state/actions/selection';
+import { clearSnapDragLines, snapDragRect, type ToolSnapOptions } from './shared/snapping';
 import type { Tool, ToolContext, ToolPointer } from './types';
 
 export const NUDGE_PX = 1;
@@ -47,6 +51,33 @@ export function dragDelta(dx: number, dy: number, shiftKey: boolean): [number, n
 
 let outsideWatch = false;
 
+interface MoveDrag {
+  pointerId: number;
+  x: number;
+  y: number;
+  rect: Rect;
+  targetOptions: ToolSnapOptions;
+}
+
+/** The geometry a Move drag translates: the layer bounds, or the floating selection's bounds. */
+function moveGeometry(ctx: ToolContext): { rect: Rect; targetOptions: ToolSnapOptions } | null {
+  const id = ctx.doc.activeLayerId;
+  const layer = id === null ? null : findLayer(ctx.doc.layers, id);
+  if (!layer || layer.kind !== 'pixel') return null;
+  const selection = activeSelection(ctx.doc);
+  const rect = selection
+    ? { ...selection.bounds }
+    : { x: layer.offsetX, y: layer.offsetY, width: layer.width, height: layer.height };
+  return {
+    rect,
+    targetOptions: {
+      excludeLayerIds: [layer.id],
+      // A floating selection must not snap to itself; otherwise it sticks in place.
+      selection: selection === null,
+    },
+  };
+}
+
 /**
  * Commits a float before a press outside the canvas acts (menus, panels, document tabs), so
  * their commands see the committed pixels. Installed once, on the first float.
@@ -67,16 +98,30 @@ function watchOutsidePresses(): void {
 }
 
 function createMoveTool(): Tool {
-  let drag: { pointerId: number; x: number; y: number } | null = null;
+  let drag: MoveDrag | null = null;
+
+  const update = (p: ToolPointer, ctx: ToolContext) => {
+    if (!drag || p.pointerId !== drag.pointerId) return;
+    const [dx, dy] = dragDelta(p.docX - drag.x, p.docY - drag.y, p.shiftKey);
+    const candidate = { ...drag.rect, x: drag.rect.x + dx, y: drag.rect.y + dy };
+    const constrained = p.shiftKey ? (Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y') : null;
+    const snapped = snapDragRect(ctx, candidate, {
+      ...drag.targetOptions,
+      ...(constrained ? { axes: [constrained] as const } : {}),
+    });
+    moveTo(dx + snapped.dx, dy + snapped.dy);
+  };
 
   const endDrag = () => {
     drag = null;
+    clearSnapDragLines();
     void endMove();
     if (isFloating()) watchOutsidePresses();
   };
 
   const commitAll = () => {
     drag = null;
+    clearSnapDragLines();
     if (isMoving()) void commitMove();
   };
 
@@ -93,15 +138,14 @@ function createMoveTool(): Tool {
       drag = null;
       // Reverts a drag still open (another pointer) and continues an open float.
       if (!beginMove(ctx.actions.store)) return;
-      drag = { pointerId: p.pointerId, x: p.docX, y: p.docY };
+      const geometry = moveGeometry(ctx);
+      if (!geometry) return;
+      drag = { pointerId: p.pointerId, x: p.docX, y: p.docY, ...geometry };
     },
-    onPointerMove(p: ToolPointer) {
+    onPointerMove: update,
+    onPointerUp(p: ToolPointer, ctx: ToolContext) {
       if (!drag || p.pointerId !== drag.pointerId) return;
-      moveTo(...dragDelta(p.docX - drag.x, p.docY - drag.y, p.shiftKey));
-    },
-    onPointerUp(p: ToolPointer) {
-      if (!drag || p.pointerId !== drag.pointerId) return;
-      moveTo(...dragDelta(p.docX - drag.x, p.docY - drag.y, p.shiftKey));
+      update(p, ctx);
       endDrag();
     },
     onKey(e: KeyboardEvent, ctx: ToolContext) {
@@ -112,6 +156,7 @@ function createMoveTool(): Tool {
       }
       if (e.key === 'Escape' && isMoving()) {
         drag = null;
+        clearSnapDragLines();
         cancelMove();
         return true;
       }

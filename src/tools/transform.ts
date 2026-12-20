@@ -12,12 +12,15 @@
 import type { ResampleMethod } from '../core/geometry/resample';
 import {
   hitTestTransform,
+  quadBounds,
   rotateByDrag,
   scaleByHandle,
+  transformQuad,
   type TransformFields,
   type TransformHit,
 } from '../core/geometry/transform';
 import type { Point } from '../core/geometry/viewport';
+import { activeSelection } from '../state/actions/selection';
 import {
   cancelTransform,
   commitTransform,
@@ -29,6 +32,12 @@ import {
   TRANSFORM_TOOL_ID,
 } from '../state/actions/transform';
 import { dragDelta, nudgeDelta } from './move';
+import {
+  clearSnapDragLines,
+  snapDragPoint,
+  snapDragRect,
+  type ToolSnapOptions,
+} from './shared/snapping';
 import type { Tool, ToolContext, ToolOption, ToolPointer } from './types';
 
 /** Handle grab radius and the rotate zone beyond it, in CSS px. */
@@ -111,21 +120,50 @@ export function transformHitAt(p: ToolPointer, ctx: ToolContext): TransformHit |
   );
 }
 
-function dragFields(drag: Drag, p: ToolPointer): TransformFields | null {
+/** Snap targets for the open session, leaving out the pixels being transformed themselves. */
+function transformSnapOptions(ctx: ToolContext): ToolSnapOptions {
+  const id = ctx.doc.activeLayerId;
+  return {
+    excludeLayerIds: id === null ? [] : [id],
+    // With a selection the session transforms that selection: it must not snap to itself.
+    selection: activeSelection(ctx.doc) === null,
+  };
+}
+
+function dragFields(drag: Drag, p: ToolPointer, ctx: ToolContext): TransformFields | null {
   const state = transformState();
   if (!state) return null;
   const to = { x: p.docX, y: p.docY };
+  const snapOptions = transformSnapOptions(ctx);
   switch (drag.hit.kind) {
-    case 'scale':
-      return scaleByHandle(state.source, drag.start, drag.hit.handle, to, {
-        proportional: !p.shiftKey,
-        fromCentre: p.altKey,
-      });
+    case 'scale': {
+      // A handle drag is driven by the pointer, so snapping the pointer snaps the dragged edge
+      // or corner while preserving the opposite-handle/centre anchoring of the scale gesture.
+      const snapped = snapDragPoint(ctx, to, snapOptions);
+      return scaleByHandle(
+        state.source,
+        drag.start,
+        drag.hit.handle,
+        { x: snapped.x, y: snapped.y },
+        {
+          proportional: !p.shiftKey,
+          fromCentre: p.altKey,
+        },
+      );
+    }
     case 'rotate':
+      clearSnapDragLines();
       return rotateByDrag(drag.start, drag.from, to, p.shiftKey);
     case 'move': {
       const [dx, dy] = dragDelta(to.x - drag.from.x, to.y - drag.from.y, p.shiftKey);
-      return { ...drag.start, x: drag.start.x + dx, y: drag.start.y + dy };
+      const moved = { ...drag.start, x: drag.start.x + dx, y: drag.start.y + dy };
+      const bounds = quadBounds(transformQuad(state.source, moved));
+      const constrained = p.shiftKey ? (Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y') : null;
+      const snapped = snapDragRect(ctx, bounds, {
+        ...snapOptions,
+        ...(constrained ? { axes: [constrained] as const } : {}),
+      });
+      return { ...moved, x: moved.x + snapped.dx, y: moved.y + snapped.dy };
     }
   }
 }
@@ -133,9 +171,9 @@ function dragFields(drag: Drag, p: ToolPointer): TransformFields | null {
 function createTransformTool(): Tool {
   let drag: Drag | null = null;
 
-  const update = (p: ToolPointer) => {
+  const update = (p: ToolPointer, ctx: ToolContext) => {
     if (!drag || p.pointerId !== drag.pointerId) return;
-    const next = dragFields(drag, p);
+    const next = dragFields(drag, p, ctx);
     if (next) setTransformFields(next);
   };
 
@@ -165,6 +203,7 @@ function createTransformTool(): Tool {
     ],
     onDeactivate() {
       drag = null;
+      clearSnapDragLines();
       // Switching tools commits; the session must not switch tools back.
       if (isTransforming()) void commitTransform({ restoreTool: false });
     },
@@ -177,19 +216,22 @@ function createTransformTool(): Tool {
       drag = { pointerId: p.pointerId, hit, start: state.fields, from: { x: p.docX, y: p.docY } };
     },
     onPointerMove: update,
-    onPointerUp(p) {
-      update(p);
+    onPointerUp(p, ctx) {
+      update(p, ctx);
       if (drag && p.pointerId === drag.pointerId) drag = null;
+      clearSnapDragLines();
     },
     onKey(e) {
       if (e.type !== 'keydown' || !isTransforming()) return false;
       if (e.key === 'Enter') {
         drag = null;
+        clearSnapDragLines();
         void commitTransform();
         return true;
       }
       if (e.key === 'Escape') {
         drag = null;
+        clearSnapDragLines();
         cancelTransform();
         return true;
       }
@@ -204,6 +246,7 @@ function createTransformTool(): Tool {
       }
       if (!PASSIVE_KEYS.has(e.key)) {
         drag = null;
+        clearSnapDragLines();
         void commitTransform();
       }
       return false;

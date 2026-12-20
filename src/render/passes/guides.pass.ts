@@ -10,9 +10,10 @@
 //   zoom levels, like the marching ants.
 // - Visibility: `setGuidesVisible` (View > Show Guides) hides the document's guides; the guide
 //   being dragged (`setGuideDrag`) is shown either way, and the original of a moved guide is
-//   hidden meanwhile.
-// - Redraws: `isDirty` reports a visibility or drag change; `subscribe` listeners are told so the
-//   view schedules a frame.
+//   hidden meanwhile. Transient snap lines (`setSnapLines`, the targets a tool drag is currently
+//   snapped to) are shown in the same style whether guides are visible or not.
+// - Redraws: `isDirty` reports a visibility, drag or snap-line change; `subscribe` listeners are
+//   told so the view schedules a frame.
 
 import type { Guide } from '../../core/document/types';
 import type { Viewport } from '../../core/geometry/viewport';
@@ -30,10 +31,18 @@ export interface GuideDrag {
   guideId: string | null;
 }
 
+/** A transient line marking a snap target during a tool drag. */
+export interface SnapLine {
+  axis: Guide['axis'];
+  /** Document px. */
+  position: number;
+}
+
 // ------------------------------------------------------------------ module state
 
 let visible = true;
 let drag: GuideDrag | null = null;
+let snapLines: readonly SnapLine[] = [];
 let version = 0;
 let drawnVersion = -1;
 const listeners = new Set<() => void>();
@@ -72,6 +81,29 @@ export function setGuideDrag(next: GuideDrag | null): void {
 
 export function getGuideDrag(): GuideDrag | null {
   return drag;
+}
+
+function sameSnapLines(a: readonly SnapLine[], b: readonly SnapLine[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((line, index) => line.axis === b[index]!.axis && line.position === b[index]!.position)
+  );
+}
+
+/**
+ * Shows the snap targets hit by the current tool drag (null/empty hides them). The pass copies
+ * the lines; they are transient overlay state, never document state.
+ */
+export function setSnapLines(next: readonly SnapLine[] | null): void {
+  const lines = next ? next.map((line) => ({ ...line })) : [];
+  if (sameSnapLines(lines, snapLines)) return;
+  snapLines = lines;
+  changed();
+}
+
+/** The snap lines currently shown (pass state; assertions may read it during a drag). */
+export function getSnapLines(): readonly SnapLine[] {
+  return snapLines;
 }
 
 /**
@@ -167,6 +199,7 @@ function draw(ctx: OverlayPassContext): void {
     ? document.guides.filter((guide) => guide.id !== drag?.guideId)
     : [];
   if (drag && drag.position !== null) shown.push({ axis: drag.axis, position: drag.position });
+  shown.push(...snapLines);
   const segments = guideSegments(viewport, shown);
   if (segments.length === 0) return;
 

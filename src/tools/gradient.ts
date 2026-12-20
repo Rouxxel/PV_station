@@ -18,7 +18,8 @@ import {
 } from '../core/fill/gradient';
 import { setSelectionPreview } from '../render/passes/selection.pass';
 import { applyGradient } from '../state/actions/fill';
-import type { Tool, ToolOption, ToolOptionValues, ToolPointer } from './types';
+import { clearSnapDragLines, snapDragPoints } from './shared/snapping';
+import type { Tool, ToolContext, ToolOption, ToolOptionValues, ToolPointer } from './types';
 
 const BLEND_MODE_CHOICES: readonly { value: BlendMode; label: string }[] = [
   { value: 'normal', label: 'Normal' },
@@ -87,6 +88,19 @@ export function gradientEnd(start: GradientPoint, p: ToolPointer): GradientPoint
   return p.shiftKey ? constrainGradientEnd(start, end) : end;
 }
 
+/** Both endpoints after snapping; the fixed start is evaluated too so its snap line stays visible. */
+function snappedEndpoints(
+  ctx: ToolContext,
+  start: GradientPoint,
+  p: ToolPointer,
+): { start: GradientPoint; end: GradientPoint } {
+  const [snappedStart, snappedEnd] = snapDragPoints(ctx, [start, gradientEnd(start, p)]);
+  return {
+    start: { x: snappedStart!.x, y: snappedStart!.y },
+    end: { x: snappedEnd!.x, y: snappedEnd!.y },
+  };
+}
+
 function optionValues(options: ToolOptionValues) {
   const shape: GradientShape = options.shape === 'radial' ? 'radial' : 'linear';
   const colors: GradientColors = options.colors === 'fg-transparent' ? 'fg-transparent' : 'fg-bg';
@@ -106,6 +120,7 @@ function createGradientTool(): Tool {
 
   function cancel(): void {
     drag = null;
+    clearSnapDragLines();
     setSelectionPreview(null);
   }
 
@@ -122,18 +137,19 @@ function createGradientTool(): Tool {
     icon: 'gradient',
     optionsSchema: OPTIONS,
     onDeactivate: cancel,
-    onPointerDown(p) {
+    onPointerDown(p, ctx) {
       if (drag) return;
-      drag = { pointerId: p.pointerId, start: { x: p.docX, y: p.docY } };
+      const [start] = snapDragPoints(ctx, [{ x: p.docX, y: p.docY }]);
+      drag = { pointerId: p.pointerId, start: { x: start!.x, y: start!.y } };
     },
-    onPointerMove(p) {
+    onPointerMove(p, ctx) {
       if (!drag || p.pointerId !== drag.pointerId) return;
-      preview(drag.start, gradientEnd(drag.start, p));
+      const points = snappedEndpoints(ctx, drag.start, p);
+      preview(points.start, points.end);
     },
     onPointerUp(p, ctx) {
       if (!drag || p.pointerId !== drag.pointerId) return;
-      const start = drag.start;
-      const end = gradientEnd(start, p);
+      const { start, end } = snappedEndpoints(ctx, drag.start, p);
       cancel();
       if (start.x === end.x && start.y === end.y) return;
       void applyGradient({ ...optionValues(ctx.options), start, end }, ctx.actions.store);
