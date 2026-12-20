@@ -191,8 +191,10 @@ export function useValueDrag(options: {
   disabled?: boolean;
   onChange?: (value: number) => void;
   onCommit?: (value: number) => void;
+  /** Commit even when the release value equals the start value (needed by render-only previews). */
+  commitUnchanged?: boolean;
 }) {
-  const { axis, spec, value, disabled, onChange, onCommit } = options;
+  const { axis, spec, value, disabled, onChange, onCommit, commitUnchanged } = options;
   const drag = useRef<DragState | null>(null);
   const dragged = useRef(false);
   const [dragging, setDragging] = useState(false);
@@ -247,7 +249,7 @@ export function useValueDrag(options: {
     if (!state || event.pointerId !== state.pointerId) return;
     drag.current = null;
     setDragging(false);
-    if (state.current !== state.start) onCommit?.(state.current);
+    if (state.current !== state.start || commitUnchanged) onCommit?.(state.current);
   };
 
   return {
@@ -269,6 +271,8 @@ export interface NumericFieldProps extends ValueControlProps {
   hideLabel?: boolean;
   /** Field width in px (multiple of 4). Default `64`. */
   width?: number;
+  /** Commit a label scrub even when its release value equals its start value. */
+  commitUnchanged?: boolean;
 }
 
 /**
@@ -288,6 +292,7 @@ export function NumericField({
   label,
   hideLabel = false,
   width = 64,
+  commitUnchanged = false,
   onChange,
   onCommit,
   disabled = false,
@@ -304,7 +309,15 @@ export function NumericField({
   const inputRef = useRef<HTMLInputElement>(null);
   const edited = useRef(false);
   const selectOnMouseUp = useRef(false);
-  const scrub = useValueDrag({ axis: 'x', spec, value, disabled, onChange, onCommit });
+  const scrub = useValueDrag({
+    axis: 'x',
+    spec,
+    value,
+    disabled,
+    onChange,
+    onCommit,
+    commitUnchanged,
+  });
   const formatted = formatValue(value, spec.decimals, signed);
 
   /** Commits typed text (clamped or wrapped into range) and returns the text to show. */

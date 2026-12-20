@@ -6,10 +6,15 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from 'react';
+import { useStore } from 'zustand';
 import { buildCurveLut, MAX_CURVE_POINTS } from '../../../core/adjustments/curves';
 import type { CurvePoint, CurvesParams } from '../../../core/adjustments/types';
 import type { LayerId } from '../../../core/document/types';
-import { previewAdjustmentParams, setAdjustmentParams } from '../../../state/actions/adjustments';
+import {
+  adjustmentPreviewStore,
+  previewAdjustmentParams,
+  setAdjustmentParams,
+} from '../../../state/actions/adjustments';
 import { clamp } from '../../ui/NumericField';
 import { NumericField } from '../../ui/NumericField';
 
@@ -160,7 +165,16 @@ export interface CurvesControlsProps {
  * non-endpoint deletes it (the deletion rule is also printed under the graph). Pointer and
  * keyboard edits preview live through the adjustment action and commit once per gesture.
  */
-export function CurvesControls({ layerId, params, disabled }: CurvesControlsProps) {
+export function CurvesControls({
+  layerId,
+  params: committedParams,
+  disabled,
+}: CurvesControlsProps) {
+  const livePreview = useStore(adjustmentPreviewStore, (state) => state.preview);
+  const params =
+    livePreview?.layerId === layerId && livePreview.type === 'curves'
+      ? livePreview.params
+      : committedParams;
   const [channel, setChannel] = useState<Channel>('rgb');
   const [selection, setSelection] = useState<Record<Channel, number>>({
     rgb: 0,
@@ -272,9 +286,14 @@ export function CurvesControls({ layerId, params, disabled }: CurvesControlsProp
     const x = coordinate === 'x' ? value : selectedPoint.x;
     const y = coordinate === 'y' ? value : selectedPoint.y;
     const moved = movePoint(points, selectedIndex, x, y);
-    if (!moved) return;
-    if (commit) commitPoints(params, channel, moved);
-    else previewPoints(params, channel, moved);
+    if (commit) {
+      // During a scrub the live props already carry the final pointer position, so the release
+      // value can be a no-op relative to them. Committing the live params still closes the
+      // render-only preview; `setAdjustmentParams` itself suppresses a value-identical undo step.
+      commitPoints(params, channel, moved ?? params[channel]);
+      return;
+    }
+    if (moved) previewPoints(params, channel, moved);
   };
 
   const onGraphKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
@@ -383,6 +402,7 @@ export function CurvesControls({ layerId, params, disabled }: CurvesControlsProp
           max={inputEditable ? maxInput : (selectedPoint?.x ?? 0)}
           step={1}
           width={56}
+          commitUnchanged
           disabled={disabled || !inputEditable}
           onChange={(value) => coordinateChange('x', value, false)}
           onCommit={(value) => coordinateChange('x', value, true)}
@@ -395,6 +415,7 @@ export function CurvesControls({ layerId, params, disabled }: CurvesControlsProp
           max={255}
           step={1}
           width={56}
+          commitUnchanged
           disabled={disabled}
           onChange={(value) => coordinateChange('y', value, false)}
           onCommit={(value) => coordinateChange('y', value, true)}

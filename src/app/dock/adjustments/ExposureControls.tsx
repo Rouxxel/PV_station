@@ -36,6 +36,7 @@ export function ExposureControls({ layerId, params, disabled }: ExposureControls
         signed
         unit="EV"
         length={140}
+        previewLocally
         disabled={disabled}
         onChange={preview('exposure')}
         onCommit={commit('exposure')}
@@ -50,6 +51,7 @@ export function ExposureControls({ layerId, params, disabled }: ExposureControls
         defaultValue={0}
         signed
         length={140}
+        previewLocally
         disabled={disabled}
         onChange={preview('offset')}
         onCommit={commit('offset')}
@@ -63,6 +65,7 @@ export function ExposureControls({ layerId, params, disabled }: ExposureControls
         step={0.01}
         defaultValue={1}
         length={140}
+        previewLocally
         disabled={disabled}
         onChange={preview('gamma')}
         onCommit={commit('gamma')}

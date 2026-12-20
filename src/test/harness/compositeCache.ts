@@ -4,9 +4,21 @@
 // compared. A second probe simulates a live drag on one adjustment layer and reports the
 // instrumented counters per frame. Everything takes and returns plain data for page.evaluate.
 
-import { defaultHslParams } from '../../core/adjustments/types.ts';
+import {
+  defaultCurvesParams,
+  defaultExposureParams,
+  defaultHslParams,
+  defaultLevelsParams,
+} from '../../core/adjustments/types.ts';
 import { defaultBrushParams, type Dab } from '../../core/brush/dabs.ts';
-import type { AdjustmentLayer, Document, Layer, PixelLayer } from '../../core/document/types.ts';
+import type {
+  AdjustmentLayer,
+  AdjustmentParams,
+  Document,
+  Layer,
+  PixelLayer,
+} from '../../core/document/types.ts';
+import { createViewport } from '../../core/geometry/viewport.ts';
 import { Renderer, type RendererStats } from '../../render/renderer.ts';
 import {
   buffersOf,
@@ -492,6 +504,276 @@ export function strokePreviewByteIdentical(): StrokePreviewIdentityResult {
     patched.dispose();
     control.dispose();
   }
+}
+
+function livePreviewStack(
+  type: AdjustmentParams['type'],
+  extraSuffix = false,
+  hiddenClipped = false,
+): Stack {
+  const committed: AdjustmentLayer['adjustment'] =
+    type === 'hsl'
+      ? hsl(10)
+      : type === 'curves'
+        ? { type, params: defaultCurvesParams() }
+        : type === 'levels'
+          ? { type, params: defaultLevelsParams() }
+          : { type, params: defaultExposureParams() };
+  const layers: Layer[] = [
+    pixelLayer('base', { width: WIDTH, height: HEIGHT }),
+    pixelLayer('mid', {
+      width: WIDTH,
+      height: HEIGHT,
+      blendMode: 'multiply',
+      opacity: 0.8,
+      mask: { buffer: 'mid-mask', enabled: true },
+    }),
+    adjustment('adj-live', committed, {
+      opacity: 0.92,
+      blendMode: 'color-dodge',
+      mask: { buffer: 'adj-mask', enabled: true },
+    }),
+    pixelLayer('top', {
+      width: WIDTH,
+      height: HEIGHT,
+      blendMode: 'screen',
+      opacity: 0.9,
+      offsetX: 2,
+      offsetY: -1,
+      mask: { buffer: 'top-mask', enabled: true },
+    }),
+  ];
+  if (hiddenClipped) {
+    // Even though this member is hidden, its structural presence makes the adjustment a clipping
+    // base in the general walk. The fast path must therefore decline this stack too.
+    layers.splice(
+      3,
+      0,
+      pixelLayer('hidden-clipped', {
+        width: WIDTH,
+        height: HEIGHT,
+        visible: false,
+        clipped: true,
+      }),
+    );
+  }
+  if (extraSuffix) {
+    layers.push(
+      pixelLayer('extra', {
+        width: WIDTH,
+        height: HEIGHT,
+        blendMode: 'exclusion',
+        opacity: 0.7,
+      }),
+    );
+  }
+  const mask = (seed: number): Uint8Array => {
+    const values = new Uint8Array(WIDTH * HEIGHT);
+    for (let i = 0; i < values.length; i++) values[i] = (seed + i * 11) % 256;
+    return values;
+  };
+  const buffers: Buffers = buffersOf({
+    'base-pixels': noise(WIDTH, HEIGHT, 0xe101),
+    'mid-pixels': noise(WIDTH, HEIGHT, 0xe102),
+    'mid-mask': mask(17),
+    'adj-mask': mask(43),
+    'top-pixels': noise(WIDTH, HEIGHT, 0xe103),
+    'top-mask': mask(91),
+    'hidden-clipped-pixels': noise(WIDTH, HEIGHT, 0xe105),
+    'extra-pixels': noise(WIDTH, HEIGHT, 0xe104),
+  });
+  return { layers, buffers };
+}
+
+/** Non-identity live params of each type; `step` changes them like successive pointer frames. */
+function livePreviewAdjustment(
+  type: AdjustmentParams['type'],
+  step: number,
+): AdjustmentLayer['adjustment'] {
+  switch (type) {
+    case 'hsl':
+      return hsl(55 + step * 31);
+    case 'curves': {
+      const params = defaultCurvesParams();
+      params.rgb = [
+        { x: 0, y: 8 + step * 5 },
+        { x: 96, y: 150 - step * 9 },
+        { x: 255, y: 246 },
+      ];
+      params.r = [
+        { x: 0, y: 0 },
+        { x: 128, y: 110 + step * 20 },
+        { x: 255, y: 255 },
+      ];
+      params.g = [
+        { x: 0, y: 20 },
+        { x: 128, y: 150 },
+        { x: 255, y: 235 - step * 8 },
+      ];
+      return { type, params };
+    }
+    case 'levels': {
+      const params = defaultLevelsParams();
+      params.rgb = {
+        inBlack: 6 + step,
+        inWhite: 242 - step,
+        gamma: 1.08,
+        outBlack: 3,
+        outWhite: 252,
+      };
+      params.r = {
+        inBlack: 12,
+        inWhite: 230,
+        gamma: 0.82 + step * 0.07,
+        outBlack: 0,
+        outWhite: 255,
+      };
+      params.g = { inBlack: 0, inWhite: 248, gamma: 1.2, outBlack: 10 + step * 3, outWhite: 250 };
+      params.b = { inBlack: 4, inWhite: 236, gamma: 0.95, outBlack: 0, outWhite: 244 - step * 4 };
+      return { type, params };
+    }
+    case 'exposure':
+      return { type, params: { exposure: 0.45 + step * 0.3, offset: 0.008, gamma: 1.12 } };
+  }
+}
+
+function copyCanvasPixels(canvas: HTMLCanvasElement): number[] {
+  const copy = document.createElement('canvas');
+  copy.width = canvas.width;
+  copy.height = canvas.height;
+  const context = copy.getContext('2d');
+  if (!context) throw new Error('2D context unavailable');
+  context.drawImage(canvas, 0, 0);
+  return Array.from(context.getImageData(0, 0, copy.width, copy.height).data);
+}
+
+interface LiveRenderRun {
+  first: number[];
+  second: number[];
+  firstDraws: number;
+  secondDraws: number;
+}
+
+function renderLivePreviewRun(
+  type: AdjustmentParams['type'],
+  compositeCache: boolean,
+  forceRgba8: boolean,
+  extraSuffix: boolean,
+  hiddenClipped = false,
+): LiveRenderRun {
+  const renderer = new Renderer({ passes: [], compositeCache, forceRgba8 });
+  const canvas = document.createElement('canvas');
+  renderer.attach(canvas);
+  try {
+    const { layers, buffers } = livePreviewStack(type, extraSuffix, hiddenClipped);
+    renderer.setDocument(documentOf(WIDTH, HEIGHT, layers), buffers);
+    renderer.setViewport(
+      createViewport({
+        canvasWidth: 64,
+        canvasHeight: 48,
+        panX: 3,
+        panY: 4,
+        zoom: 1.5,
+        devicePixelRatio: 1,
+      }),
+    );
+    const render = (step: number): { pixels: number[]; draws: number } => {
+      const preview = livePreviewAdjustment(type, step);
+      const before = renderer.stats.drawCount;
+      renderer.setAdjustmentPreview({ layerId: 'adj-live', params: preview.params });
+      if (!renderer.render()) throw new Error('live preview render() did not draw');
+      return { pixels: copyCanvasPixels(canvas), draws: renderer.stats.drawCount - before };
+    };
+    const first = render(0);
+    const second = render(1);
+    return {
+      first: first.pixels,
+      second: second.pixels,
+      firstDraws: first.draws,
+      secondDraws: second.draws,
+    };
+  } finally {
+    renderer.dispose();
+  }
+}
+
+export interface LiveAdjustmentPreviewIdentityResult {
+  /** Four adjustment types in both intermediate precision modes. */
+  cases: number;
+  mismatches: string[];
+  fastFirstDraws: number[];
+  fastSecondDraws: number[];
+  controlFirstDraws: number[];
+  controlSecondDraws: number[];
+  fallbackFastSecondDraws: number;
+  fallbackControlSecondDraws: number;
+  hiddenClippedFastSecondDraws: number;
+  hiddenClippedControlSecondDraws: number;
+}
+
+/**
+ * Compares the screen-space live-preview fast path with the unfused production composite for
+ * every adjustment type, in both RGBA16F and forced-RGBA8 intermediate modes. The control uses
+ * the same preview override but no composite cache, which makes it ineligible for the fast path.
+ * A second preview frame also proves the cached prefix hit reduces the fast path to one canvas
+ * draw. The fallback case adds a second visible suffix layer, so both renderers must use the
+ * general compositing walk and remain byte-identical there as well.
+ */
+export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdentityResult {
+  const types: readonly AdjustmentParams['type'][] = ['hsl', 'curves', 'levels', 'exposure'];
+  const mismatches: string[] = [];
+  const fastFirstDraws: number[] = [];
+  const fastSecondDraws: number[] = [];
+  const controlFirstDraws: number[] = [];
+  const controlSecondDraws: number[] = [];
+  let cases = 0;
+  for (const type of types) {
+    for (const forceRgba8 of [false, true]) {
+      const label = `${type}${forceRgba8 ? ' rgba8' : ' rgba16f'}`;
+      const fast = renderLivePreviewRun(type, true, forceRgba8, false);
+      const control = renderLivePreviewRun(type, false, forceRgba8, false);
+      const firstMismatch = byteMismatch(`${label} first`, fast.first, control.first);
+      const secondMismatch = byteMismatch(`${label} second`, fast.second, control.second);
+      if (firstMismatch) mismatches.push(firstMismatch);
+      if (secondMismatch) mismatches.push(secondMismatch);
+      fastFirstDraws.push(fast.firstDraws);
+      fastSecondDraws.push(fast.secondDraws);
+      controlFirstDraws.push(control.firstDraws);
+      controlSecondDraws.push(control.secondDraws);
+      cases++;
+    }
+  }
+
+  const fallbackFast = renderLivePreviewRun('hsl', true, false, true);
+  const fallbackControl = renderLivePreviewRun('hsl', false, false, true);
+  const fallbackMismatch = byteMismatch(
+    'fallback second',
+    fallbackFast.second,
+    fallbackControl.second,
+  );
+  if (fallbackMismatch) mismatches.push(fallbackMismatch);
+
+  const hiddenClippedFast = renderLivePreviewRun('hsl', true, false, false, true);
+  const hiddenClippedControl = renderLivePreviewRun('hsl', false, false, false, true);
+  const hiddenClippedMismatch = byteMismatch(
+    'hidden clipped suffix second',
+    hiddenClippedFast.second,
+    hiddenClippedControl.second,
+  );
+  if (hiddenClippedMismatch) mismatches.push(hiddenClippedMismatch);
+
+  return {
+    cases,
+    mismatches: mismatches.slice(0, 10),
+    fastFirstDraws,
+    fastSecondDraws,
+    controlFirstDraws,
+    controlSecondDraws,
+    fallbackFastSecondDraws: fallbackFast.secondDraws,
+    fallbackControlSecondDraws: fallbackControl.secondDraws,
+    hiddenClippedFastSecondDraws: hiddenClippedFast.secondDraws,
+    hiddenClippedControlSecondDraws: hiddenClippedControl.secondDraws,
+  };
 }
 
 export interface DragFrame {

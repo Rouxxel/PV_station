@@ -301,6 +301,7 @@ export function LevelsControls({
           step={1}
           defaultValue={0}
           length={128}
+          previewLocally
           disabled={disabled}
           onChange={preview('inBlack')}
           onCommit={commit('inBlack')}
@@ -314,6 +315,7 @@ export function LevelsControls({
           step={0.01}
           defaultValue={1}
           length={128}
+          previewLocally
           disabled={disabled}
           onChange={preview('gamma')}
           onCommit={commit('gamma')}
@@ -327,6 +329,7 @@ export function LevelsControls({
           step={1}
           defaultValue={255}
           length={128}
+          previewLocally
           disabled={disabled}
           onChange={preview('inWhite')}
           onCommit={commit('inWhite')}
@@ -343,6 +346,7 @@ export function LevelsControls({
           step={1}
           defaultValue={0}
           length={128}
+          previewLocally
           disabled={disabled}
           onChange={preview('outBlack')}
           onCommit={commit('outBlack')}
@@ -356,6 +360,7 @@ export function LevelsControls({
           step={1}
           defaultValue={255}
           length={128}
+          previewLocally
           disabled={disabled}
           onChange={preview('outWhite')}
           onCommit={commit('outWhite')}

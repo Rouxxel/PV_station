@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useId, useRef, type KeyboardEvent } from 'react';
+import { useEffect, useEffectEvent, useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
   NumericField,
   clamp,
@@ -19,6 +19,12 @@ export interface KnobProps extends ValueControlProps {
   size?: KnobSize;
   /** Knurled cap texture. */
   knurl?: boolean;
+  /**
+   * Keep the control's own visual value during a drag instead of expecting `value` to reflect
+   * every `onChange` immediately. For render-only adjustment previews; ordinary controlled
+   * controls keep the default controlled-component behaviour.
+   */
+  previewLocally?: boolean;
 }
 
 /** 270° tick ring from −135° to +135°, one tick every 27°. */
@@ -45,6 +51,7 @@ export function Knob({
   label,
   size = 'default',
   knurl = false,
+  previewLocally = false,
   onChange,
   onCommit,
   disabled = false,
@@ -56,20 +63,40 @@ export function Knob({
   const resetValue = normalizeValue(spec, defaultValue ?? clamp(0, min, max));
   const labelId = `knob-label-${useId()}`;
   const dialRef = useRef<HTMLDivElement>(null);
-  const drag = useValueDrag({ axis: 'y', spec, value, disabled, onChange, onCommit });
+  // Render-only adjustment previews do not round-trip through the document store. Controls that
+  // opt in carry their own value for the duration of a drag; all other uses stay fully controlled.
+  const [previewValue, setPreviewValue] = useState<number | null>(null);
+  const shownValue = previewLocally ? (previewValue ?? value) : value;
+  const handleChange = (next: number) => {
+    if (previewLocally) setPreviewValue(next);
+    onChange?.(next);
+  };
+  const handleCommit = (next: number) => {
+    if (previewLocally) setPreviewValue(null);
+    onCommit?.(next);
+  };
+  const drag = useValueDrag({
+    axis: 'y',
+    spec,
+    value: shownValue,
+    disabled,
+    onChange: handleChange,
+    onCommit: handleCommit,
+    commitUnchanged: previewLocally,
+  });
 
   const range = max - min;
-  const fraction = range > 0 ? clamp((value - min) / range, 0, 1) : 0;
+  const fraction = range > 0 ? clamp((shownValue - min) / range, 0, 1) : 0;
   const angle = START_ANGLE + SWEEP * fraction;
   const defaultTick = Math.round((range > 0 ? (resetValue - min) / range : 0) * (TICK_COUNT - 1));
 
-  const reset = () => emitDiscrete(resetValue, value, onChange, onCommit);
+  const reset = () => emitDiscrete(resetValue, shownValue, handleChange, handleCommit);
 
   const onWheel = useEffectEvent((event: WheelEvent) => {
     if (disabled || event.deltaY === 0) return;
     event.preventDefault();
     const delta = event.deltaY < 0 ? spec.step : -spec.step;
-    emitDiscrete(normalizeValue(spec, value + delta), value, onChange, onCommit);
+    emitDiscrete(normalizeValue(spec, shownValue + delta), shownValue, handleChange, handleCommit);
   });
 
   useEffect(() => {
@@ -83,10 +110,10 @@ export function Knob({
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (disabled) return;
-    const next = valueForKey(spec, value, event.key, event.shiftKey);
+    const next = valueForKey(spec, shownValue, event.key, event.shiftKey);
     if (next === null) return;
     event.preventDefault();
-    emitDiscrete(next, value, onChange, onCommit);
+    emitDiscrete(next, shownValue, handleChange, handleCommit);
   };
 
   const classes = ['knob'];
@@ -111,8 +138,8 @@ export function Knob({
         aria-labelledby={labelId}
         aria-valuemin={min}
         aria-valuemax={max}
-        aria-valuenow={value}
-        aria-valuetext={valueText(value, spec, signed, unit)}
+        aria-valuenow={shownValue}
+        aria-valuetext={valueText(shownValue, spec, signed, unit)}
         aria-orientation="vertical"
         aria-disabled={disabled || undefined}
         data-dragging={drag.dragging ? '' : undefined}
@@ -153,7 +180,7 @@ export function Knob({
         className="knob__readout"
         hideLabel
         label={label}
-        value={value}
+        value={shownValue}
         min={min}
         max={max}
         step={step}
@@ -163,8 +190,8 @@ export function Knob({
         unit={unit}
         width={size === 'compact' ? 48 : 56}
         disabled={disabled}
-        onChange={onChange}
-        onCommit={onCommit}
+        onChange={handleChange}
+        onCommit={handleCommit}
       />
     </div>
   );

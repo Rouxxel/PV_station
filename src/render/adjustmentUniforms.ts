@@ -1,0 +1,58 @@
+// Uniform packing shared by the document-space adjustment pass and the live-preview fast path.
+
+import type { LevelsChannel } from '../core/adjustments/types.ts';
+import type { AdjustmentLayer } from '../core/document/types.ts';
+import type { Program } from './gl/program.ts';
+import { ADJUSTMENT_TYPE_INDEX, HSL_RANGE_UNIFORM } from './shaders/adjustments.glsl.ts';
+
+/** Sets the numeric uniforms of one adjustment layer (Curves textures are bound by the draw). */
+export function setAdjustmentUniforms(
+  gl: WebGL2RenderingContext,
+  program: Program,
+  layer: AdjustmentLayer,
+): void {
+  const adjustment = layer.adjustment;
+  gl.uniform1i(program.uniform('u_adjustmentType'), ADJUSTMENT_TYPE_INDEX[adjustment.type]);
+  switch (adjustment.type) {
+    case 'hsl': {
+      const params = adjustment.params;
+      gl.uniform3f(
+        program.uniform('u_hslMaster'),
+        params.master.hue,
+        params.master.saturation,
+        params.master.lightness,
+      );
+      for (const [range, uniform] of Object.entries(HSL_RANGE_UNIFORM) as [
+        keyof typeof HSL_RANGE_UNIFORM,
+        string,
+      ][]) {
+        const values = params.ranges[range];
+        gl.uniform3f(program.uniform(uniform), values.hue, values.saturation, values.lightness);
+      }
+      break;
+    }
+    case 'levels': {
+      const params = adjustment.params;
+      const channel = (values: LevelsChannel, inUniform: string, outUniform: string): void => {
+        gl.uniform4f(program.uniform(inUniform), values.inBlack, values.inWhite, values.gamma, 0);
+        gl.uniform2f(program.uniform(outUniform), values.outBlack, values.outWhite);
+      };
+      channel(params.rgb, 'u_levelsRgbIn', 'u_levelsRgbOut');
+      channel(params.r, 'u_levelsRIn', 'u_levelsROut');
+      channel(params.g, 'u_levelsGIn', 'u_levelsGOut');
+      channel(params.b, 'u_levelsBIn', 'u_levelsBOut');
+      break;
+    }
+    case 'exposure':
+      gl.uniform3f(
+        program.uniform('u_exposure'),
+        adjustment.params.exposure,
+        adjustment.params.offset,
+        adjustment.params.gamma,
+      );
+      break;
+    case 'curves':
+      // Curves parameters are exact byte LUT textures, not numeric uniforms.
+      break;
+  }
+}

@@ -16,7 +16,7 @@
 // opaque greyscale instead of the layer stack, so the canvas shows the mask alone.
 
 import { buildCurveLut } from '../core/adjustments/curves.ts';
-import type { HslRangeName, LevelsChannel } from '../core/adjustments/types.ts';
+import { setAdjustmentUniforms } from './adjustmentUniforms.ts';
 import type {
   AdjustmentLayer,
   BlendMode,
@@ -34,11 +34,7 @@ import {
 } from './gl/program.ts';
 import type { PooledTexture, TexturePool } from './gl/textures.ts';
 import type { CanvasSize } from './pixels.ts';
-import {
-  ADJUSTMENT_FRAGMENT_SHADER,
-  ADJUSTMENT_TYPE_INDEX,
-  HSL_RANGE_UNIFORM,
-} from './shaders/adjustments.glsl.ts';
+import { ADJUSTMENT_FRAGMENT_SHADER } from './shaders/adjustments.glsl.ts';
 import { BLEND_MODE_INDEX, COMPOSITE_FRAGMENT_SHADER } from './shaders/composite.glsl.ts';
 
 /** Looks up the GPU texture of a buffer, or undefined when it is not loaded. */
@@ -302,6 +298,55 @@ export class GpuCompositor {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     }
     return target;
+  }
+
+  /**
+   * Returns the cached composite of exactly the first `level` top-level layers, compositing and
+   * caching that prefix when needed. The returned texture remains owned by the compositor cache:
+   * callers may read it during the current frame but must never release or write to it. A null
+   * level zero has no texture and is represented by the caller as a transparent backdrop.
+   */
+  compositePrefix(
+    layers: readonly Layer[],
+    canvas: CanvasSize,
+    textureFor: TextureLookup,
+    cache: CompositeCacheInput,
+    level: number,
+  ): PooledTexture | null {
+    if (level === 0) return null;
+    if (
+      level < 0 ||
+      level > layers.length ||
+      !Number.isInteger(level) ||
+      cache.layerKeys.length !== layers.length
+    ) {
+      throw new RangeError(`Invalid composite prefix level ${level} for ${layers.length} layers`);
+    }
+    const seed = `${cache.scope}:${canvas.width}x${canvas.height}`;
+    const keys = cache.layerKeys.slice(0, level);
+    const entry = this.cacheEntry;
+    const hit =
+      entry !== null &&
+      entry.seed === seed &&
+      entry.level === level &&
+      entry.keys.every((key, index) => key === keys[index]);
+    this.onCache(hit);
+    if (hit && entry) {
+      this.rememberKeys(seed, cache.layerKeys);
+      return entry.texture;
+    }
+
+    // Compose the invariant prefix once. Normal compositing can then resume from exactly the
+    // same cache entry; the screen-space live preview only borrows it, never mutates it.
+    const texture = this.draw(
+      this.plan(layers.slice(0, level), canvas, textureFor),
+      compositeCanvas(canvas),
+      null,
+    );
+    this.releaseCacheEntry();
+    this.cacheEntry = { seed, level, keys, texture };
+    this.rememberKeys(seed, cache.layerKeys);
+    return texture;
   }
 
   /**
@@ -724,7 +769,7 @@ export class GpuCompositor {
       this.uniform1i(this.adjustmentProgram, 'u_hasMask', step.mask ? 1 : 0);
       this.uniform1f(this.adjustmentProgram, 'u_opacity', step.layer.opacity);
       this.uniform1i(this.adjustmentProgram, 'u_mode', BLEND_MODE_INDEX[step.layer.blendMode]);
-      this.setAdjustmentUniforms(step.layer);
+      setAdjustmentUniforms(gl, this.adjustmentProgram, step.layer);
       drawFullscreenTriangle(gl);
       this.onDraw();
       return target;
@@ -843,57 +888,6 @@ export class GpuCompositor {
     } catch (error) {
       for (const texture of uploaded) this.pool.release(texture);
       throw error;
-    }
-  }
-
-  /** Sets the numeric uniforms of one adjustment layer (Curves textures are bound by the draw). */
-  private setAdjustmentUniforms(layer: AdjustmentLayer): void {
-    const { gl } = this;
-    const program = this.adjustmentProgram;
-    const adjustment = layer.adjustment;
-    gl.uniform1i(program.uniform('u_adjustmentType'), ADJUSTMENT_TYPE_INDEX[adjustment.type]);
-    switch (adjustment.type) {
-      case 'hsl': {
-        const params = adjustment.params;
-        gl.uniform3f(
-          program.uniform('u_hslMaster'),
-          params.master.hue,
-          params.master.saturation,
-          params.master.lightness,
-        );
-        for (const name of Object.keys(HSL_RANGE_UNIFORM) as HslRangeName[]) {
-          const range = params.ranges[name];
-          gl.uniform3f(
-            program.uniform(HSL_RANGE_UNIFORM[name]),
-            range.hue,
-            range.saturation,
-            range.lightness,
-          );
-        }
-        break;
-      }
-      case 'curves':
-        break;
-      case 'levels': {
-        const params = adjustment.params;
-        const setChannel = (input: string, output: string, channel: LevelsChannel): void => {
-          gl.uniform4f(program.uniform(input), channel.inBlack, channel.inWhite, channel.gamma, 0);
-          gl.uniform2f(program.uniform(output), channel.outBlack, channel.outWhite);
-        };
-        setChannel('u_levelsRgbIn', 'u_levelsRgbOut', params.rgb);
-        setChannel('u_levelsRIn', 'u_levelsROut', params.r);
-        setChannel('u_levelsGIn', 'u_levelsGOut', params.g);
-        setChannel('u_levelsBIn', 'u_levelsBOut', params.b);
-        break;
-      }
-      case 'exposure':
-        gl.uniform3f(
-          program.uniform('u_exposure'),
-          adjustment.params.exposure,
-          adjustment.params.offset,
-          adjustment.params.gamma,
-        );
-        break;
     }
   }
 

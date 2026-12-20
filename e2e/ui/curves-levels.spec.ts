@@ -9,6 +9,7 @@ interface Modules {
   native: typeof import('../../src/io/native.ts');
   store: typeof import('../../src/state/store.ts');
   documents: typeof import('../../src/state/actions/documents.ts');
+  adjustments: typeof import('../../src/state/actions/adjustments.ts');
   viewport: typeof import('../../src/app/canvas/viewportState.ts');
 }
 
@@ -36,6 +37,7 @@ test.beforeEach(async ({ page }) => {
       native: await load('/src/io/native.ts'),
       store: await load('/src/state/store.ts'),
       documents: await load('/src/state/actions/documents.ts'),
+      adjustments: await load('/src/state/actions/adjustments.ts'),
       viewport: await load('/src/app/canvas/viewportState.ts'),
     };
     const hooks: TestWindow['__m704'] = { ...modules, answers: [], requests: [] };
@@ -123,6 +125,16 @@ async function adjustmentSnapshot(page: Page) {
       dirty: entry.dirty,
       filePath: entry.filePath,
     };
+  });
+}
+
+/** The render-only adjustment override while a control gesture is live. */
+async function adjustmentPreviewSnapshot(page: Page) {
+  return page.evaluate(() => {
+    const preview = (
+      window as unknown as TestWindow
+    ).__m704.adjustments.adjustmentPreviewStore.getState().preview;
+    return preview ? structuredClone(preview) : null;
   });
 }
 
@@ -236,7 +248,13 @@ test('Curves adds and drags a point live, edits it numerically and persists it',
   expect(state?.dirty).toBe(false);
   expect(state?.type).toBe('curves');
   if (state?.type !== 'curves') throw new Error('expected a Curves layer');
-  let curve = (state.params as CurvesParams).rgb;
+  // The document itself still holds the committed identity curve; the inserted point lives in
+  // the render-only preview channel until pointer release.
+  expect((state.params as CurvesParams).rgb).toHaveLength(2);
+  const preview = await adjustmentPreviewSnapshot(page);
+  expect(preview?.layerId).toBe(state.id);
+  expect(preview?.type).toBe('curves');
+  let curve = (preview?.params as CurvesParams).rgb;
   expect(curve).toHaveLength(3);
   expect(curve[1]).toEqual({ x: 96, y: 160 });
   expect(await centrePixel(page)).not.toEqual([128, 128, 128]);
@@ -246,6 +264,11 @@ test('Curves adds and drags a point live, edits it numerically and persists it',
   state = await adjustmentSnapshot(page);
   expect(state?.undo).toEqual(['New Adjustment Layer', 'Adjustment']);
   expect(state?.dirty).toBe(true);
+  expect(await adjustmentPreviewSnapshot(page)).toBeNull();
+  if (state?.type !== 'curves') throw new Error('expected a Curves layer after release');
+  curve = (state.params as CurvesParams).rgb;
+  expect(curve).toHaveLength(3);
+  expect(curve[1]).toEqual({ x: 96, y: 160 });
 
   // Keyboard entry moves the selected point exactly; x=128 makes the uniform input hit y=200.
   await fillNumeric(page.getByTestId('curves-point-input'), '128');
@@ -257,6 +280,44 @@ test('Curves adds and drags a point live, edits it numerically and persists it',
   expectGreyClose(await centrePixel(page), 200);
   const expected = buildCurveLut(curve)[128]!;
   expect(expected).toBe(200);
+
+  // Scrubbing a point readout commits the render-only preview once on release. Returning to
+  // the start value inside one scrub still drops the preview without adding a history entry.
+  const undoBeforeScrub = state?.undo ?? [];
+  const inputLabel = page.getByTestId('curves-point-input').locator('label');
+  const labelBox = await inputLabel.boundingBox();
+  if (!labelBox) throw new Error('curves input label has no box');
+  const labelX = labelBox.x + labelBox.width / 2;
+  const labelY = labelBox.y + labelBox.height / 2;
+  await page.mouse.move(labelX, labelY);
+  await page.mouse.down();
+  await page.mouse.move(labelX + 10, labelY, { steps: 5 });
+  await page.mouse.up();
+  state = await adjustmentSnapshot(page);
+  expect(state?.undo).toHaveLength(undoBeforeScrub.length + 1);
+  expect(await adjustmentPreviewSnapshot(page)).toBeNull();
+  if (state?.type !== 'curves') throw new Error('expected a Curves layer after scrubbing');
+  expect((state.params as CurvesParams).rgb[1]).toEqual({ x: 138, y: 200 });
+
+  await page.mouse.move(labelX, labelY);
+  await page.mouse.down();
+  await page.mouse.move(labelX - 10, labelY, { steps: 5 });
+  await page.mouse.move(labelX, labelY, { steps: 5 });
+  await page.mouse.up();
+  expect(await adjustmentPreviewSnapshot(page)).toBeNull();
+  const returned = await adjustmentSnapshot(page);
+  expect(returned?.undo).toEqual(state?.undo);
+  if (returned?.type !== 'curves') throw new Error('expected a Curves layer after returning');
+  expect((returned.params as CurvesParams).rgb[1]).toEqual({ x: 138, y: 200 });
+
+  // Restore the original point for the persistence assertions below.
+  await page.mouse.move(labelX, labelY);
+  await page.mouse.down();
+  await page.mouse.move(labelX - 10, labelY, { steps: 5 });
+  await page.mouse.up();
+  state = await adjustmentSnapshot(page);
+  if (state?.type !== 'curves') throw new Error('expected a Curves layer after restoring');
+  expect((state.params as CurvesParams).rgb[1]).toEqual({ x: 128, y: 200 });
 
   await saveCloseReopen(page);
   state = await adjustmentSnapshot(page);
@@ -340,12 +401,17 @@ test('Levels faders preview live, commit once, edit channels and persist', async
   await page.mouse.move(targetX, y, { steps: 8 });
   await expect(slider).toHaveAttribute('aria-valuenow', '64');
 
-  // The preview is already composited, but history and the dirty flag are untouched mid-drag.
+  // The preview is already composited, but the document, history and dirty flag are untouched
+  // mid-drag; only the render-only side channel carries the live value.
   let state = await adjustmentSnapshot(page);
   expect(state?.undo).toEqual(initial?.undo);
   expect(state?.dirty).toBe(false);
   if (state?.type !== 'levels') throw new Error('expected a Levels layer during the drag');
-  expect((state.params as LevelsParams).rgb.inBlack).toBe(64);
+  expect((state.params as LevelsParams).rgb.inBlack).toBe(0);
+  const preview = await adjustmentPreviewSnapshot(page);
+  expect(preview?.layerId).toBe(state.id);
+  expect(preview?.type).toBe('levels');
+  expect((preview?.params as LevelsParams).rgb.inBlack).toBe(64);
   const previewPixel = await centrePixel(page);
   expect(previewPixel[0]).toBeLessThan(128);
 
@@ -353,6 +419,9 @@ test('Levels faders preview live, commit once, edit channels and persist', async
   state = await adjustmentSnapshot(page);
   expect(state?.undo).toEqual(['New Adjustment Layer', 'Adjustment']);
   expect(state?.dirty).toBe(true);
+  expect(await adjustmentPreviewSnapshot(page)).toBeNull();
+  if (state?.type !== 'levels') throw new Error('expected a Levels layer after release');
+  expect((state.params as LevelsParams).rgb.inBlack).toBe(64);
 
   // Output fields edit the same channel numerically, and the channel selector isolates edits.
   await fillNumeric(page.getByTestId('levels-out-white'), '200');
