@@ -1,6 +1,7 @@
 import { useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { CanvasView } from './canvas/CanvasView.tsx';
 import { DocumentTabs } from './canvas/DocumentTabs.tsx';
+import { Guides } from './canvas/Guides.tsx';
 import { Rulers } from './canvas/Rulers.tsx';
 import { DialogHost } from './dialogs/DialogHost.tsx';
 import { LayersPanel } from './dock/LayersPanel.tsx';
@@ -85,6 +86,8 @@ export function Workspace() {
         <Rulers orientation="top" />
         <Rulers orientation="left" />
         <CanvasView />
+        {/* Guide interaction is canvas-wide and works with the rulers hidden; renders nothing. */}
+        <Guides />
       </div>
       <div className="dock" data-slot="dock">
         <div

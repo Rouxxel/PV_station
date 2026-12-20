@@ -194,7 +194,8 @@ function guideCursor(guide: Guide): string {
 
 /**
  * Wires guide hovering and dragging on the canvas and keeps the guides overlay in step with
- * View > Show Guides. Renders nothing; mounted once next to the rulers.
+ * View > Show Guides. Renders nothing; mounted once over the canvas area by the workspace,
+ * independently of the rulers (moving guides works with the rulers hidden).
  */
 export function Guides() {
   useEffect(() => {

@@ -6,7 +6,7 @@
 import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
 import type { Viewport } from '../../core/geometry/viewport';
 import { useAppStore } from '../../state/store';
-import { Guides, startGuideDrag } from './Guides';
+import { startGuideDrag } from './Guides';
 import { useViewport } from './viewportState';
 import './Rulers.css';
 
@@ -299,8 +299,6 @@ export function Rulers({ orientation }: { orientation: RulerOrientation }) {
           data-slot={`ruler-${orientation}-surface`}
         />
       ) : null}
-      {/* Guide interaction is canvas-wide: mounted once, with the top ruler (always rendered). */}
-      {orientation === 'top' ? <Guides /> : null}
     </section>
   );
 }
