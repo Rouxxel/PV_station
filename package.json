@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "build": "vite build",
+    "build:executables": "node scripts/build-executables.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src e2e \"*.ts\" \"*.js\" --max-warnings 0",
     "format": "prettier --write src e2e \"*.{ts,js,json,html}\"",
