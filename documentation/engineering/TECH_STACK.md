@@ -41,6 +41,7 @@ All commands run from the repository root. In Git Bash on Windows the bare `npm`
 - **Dev (desktop app):** `npm run tauri dev`
 - **Build / Typecheck:** `npm run typecheck` (`tsc --noEmit`) && `npm run build` (Vite production build) && `cargo check --manifest-path src-tauri/Cargo.toml --locked`
 - **Desktop installer:** `npm run tauri build` (NSIS/MSI under `src-tauri/target/release/bundle/`)
+- **Windows executables:** `npm run build:executables` builds x64 + arm64 NSIS installers into the ignored `executables/windows/` folder (script `scripts/build-executables.mjs`; needs VS 2022 Build Tools with the C++ workload — plus the ARM64/ARM64EC build-tools component for arm64).
 - **Lint / Format:** `npm run lint` (ESLint, zero warnings) && `npm run format:check` (Prettier) && `cargo fmt --manifest-path src-tauri/Cargo.toml -- --check` && `cargo clippy --manifest-path src-tauri/Cargo.toml --locked -- -D warnings`
 - **Test (Single File/Slice):** `npx vitest run <path/to/file.test.ts>` · `npx playwright test <e2e/file.spec.ts>` · `cargo test --manifest-path src-tauri/Cargo.toml <test_name>`
 - **Test (Full Suite):** `npm test` (Vitest, all unit tests) && `npm run e2e` (Playwright Chromium; WebGL2 via SwiftShader in headless CI) && `cargo test --manifest-path src-tauri/Cargo.toml --locked`
