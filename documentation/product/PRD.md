@@ -5,7 +5,7 @@
 ## 1. Problem & Goal
 PV Station is a desktop image editor (Windows first, code kept portable to macOS/Linux) for people who already think in Photoshop terms: layers, groups, masks, clipping, blend modes, adjustment layers. Long term it adds swappable local AI models and bring-your-own-key cloud fallback; those features only work well on top of a fast, exact, non-destructive editing core with pixel-accurate masks, so Phase 1 builds that core and nothing else.
 
-Phase 1 delivers a Tauri desktop app with a Photoshop-familiar workspace, a GPU (WebGL2) compositor that stays at 60 fps on 4K documents on integrated graphics, layer groups and clipping masks, a core non-AI toolset with fills, gradients and flood-fill selection, image-wide operations (image size, canvas size, rotate, trim), guides and snapping, four adjustment layer types, undo/redo, autosave with crash recovery, and an own non-destructive project format (`.pvs`) plus PNG/JPEG/WebP import and PNG/JPEG export. Pixel data is 8-bit RGBA in sRGB.
+Phase 1 delivers a Tauri desktop app with a Photoshop-familiar workspace, a GPU (WebGL2) compositor that stays at 60 fps on 4K documents on integrated graphics, layer groups and clipping masks, a core non-AI toolset with fills, gradients and flood-fill selection, image-wide operations (image size, canvas size, rotate, trim), guides and snapping, thirteen adjustment layer types (four core plus nine from the Extended Adjustments & Looks delta), undo/redo, autosave with crash recovery, and an own non-destructive project format (`.pvs`) plus PNG/JPEG/WebP import and PNG/JPEG export. Pixel data is 8-bit RGBA in sRGB.
 
 ## 2. Core User Flows & Features
 
@@ -27,7 +27,7 @@ Phase 1 delivers a Tauri desktop app with a Photoshop-familiar workspace, a GPU 
 - **Layer masks:** Add a mask to a pixel layer, adjustment layer or group (reveal all, hide all, or from the current selection), paint on it with Brush/Eraser/Gradient/Fill in greyscale, toggle mask enabled, invert, delete, apply. `Alt`-click on the mask thumbnail shows the mask alone.
 
 ### 2.4 Adjustments
-- **Adjustment layers:** Non-destructive HSL (master + per-hue-range hue/saturation/lightness), Curves (RGB master + per-channel, up to 16 points), Levels (input black/white/gamma, output black/white, per channel) and Exposure (exposure, offset, gamma). Each affects the layers below it within its scope (whole document, isolated group, or clipping group, see §2.3), supports opacity, blend mode and a mask, and its controls in the Properties panel update the canvas live while dragging.
+- **Adjustment layers:** Non-destructive HSL (master + per-hue-range hue/saturation/lightness), Curves (RGB master + per-channel, up to 16 points), Levels (input black/white/gamma, output black/white, per channel) and Exposure (exposure, offset, gamma), and — per the Extended Adjustments & Looks delta — Contrast, Highlights, Shadows, Lux (smart tonal balance), Warmth, Tint, Split Tone, Fade and Vignette. Each affects the layers below it within its scope (whole document, isolated group, or clipping group, see §2.3), supports opacity, blend mode and a mask, and its controls in the Properties panel update the canvas live while dragging.
 
 ### 2.5 Tools
 - **Move:** drags layer content (or the selected pixels when a selection exists); arrow keys nudge 1 px, `Shift`+arrow 10 px; snaps per §2.7.
@@ -60,7 +60,7 @@ Phase 1 delivers a Tauri desktop app with a Photoshop-familiar workspace, a GPU 
 
 ## 3. Explicit Non-Goals (Out of Scope)
 - Any AI feature and the Models & Providers / BYOK / privacy features (Phases 2–3, see §5).
-- Retouching tools (Clone Stamp, Healing/Spot Healing, Dodge, Burn, Sponge, Smudge), filters (blur, sharpen, noise, ...), Select & Mask / Refine Edge, saving selections as alpha channels, Smart Objects and linked placed files, Pen paths, Shape and Text tools, History panel, layer comps, colour labels and layer search (Phase 1.5).
+- Retouching tools (Clone Stamp, Healing/Spot Healing, Dodge, Burn, Sponge, Smudge), filters (blur, ...), Select & Mask / Refine Edge, saving selections as alpha channels, Smart Objects and linked placed files, Pen paths, Shape and Text tools, History panel, layer comps, colour labels and layer search (Phase 1.5).
 - Pen tilt and rotation (pressure only in Phase 1).
 - White Balance, Color Grading and LUT adjustments; 16-bit/float pipelines; CMYK; ICC colour management beyond treating all pixels as sRGB; PSD/TIFF/RAW/HEIC formats (Phase 4).
 - WebGPU rendering path (WebGL2 only in Phase 1).
@@ -86,8 +86,16 @@ All performance criteria are measured on the reference machine (Intel Iris Xe, 1
 ## 5. Roadmap After Phase 1 (orientation only — not in scope, no work items are created from this section)
 | Phase | Theme | Capabilities |
 | --- | --- | --- |
-| **1.5** | Craft & retouching | Clone Stamp, Healing/Spot Healing, Dodge/Burn/Sponge, Smudge; Blur/Sharpen/Noise filters; Select & Mask (refine edge, output to mask/layer); alpha channels; Smart Objects and linked files; Pen paths, Shape and Text layers; History panel; pen tilt; colour labels and layer search. |
+| **1.5** | Craft & retouching | Clone Stamp, Healing/Spot Healing, Dodge/Burn/Sponge, Smudge; Blur filter; Select & Mask (refine edge, output to mask/layer); alpha channels; Smart Objects and linked files; Pen paths, Shape and Text layers; History panel; pen tilt; colour labels and layer search. |
 | **2** | Models hub & BYOK | Models & Providers screen (task routing, local model catalog with verified resumable downloads and folder scan, VRAM load/unload), ONNX Runtime tier, OS-keychain vault for API keys, 2 local AI tasks (e.g. background removal, upscale) + 1 cloud fallback, AI layers with re-runnable generation metadata. |
 | **3** | Relight & guardrails | Headless ComfyUI sidecar, relighting/harmonize/generative fill, per-slot routing with local→cloud fallback on OOM, offline kill switch, cloud-call confirmation, engine & VRAM badge. |
 | **4** | Colour & pro pipeline | 16-bit/float linear pipeline, ICC profiles, White Balance / Color Grading / LUTs, PSD and TIFF import/export, macOS/Linux builds, WebGPU path. |
 | **v2+** | Video | Timeline, frame-consistent masking, temporal AI. |
+
+## Delta: Extended Adjustments & Looks (2026-12-22)
+User-approved scope addition: nine new non-destructive adjustment layer types and two new Filter menu operations.
+
+- **New adjustment layer types:** Contrast, Highlights, Shadows, Lux (smart tonal balance — lifts shadows, protects highlights, boosts midtone contrast and vibrancy through deterministic tone mapping; no AI), Warmth (temperature), Tint (green–magenta), Split Tone (highlight/shadow tinting), Fade (lifted blacks / matte look), Vignette (edge darkening).
+- **New Filter menu operations (destructive, one undoable step each):** Sharpen (unsharp mask) and Grain (film grain).
+- Every new adjustment type follows the established pipeline: CPU reference maths, GPU shader with ±2/255 parity, properties-panel controls, one undoable commit per parameter drag. Filter operations follow the image-operations pattern.
+- Sharpen and Grain move from the Phase 1.5 non-goal list into scope; the general Color Grading workflow remains Phase 4 — these are concrete named adjustments, not the grading pipeline.
