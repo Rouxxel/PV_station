@@ -29,6 +29,22 @@ Phase 1 delivers a Tauri desktop app with a Photoshop-familiar workspace, a GPU 
 ### 2.4 Adjustments
 - **Adjustment layers:** Non-destructive HSL (master + per-hue-range hue/saturation/lightness), Curves (RGB master + per-channel, up to 16 points), Levels (input black/white/gamma, output black/white, per channel) and Exposure (exposure, offset, gamma), and — per the Extended Adjustments & Looks delta — Contrast, Highlights, Shadows, Lux (smart tonal balance), Warmth, Tint, Split Tone, Fade and Vignette. Each affects the layers below it within its scope (whole document, isolated group, or clipping group, see §2.3), supports opacity, blend mode and a mask, and its controls in the Properties panel update the canvas live while dragging.
 
+#### Extended adjustment controls and defaults
+
+All strengths default to 0 (identity). The adjustment changes straight RGB, preserves alpha and rounds only when writing RGBA8. Tone weights use Rec. 709 luminance of the input channel values.
+
+| Adjustment | Controls and ranges | Behavior |
+| --- | --- | --- |
+| Contrast | Amount −100 to +100 | Expands or contracts each channel around the 50% midpoint. |
+| Highlights | Amount −100 to +100 | Shifts RGB toward black or white by up to 30% of the available headroom, weighted by squared luminance. |
+| Shadows | Amount −100 to +100 | Shifts RGB toward black or white by up to 30% of the available headroom, weighted by squared inverse luminance. |
+| Lux | Amount 0 to 100 | Lifts shadows, adds midtone contrast and vibrancy, and rolls off highlights. The mapping is deterministic and preserves the black and white endpoints. |
+| Warmth | Amount −100 to +100 | Moves between cooler blue and warmer red, with green compensating for luminance before channel clipping. |
+| Tint | Amount −100 to +100 | Moves from green to magenta, balancing luminance before channel clipping. |
+| Split Tone | Shadow hue and highlight hue 0° to 360° (defaults 220° and 45°). Shadow and highlight amounts independently 0 to 100. | Blends luma-balanced hue offsets weighted toward the respective tonal ranges. Both weights taper to zero at pure black and white. |
+| Fade | Amount 0 to 100 | Lifts black by up to 25% of the channel range, with a quadratic falloff that leaves white unchanged. |
+| Vignette | Amount 0 to 100 | Darkens smoothly outside the central half-radius ellipse fitted to the document. Darkening reaches the chosen strength at the ellipse boundary and beyond. Coordinates are normalized at document pixel centers. |
+
 ### 2.5 Tools
 - **Move:** drags layer content (or the selected pixels when a selection exists); arrow keys nudge 1 px, `Shift`+arrow 10 px; snaps per §2.7.
 - **Free Transform (`Ctrl+T`):** scale, rotate, flip with handles, plus numeric X, Y, W, H (px or %), angle and an interpolation choice (Nearest Neighbour, Bilinear, Bicubic) in the options bar. While the session is open, every change re-samples from the untouched original pixels, so repeated adjustments never degrade quality. Enter commits (pixels are re-sampled once and replaced), Esc cancels. Transforms are destructive on commit in Phase 1.
