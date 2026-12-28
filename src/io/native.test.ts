@@ -52,6 +52,14 @@ describe('native bridge browser fallback', () => {
     expect(await readFile('/f.bin')).toEqual(new Uint8Array([5, 6]));
   });
 
+  it('can take ownership of the backing buffer when the writer opts in', async () => {
+    const bytes = new Uint8Array([5, 6]);
+    const alias = new Uint8Array(bytes.buffer);
+    await writeFileAtomic('/recovery.pvs', bytes, { allowTransfer: true });
+    expect(alias.byteLength).toBe(0);
+    expect(await readFile('/recovery.pvs')).toEqual(new Uint8Array([5, 6]));
+  });
+
   it('reports not-found for missing files and folders', async () => {
     expect(await codeOf(readFile('/missing.png'))).toBe('not-found');
     expect(await codeOf(removeFile('/missing.png'))).toBe('not-found');
