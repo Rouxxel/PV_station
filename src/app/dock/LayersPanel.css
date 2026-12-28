@@ -115,10 +115,11 @@
   background: var(--surface-recessed);
 }
 
-/* Keep the action slots in place. Opacity hides them without removing the tab stops. */
+/* Keep the slots in the tab order and their stacking context stable across opacity changes. */
 .layer-row__actions {
   display: flex;
   margin-left: auto;
+  isolation: isolate;
   opacity: 0;
   pointer-events: none;
 }
