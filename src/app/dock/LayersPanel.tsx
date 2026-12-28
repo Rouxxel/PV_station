@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -26,9 +27,7 @@ import {
   selectLayer,
   selectionHasLocked,
   setBlendMode,
-  setLocked,
   setOpacity,
-  setVisible,
   stepActiveLayer,
   subscribeLayerNotices,
   toggleSelect,
@@ -37,12 +36,12 @@ import {
   type LayerNotice,
 } from '../../state/actions/layers';
 import { ADJUSTMENT_LAYER_NAMES, addAdjustmentLayer } from '../../state/actions/adjustments';
-import { setGroupCollapsed } from '../../state/actions/groups';
+import { groupLayers, ungroupLayers } from '../../state/actions/groups';
 import { isMacPlatform } from '../shortcuts';
 import { getAppStore, useAppStore, type AppState } from '../../state/store';
 import { useTooltip } from '../toolbar/tooltip';
 import { Fader } from '../ui/Fader';
-import { LayerRow } from './LayerRow';
+import { DuplicateIcon, LayerRow, TrashIcon, type LayerRowAction } from './LayerRow';
 import './LayersPanel.css';
 
 function activeDocument(state: AppState) {
@@ -302,23 +301,6 @@ function PlusIcon() {
   );
 }
 
-function DuplicateIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-      <path d="M2.5 5.5h8v8h-8z" />
-      <path d="M5.5 2.5h8v8" />
-    </svg>
-  );
-}
-
-function TrashIcon() {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-      <path d="M2.5 4.5h11M6 4.5v-2h4v2M3.5 4.5l1 9h7l1-9" />
-    </svg>
-  );
-}
-
 /** Adjustment-layer footer glyph: a bisected circle in the panel's monoline icon style. */
 function AdjustmentIcon() {
   return (
@@ -497,7 +479,6 @@ function detentMs(): number {
  */
 export function LayersPanel() {
   const doc = useAppStore(activeDocument);
-  const buffers = useAppStore((state) => state.bufferStore);
   const [editingId, setEditingId] = useState<LayerId | null>(null);
   const [notice, setNotice] = useState<LayerNotice | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
@@ -543,6 +524,42 @@ export function LayersPanel() {
     }
   });
 
+  const onSelect = useCallback((event: MouseEvent, layer: Layer) => {
+    const toggle = isMacPlatform() ? event.metaKey : event.ctrlKey;
+    if (event.shiftKey) rangeSelect(layer.id);
+    else if (toggle) toggleSelect(layer.id);
+    else if (pending.current?.selectOnRelease && pending.current.id === layer.id) return;
+    else selectLayer(layer.id);
+  }, []);
+
+  const finishRename = useCallback((layer: Layer, name: string | null): boolean => {
+    if (name !== null) {
+      if (normalizeLayerName(name) === null) return false;
+      renameLayer(layer.id, name);
+    }
+    setEditingId(null);
+    listRef.current?.focus();
+    return true;
+  }, []);
+
+  const onRowAction = useCallback((action: LayerRowAction, layer: Layer) => {
+    const store = getAppStore();
+    switch (action) {
+      case 'delete':
+        if (deleteLayers(store, layer.id)) listRef.current?.focus();
+        break;
+      case 'duplicate':
+        duplicateLayers(store, layer.id);
+        break;
+      case 'group':
+        groupLayers(store, layer.id);
+        break;
+      case 'ungroup':
+        if (ungroupLayers(store, layer.id)) listRef.current?.focus();
+        break;
+    }
+  }, []);
+
   const header = (count: number | null) => (
     <div className="dock-panel__header">
       <span className="caption layers-panel__title">
@@ -568,25 +585,8 @@ export function LayersPanel() {
   const locked = selectionHasLocked(doc);
   const canDelete = hasSelection && !locked && !wouldEmpty(doc);
 
-  const onSelect = (event: MouseEvent, layer: Layer) => {
-    const toggle = isMacPlatform() ? event.metaKey : event.ctrlKey;
-    if (event.shiftKey) rangeSelect(layer.id);
-    else if (toggle) toggleSelect(layer.id);
-    else if (pending.current?.selectOnRelease && pending.current.id === layer.id) return;
-    else selectLayer(layer.id);
-  };
-
-  const finishRename = (layer: Layer, name: string | null): boolean => {
-    if (name !== null) {
-      if (normalizeLayerName(name) === null) return false;
-      renameLayer(layer.id, name);
-    }
-    setEditingId(null);
-    listRef.current?.focus();
-    return true;
-  };
-
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if ((event.target as Element).closest('.layer-row__action')) return;
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       event.preventDefault();
@@ -761,6 +761,7 @@ export function LayersPanel() {
   };
 
   const selectedCount = topSelectedLayers(doc).length;
+  const selectedIds = new Set(doc.selectedLayerIds);
 
   return (
     <section
@@ -795,24 +796,17 @@ export function LayersPanel() {
               layer={layer}
               depth={depth}
               active={layer.id === doc.activeLayerId}
-              selected={doc.selectedLayerIds.includes(layer.id)}
+              selected={selectedIds.has(layer.id)}
               editing={layer.id === editingId}
               dragging={drag?.ids.includes(layer.id) ?? false}
               dropInside={drag?.target?.position === 'inside' && drag.target.id === layer.id}
               docWidth={doc.width}
               docHeight={doc.height}
-              buffers={buffers}
+              docId={doc.id}
+              canDelete={depth > 0 || doc.layers.length > 1}
+              onAction={onRowAction}
               onSelect={onSelect}
-              onToggleVisible={(target) => {
-                setVisible(target.id, !target.visible);
-              }}
-              onToggleLocked={(target) => {
-                setLocked(target.id, !target.locked);
-              }}
-              onToggleCollapse={(target) => {
-                if (target.kind === 'group') setGroupCollapsed(target.id, !target.collapsed);
-              }}
-              onStartRename={(target) => setEditingId(target.id)}
+              onStartRename={setEditingId}
               onFinishRename={finishRename}
             />
           ))}

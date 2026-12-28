@@ -259,6 +259,13 @@ export function topSelectedLayers(doc: Document): Layer[] {
   return result.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
 }
 
+/** Resolve the selection, or an explicit row target without first changing the selection. */
+export function layerCommandTargets(doc: Document, layerId?: LayerId): Layer[] {
+  if (layerId === undefined) return topSelectedLayers(doc);
+  const layer = findLayer(doc.layers, layerId);
+  return layer ? [layer] : [];
+}
+
 /** True when any selected layer (the active one when nothing is selected) is locked. */
 export function selectionHasLocked(doc: Document): boolean {
   const ids = doc.selectedLayerIds.length > 0 ? doc.selectedLayerIds : [doc.activeLayerId];
@@ -425,11 +432,11 @@ function cloneLayer(
  * directly above its original, named `<name> copy`, and selects the copies (undo label
  * `Duplicate Layers`). Locked layers may be duplicated.
  */
-export function duplicateLayers(store: AppStore = getAppStore()): boolean {
+export function duplicateLayers(store: AppStore = getAppStore(), layerId?: LayerId): boolean {
   const active = activeDoc(store);
   if (!active) return false;
   const doc = active[1];
-  const originals = topSelectedLayers(doc);
+  const originals = layerCommandTargets(doc, layerId);
   if (originals.length === 0) return false;
   const buffers = store.getState().bufferStore;
   const added = new Map<BufferId, Pixels>();
@@ -451,11 +458,11 @@ export function duplicateLayers(store: AppStore = getAppStore()): boolean {
  * Layer > Delete Layers: removes the selected layers (undo label `Delete Layers`). Refused when
  * a selected layer is locked or when no layer would remain.
  */
-export function deleteLayers(store: AppStore = getAppStore()): boolean {
+export function deleteLayers(store: AppStore = getAppStore(), layerId?: LayerId): boolean {
   const active = activeDoc(store);
   if (!active) return false;
   const doc = active[1];
-  const targets = topSelectedLayers(doc);
+  const targets = layerCommandTargets(doc, layerId);
   if (targets.length === 0) return false;
   if (targets.some((layer) => layer.locked)) return refuse('LAYER LOCKED');
   const after = targets.reduce((next, layer) => removeLayer(next, layer.id), doc);

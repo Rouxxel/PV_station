@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -6,18 +7,19 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from 'react';
+import { MAX_GROUP_DEPTH } from '../../core/document/ops';
 import type { AdjustmentLayer, Layer, PixelLayer } from '../../core/document/types';
 import { CHECKER_DARK, CHECKER_LIGHT } from '../../render/renderer';
 import { toggleClippingMask } from '../../state/actions/clipping';
-import { normalizeLayerName, selectLayer } from '../../state/actions/layers';
+import { setGroupCollapsed } from '../../state/actions/groups';
+import { normalizeLayerName, selectLayer, setLocked, setVisible } from '../../state/actions/layers';
 import {
-  effectiveMaskUi,
   setPaintTarget,
   toggleMaskEnabled,
   toggleMaskView,
   useMaskUiEntry,
 } from '../../state/actions/masks';
-import { useAppStore, type BufferStore } from '../../state/store';
+import { useAppStore } from '../../state/store';
 
 /** Thumbnail box side in CSS px (AESTHETICS §5.9). */
 export const THUMB_SIZE = 20;
@@ -304,6 +306,34 @@ function ClipGlyph() {
   );
 }
 
+export function DuplicateIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M2.5 5.5h8v8h-8z" />
+      <path d="M5.5 2.5h8v8" />
+    </svg>
+  );
+}
+
+export function TrashIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M2.5 4.5h11M6 4.5v-2h4v2M3.5 4.5l1 9h7l1-9" />
+    </svg>
+  );
+}
+
+function GroupActionIcon({ disband }: { disband: boolean }) {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M2.5 4.5h4l1.5 1.5h5.5v7.5h-11zM6 10h4" />
+      {disband ? null : <path d="M8 8v4" />}
+    </svg>
+  );
+}
+
+export type LayerRowAction = 'delete' | 'duplicate' | 'group' | 'ungroup';
+
 export interface LayerRowProps {
   layer: Layer;
   depth: number;
@@ -316,12 +346,11 @@ export interface LayerRowProps {
   dropInside?: boolean;
   docWidth: number;
   docHeight: number;
-  buffers: BufferStore;
+  docId: string;
+  canDelete: boolean;
+  onAction(action: LayerRowAction, layer: Layer): void;
   onSelect(event: MouseEvent, layer: Layer): void;
-  onToggleVisible(layer: Layer): void;
-  onToggleLocked(layer: Layer): void;
-  onToggleCollapse(layer: Layer): void;
-  onStartRename(layer: Layer): void;
+  onStartRename(layerId: Layer['id']): void;
   /** `name` is null when the edit was cancelled. Returns false to keep editing (rejected). */
   onFinishRename(layer: Layer, name: string | null): boolean;
 }
@@ -330,16 +359,20 @@ export interface LayerRowProps {
  * One Layers-panel row: eye, thumbnail or kind glyph, mask thumbnail, name (inline rename),
  * hints and lock.
  */
-export function LayerRow(props: LayerRowProps) {
-  const { layer, depth, active, selected, editing, docWidth, docHeight, buffers } = props;
+export const LayerRow = memo(function LayerRow(props: LayerRowProps) {
+  const { layer, depth, active, selected, editing, docWidth, docHeight, docId } = props;
   const hint = blendHint(layer);
-  const pixels = layer.kind === 'pixel' ? buffers.get(layer.buffer) : undefined;
+  const isGroup = layer.kind === 'group';
+  const bufferId = layer.kind === 'pixel' ? layer.buffer : null;
   const mask = layer.mask;
-  const maskPixels = mask ? buffers.get(mask.buffer) : undefined;
-  const docId = useAppStore((state) => state.activeDocumentId);
-  const doc = useAppStore((state) => (docId === null ? undefined : state.documents[docId]?.doc));
-  const maskUi = effectiveMaskUi(useMaskUiEntry(docId), doc);
-  const ownUi = active && maskUi?.layerId === layer.id ? maskUi : null;
+  const pixels = useAppStore((state) =>
+    bufferId === null ? undefined : state.bufferStore.get(bufferId),
+  );
+  const maskPixels = useAppStore((state) =>
+    mask ? state.bufferStore.get(mask.buffer) : undefined,
+  );
+  const maskUi = useMaskUiEntry(active && mask ? docId : null);
+  const ownUi = maskUi?.layerId === layer.id ? maskUi : null;
   const target = ownUi?.target ?? 'layer';
   // The target outline only means something when there is a choice (a mask) on the active row.
   const layerTargeted = active && mask !== null && target === 'layer';
@@ -400,7 +433,7 @@ export function LayerRow(props: LayerRowProps) {
         aria-label={layer.visible ? 'Hide layer' : 'Show layer'}
         aria-pressed={layer.visible}
         onMouseDown={(event) => event.stopPropagation()}
-        onClick={() => props.onToggleVisible(layer)}
+        onClick={() => setVisible(layer.id, !layer.visible)}
       >
         {layer.visible ? <EyeIcon /> : null}
       </button>
@@ -424,7 +457,7 @@ export function LayerRow(props: LayerRowProps) {
               aria-label={layer.collapsed ? 'Expand group' : 'Collapse group'}
               aria-expanded={!layer.collapsed}
               onMouseDown={(event) => event.stopPropagation()}
-              onClick={() => props.onToggleCollapse(layer)}
+              onClick={() => setGroupCollapsed(layer.id, !layer.collapsed)}
             >
               <ChevronIcon collapsed={layer.collapsed} />
             </button>
@@ -463,7 +496,7 @@ export function LayerRow(props: LayerRowProps) {
         <span
           className="layer-row__name"
           title={layer.name}
-          onDoubleClick={() => props.onStartRename(layer)}
+          onDoubleClick={() => props.onStartRename(layer.id)}
         >
           {layer.name}
         </span>
@@ -474,6 +507,41 @@ export function LayerRow(props: LayerRowProps) {
           <span className="layer-row__unit">{'\u2009'}%</span>
         </span>
       ) : null}
+      {!editing && !layer.locked ? (
+        <div className="layer-row__actions" onMouseDown={(event) => event.stopPropagation()}>
+          {props.canDelete ? (
+            <button
+              type="button"
+              className="layer-row__action"
+              aria-label={`Delete ${layer.name}`}
+              title="Delete layer"
+              onClick={() => props.onAction('delete', layer)}
+            >
+              <TrashIcon />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="layer-row__action"
+            aria-label={`Duplicate ${layer.name}`}
+            title="Duplicate layer"
+            onClick={() => props.onAction('duplicate', layer)}
+          >
+            <DuplicateIcon />
+          </button>
+          {isGroup || depth < MAX_GROUP_DEPTH ? (
+            <button
+              type="button"
+              className="layer-row__action"
+              aria-label={isGroup ? `Disband ${layer.name}` : `Create group around ${layer.name}`}
+              title={isGroup ? 'Disband group' : 'Create group'}
+              onClick={() => props.onAction(isGroup ? 'ungroup' : 'group', layer)}
+            >
+              <GroupActionIcon disband={isGroup} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <button
         type="button"
         className="layer-row__lock"
@@ -481,7 +549,7 @@ export function LayerRow(props: LayerRowProps) {
         aria-label={layer.locked ? 'Unlock layer' : 'Lock layer'}
         aria-pressed={layer.locked}
         onMouseDown={(event) => event.stopPropagation()}
-        onClick={() => props.onToggleLocked(layer)}
+        onClick={() => setLocked(layer.id, !layer.locked)}
       >
         <LockIcon />
       </button>
@@ -502,7 +570,7 @@ export function LayerRow(props: LayerRowProps) {
       />
     </div>
   );
-}
+});
 
 function RenameField({
   layer,

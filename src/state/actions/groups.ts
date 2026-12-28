@@ -16,7 +16,7 @@ import type { Document, GroupLayer, Layer, LayerId } from '../../core/document/t
 import type { Command } from '../../core/history/history';
 import { getAppStore, type AppStore } from '../store';
 import { commit } from './history';
-import { commitStructure, refuse, topSelectedLayers } from './layers';
+import { commitStructure, layerCommandTargets, refuse } from './layers';
 
 function activeDoc(store: AppStore): Document | null {
   const { activeDocumentId, documents } = store.getState();
@@ -108,10 +108,10 @@ export function addGroup(store: AppStore = getAppStore()): boolean {
  * new Pass Through group at the topmost selected layer's position and selects the group (undo
  * label `Group Layers`). Locked layers and nesting beyond the depth limit are refused.
  */
-export function groupLayers(store: AppStore = getAppStore()): boolean {
+export function groupLayers(store: AppStore = getAppStore(), layerId?: LayerId): boolean {
   const doc = activeDoc(store);
   if (!doc) return false;
-  const targets = topSelectedLayers(doc);
+  const targets = layerCommandTargets(doc, layerId);
   if (targets.length === 0) return false;
   if (targets.some((layer) => layer.locked)) return refuse('LAYER LOCKED');
 
@@ -149,10 +149,10 @@ export function groupLayers(store: AppStore = getAppStore()): boolean {
  * position in the parent and selecting those children (undo label `Ungroup Layers`). Non-group
  * selections are ignored; locked groups are refused.
  */
-export function ungroupLayers(store: AppStore = getAppStore()): boolean {
+export function ungroupLayers(store: AppStore = getAppStore(), layerId?: LayerId): boolean {
   const doc = activeDoc(store);
   if (!doc) return false;
-  const targets = topSelectedLayers(doc);
+  const targets = layerCommandTargets(doc, layerId);
   const groups = targets.filter((layer): layer is GroupLayer => layer.kind === 'group');
   if (groups.length === 0) return false;
   if (targets.some((layer) => layer.locked)) return refuse('LAYER LOCKED');
