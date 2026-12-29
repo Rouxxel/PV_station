@@ -141,9 +141,9 @@ async function openFixture(page: Page): Promise<string> {
   return id;
 }
 
-/** Clicks the centre of document pixel (x, y). */
-async function clickPixel(page: Page, id: string, x: number, y: number, alt = false) {
-  const point = await page.evaluate(
+/** Client position of the centre of document pixel (x, y). */
+async function pixelPoint(page: Page, id: string, x: number, y: number) {
+  return page.evaluate(
     async ({ docId, px, py }) => {
       const state = (await import(
         '/src/app/canvas/viewportState.ts' as string
@@ -155,6 +155,10 @@ async function clickPixel(page: Page, id: string, x: number, y: number, alt = fa
     },
     { docId: id, px: x, py: y },
   );
+}
+
+async function clickPixel(page: Page, id: string, x: number, y: number, alt = false) {
+  const point = await pixelPoint(page, id, x, y);
   if (alt) await page.keyboard.down('Alt');
   await page.mouse.click(point.x, point.y);
   if (alt) await page.keyboard.up('Alt');
@@ -226,6 +230,55 @@ test.describe('Eyedropper', () => {
     await setOptions(page, { sampleSize: '11' });
     await clickPixel(page, id, 23, 3);
     expect((await colors(page)).fg).toBe(expectedMean(23, 3, 11));
+  });
+
+  test('hover previews the same color that a click picks', async ({ page }, testInfo) => {
+    const id = await openFixture(page);
+    await page.keyboard.press('i');
+    await expect(surface(page)).toHaveCSS(
+      'cursor',
+      /(?:eyedropper\.svg|%23eyedropper).*crosshair$/,
+    );
+
+    const point = await pixelPoint(page, id, 20, 20);
+    await page.mouse.move(point.x, point.y);
+    const swatch = page.locator('[data-cursor-preview="eyedropper"]');
+    await expect(swatch).toBeVisible();
+    await expect(swatch).toHaveCSS('pointer-events', 'none');
+    await expect(swatch).toHaveCSS('background-color', 'rgb(255, 0, 255)');
+    expect((await colors(page)).fg).toBe('#000000');
+    await testInfo.attach('eyedropper-preview', {
+      body: await page.locator('[data-slot="canvas"]').screenshot({
+        path: testInfo.outputPath('eyedropper-preview.png'),
+      }),
+      contentType: 'image/png',
+    });
+
+    await setOptions(page, { sampleLayers: 'current' });
+    await expect(swatch).toHaveCSS(
+      'background-color',
+      `rgb(${basePixel(20, 20).slice(0, 3).join(', ')})`,
+    );
+    await page.mouse.click(point.x, point.y);
+    expect((await colors(page)).fg).toBe(hexOf(basePixel(20, 20)));
+
+    await setOptions(page, { sampleLayers: 'all', sampleSize: '5' });
+    const edge = await pixelPoint(page, id, 15, 15);
+    await page.mouse.move(edge.x, edge.y);
+    await expect
+      .poll(() =>
+        swatch.evaluate((element) => {
+          const [r, g, b] = getComputedStyle(element).backgroundColor.match(/\d+/g)!.map(Number);
+          return [r, g, b].map((channel) => channel!.toString(16).padStart(2, '0')).join('');
+        }),
+      )
+      .toBe(expectedMean(15, 15, 5).slice(1));
+    await page.mouse.click(edge.x, edge.y);
+    expect((await colors(page)).fg).toBe(expectedMean(15, 15, 5));
+
+    const outside = await pixelPoint(page, id, 26, 20);
+    await page.mouse.move(outside.x, outside.y);
+    await expect(swatch).toBeHidden();
   });
 
   test('Current Layer ignores the layers above; All Layers sees them', async ({ page }) => {

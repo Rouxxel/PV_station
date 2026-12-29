@@ -16,7 +16,7 @@ import {
 } from '../core/compositing/reference';
 import { findLayer } from '../core/document/ops';
 import type { Document, PixelLayer, Rect } from '../core/document/types';
-import type { Tool, ToolContext, ToolPointer } from './types';
+import type { Tool, ToolContext, ToolOptionValues, ToolPointer } from './types';
 
 export type SampleSource = 'all' | 'current';
 
@@ -108,18 +108,34 @@ export function sampleColor(
   return sampleLayer(layer, buffers, rect);
 }
 
+/** Resolve the same sample window and layer source for hover and picking. */
+export function sampleToolColor(
+  doc: Document,
+  buffers: PixelBuffers,
+  x: number,
+  y: number,
+  options: ToolOptionValues,
+): string | null {
+  const size = Number(options.sampleSize);
+  return sampleColor(doc, buffers, x, y, {
+    size: SAMPLE_SIZES.includes(size as (typeof SAMPLE_SIZES)[number]) ? size : 1,
+    source: options.sampleLayers === 'current' ? 'current' : 'all',
+  });
+}
+
 /** The slot the current gesture samples into, fixed at pointer down (Alt = background). */
 let gesture: { pointerId: number; slot: 'fg' | 'bg' } | null = null;
 
 function sampleInto(p: ToolPointer, ctx: ToolContext): void {
   if (!gesture) return;
   const store = ctx.actions.store;
-  const size = Number(ctx.options.sampleSize);
-  const source: SampleSource = ctx.options.sampleLayers === 'current' ? 'current' : 'all';
-  const colour = sampleColor(ctx.doc, store.getState().bufferStore, p.docX, p.docY, {
-    size: SAMPLE_SIZES.includes(size as (typeof SAMPLE_SIZES)[number]) ? size : 1,
-    source,
-  });
+  const colour = sampleToolColor(
+    ctx.doc,
+    store.getState().bufferStore,
+    p.docX,
+    p.docY,
+    ctx.options,
+  );
   if (colour === null) return;
   // Written directly rather than through `state/actions/colors`: that module registers its
   // shortcuts at import, and tool modules load while the shortcut table initialises (a cycle).
@@ -133,7 +149,7 @@ export const tool: Tool = {
   id: 'eyedropper',
   label: 'Eyedropper',
   shortcut: { keys: 'I', context: 'canvas' },
-  cursor: 'crosshair',
+  cursor: 'var(--eyedropper-cursor, crosshair)',
   icon: 'eyedropper',
   optionsSchema: [
     {

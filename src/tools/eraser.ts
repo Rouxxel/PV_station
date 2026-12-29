@@ -9,5 +9,6 @@ export const tool: Tool = createPaintTool({
   label: 'Eraser',
   key: 'E',
   icon: 'eraser',
+  cursor: 'var(--eraser-cursor, crosshair)',
   mode: 'erase',
 });

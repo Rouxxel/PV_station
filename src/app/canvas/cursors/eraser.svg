@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <path id="eraser" fill="none" d="M4 20L3 19L15.5 5.5L21.5 11.5L13 20ZM9 12.5L16.5 16.5M13 20H21"/>
+  <use href="#eraser" stroke="#0a0a0a" stroke-width="3.5" stroke-linejoin="round"/>
+  <use href="#eraser" stroke="#fafafa" stroke-width="1.5" stroke-linejoin="round"/>
+</svg>
