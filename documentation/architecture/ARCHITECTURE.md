@@ -201,7 +201,8 @@ export type AdjustmentParams =
   | { type: 'hsl'; params: HslParams }
   | { type: 'curves'; params: CurvesParams }
   | { type: 'levels'; params: LevelsParams }
-  | { type: 'exposure'; params: ExposureParams };
+  | { type: 'exposure'; params: ExposureParams }
+  | ExtendedAdjustment;
 export interface AdjustmentLayer extends LayerBase { kind: 'adjustment'; blendMode: BlendMode; adjustment: AdjustmentParams; }
 export interface GroupLayer extends LayerBase {
   kind: 'group';
@@ -241,6 +242,8 @@ export interface LevelsParams { rgb: LevelsChannel; r: LevelsChannel; g: LevelsC
 export interface ExposureParams { exposure: number; offset: number; gamma: number } // -20..20 EV, -0.5..0.5, 0.01..9.99
 ```
 
+`ExtendedAdjustment` is defined in [`src/core/adjustments/extended.ts`](../../src/core/adjustments/extended.ts). It stores `amount` for Contrast, Highlights, Shadows, Warmth and Tint (-100..100) and for Lux, Fade and Vignette (0..100). Split Tone stores `shadowHue` and `highlightHue` (0..360 degrees), and `shadowAmount` and `highlightAmount` (0..100).
+
 **Compositing maths (normative; shared by `src/core/compositing/reference.ts` and the shaders):**
 - **Colour values:** 8-bit channels are processed as floats in `[0,1]` in sRGB space, with no gamma linearisation (matching Photoshop's 8-bit default).
 - **Alpha representation:** storage is straight alpha (RGBA8). On upload to the GPU, and inside the CPU reference, pixels become **premultiplied** floats. Intermediate render targets are `RGBA16F` (requires `EXT_color_buffer_float`; without it the app falls back to premultiplied `RGBA8` and shows a status warning). Un-premultiply as `c = a > 0 ? c_p / a : 0`. Export and readback convert back to straight alpha, rounding to nearest; a pixel whose alpha rounds to 0 stores colour 0.
@@ -264,7 +267,7 @@ manifest.json          # { format: "pvs", version: 1, app: "PV Station <semver>"
 buffers/<BufferId>.png # RGBA PNG for pixel layers, greyscale PNG for masks
 thumbnail.png          # max 256 px on the longest side
 ```
-Loading validates the manifest (`validate.ts`) before touching state: a `version` above 1 is an error, and a missing buffer file is an error that names the file. The manifest stores the full layer tree (groups with `children`, `clipped` flags), `guides`, `guidesLocked` and `ppi`. PNG entries are stored in the ZIP without extra compression (PNG is already compressed); `manifest.json` is deflated. Placed images are embedded as normal pixel buffers; there are no external links. Recovery copies use the same format. The format stays at `version: 1` until the first public release; after that, any breaking change bumps the version and older versions stay readable.
+Loading validates the manifest (`validate.ts`) before touching state: a `version` above 1 is an error, and a missing buffer file is an error that names the file. The v1 manifest validates all 13 adjustment types and their parameter ranges, and existing v1 files remain readable. The manifest stores the full layer tree (groups with `children`, `clipped` flags), `guides`, `guidesLocked` and `ppi`. PNG entries are stored in the ZIP without extra compression (PNG is already compressed); `manifest.json` is deflated. Placed images are embedded as normal pixel buffers; there are no external links. Recovery copies use the same format. The format stays at `version: 1` until the first public release; after that, any breaking change bumps the version and older versions stay readable.
 
 **Rust commands (`src-tauri/src/commands/files.rs`):**
 ```rust

@@ -34,10 +34,50 @@ export function defaultExtendedAdjustment(type: ExtendedAdjustmentType): Extende
   if (type === 'splitTone') {
     return {
       type,
-      params: { shadowHue: 220, shadowAmount: 0, highlightHue: 45, highlightAmount: 0 },
+      params: defaultSplitToneParams(),
     };
   }
   return { type, params: { amount: 0 } };
+}
+
+export function defaultSplitToneParams(): SplitToneParams {
+  return { shadowHue: 220, shadowAmount: 0, highlightHue: 45, highlightAmount: 0 };
+}
+
+export const EXTENDED_AMOUNT_MIN = {
+  contrast: -100,
+  highlights: -100,
+  shadows: -100,
+  lux: 0,
+  warmth: -100,
+  tint: -100,
+  fade: 0,
+  vignette: 0,
+} as const satisfies Record<Exclude<ExtendedAdjustmentType, 'splitTone'>, number>;
+
+export const EXTENDED_AMOUNT_MAX = 100;
+export const SPLIT_TONE_HUE_MAX = 360;
+
+/** Read the required fields with the caller's numeric and error policy. */
+export function readExtendedAdjustment(
+  type: ExtendedAdjustmentType,
+  read: (key: string, min: number, max: number) => number,
+): ExtendedAdjustment {
+  if (type === 'splitTone') {
+    return {
+      type,
+      params: {
+        shadowHue: read('shadowHue', 0, SPLIT_TONE_HUE_MAX),
+        shadowAmount: read('shadowAmount', 0, EXTENDED_AMOUNT_MAX),
+        highlightHue: read('highlightHue', 0, SPLIT_TONE_HUE_MAX),
+        highlightAmount: read('highlightAmount', 0, EXTENDED_AMOUNT_MAX),
+      },
+    };
+  }
+  return {
+    type,
+    params: { amount: read('amount', EXTENDED_AMOUNT_MIN[type], EXTENDED_AMOUNT_MAX) },
+  };
 }
 
 export type MutableRgb = [number, number, number];

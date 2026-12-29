@@ -1,7 +1,11 @@
-// Layer > New Adjustment Layer: non-destructive HSL, Curves, Levels and Exposure layers.
+// Layer > New Adjustment Layer: non-destructive adjustment layers.
 
-import type { AdjustmentType } from '../../../core/adjustments/types';
-import { ADJUSTMENT_LAYER_NAMES, addAdjustmentLayer } from '../../../state/actions/adjustments';
+import type { AdjustmentParams } from '../../../core/document/types';
+import {
+  ADJUSTMENT_LAYER_NAMES,
+  ADJUSTMENT_TYPES,
+  addAdjustmentLayer,
+} from '../../../state/actions/adjustments';
 import type { AppState } from '../../../state/store';
 import type { MenuEntry } from '../menuModel';
 
@@ -9,7 +13,7 @@ function hasDocument(state: AppState): boolean {
   return state.activeDocumentId !== null && state.documents[state.activeDocumentId] !== undefined;
 }
 
-function item(type: AdjustmentType, order: number): MenuEntry {
+function item(type: AdjustmentParams['type'], order: number): MenuEntry {
   return {
     id: `layer.adjustment.${type}`,
     menu: 'Layer',
@@ -23,9 +27,6 @@ function item(type: AdjustmentType, order: number): MenuEntry {
   };
 }
 
-export const items: readonly MenuEntry[] = [
-  item('hsl', 12),
-  item('curves', 13),
-  item('levels', 14),
-  item('exposure', 15),
-];
+export const items: readonly MenuEntry[] = ADJUSTMENT_TYPES.map((type, index) =>
+  item(type, 12 + index),
+);

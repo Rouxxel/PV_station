@@ -477,6 +477,7 @@
   box-shadow: 0 2px 0 var(--shadow-hard);
   outline: none;
   transform: translateY(calc(-100% - 2px));
+  overflow-y: auto;
 }
 
 .layers-panel__adjustment-option {

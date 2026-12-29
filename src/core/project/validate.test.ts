@@ -6,6 +6,7 @@ import {
   defaultHslParams,
   defaultLevelsParams,
 } from '../adjustments/types';
+import { EXTENDED_ADJUSTMENT_CASES } from '../../test/fixtures/adjustments/extendedCases';
 import type { Document } from '../document/types';
 import {
   assertDocumentInvariants,
@@ -135,6 +136,36 @@ describe('parseManifest', () => {
     const expected = validManifest();
     expect(parsed.document).toEqual(expected.document);
     expect({ ...parsed.buffers }).toEqual(expected.buffers);
+  });
+
+  it('accepts all extended adjustments alongside the original types in a nested v1 project', () => {
+    const manifest = validManifest();
+    const [group, key] = at(manifest, 'document.layers.1.children');
+    const children = group[key] as Json[];
+    const extended = Object.values(EXTENDED_ADJUSTMENT_CASES).map(({ adjustment }) =>
+      adjustmentJson(adjustment.type, adjustment),
+    );
+    const [root, index] = at(manifest, 'document.layers.1');
+    const containingGroup = root[index] as Json;
+    children.push({ ...containingGroup, id: 'nested', children: extended });
+    expect(parseManifest(manifest).document).toEqual(manifest.document);
+  });
+
+  it.each([
+    ['contrast', { amount: -101 }, 'amount'],
+    ['highlights', { amount: 101 }, 'amount'],
+    ['shadows', { amount: '50' }, 'amount'],
+    ['lux', { amount: -1 }, 'amount'],
+    ['warmth', { amount: Number.NaN }, 'amount'],
+    ['tint', { amount: Infinity }, 'amount'],
+    ['splitTone', { shadowHue: 361 }, 'shadowHue'],
+    ['splitTone', { shadowHue: 0, shadowAmount: 0, highlightHue: 45 }, 'highlightAmount'],
+    ['fade', {}, 'amount'],
+    ['vignette', { amount: -1 }, 'amount'],
+  ])('rejects invalid %s controls with the field in the error', (type, params, field) => {
+    const manifest = withValue('document.layers.1.children.0.adjustment', { type, params });
+    const error = expectCode(manifest, 'BAD_MANIFEST');
+    expect(error.message).toContain(`document.layers[1].children[0].adjustment.params.${field}`);
   });
 
   it('rejects a newer version before looking at the rest', () => {

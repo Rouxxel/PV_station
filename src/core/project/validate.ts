@@ -2,6 +2,7 @@
 // document model before it passes here: unknown fields are tolerated (and dropped), wrong types,
 // unknown enum values and non-finite or out-of-range numbers are rejected with a typed error.
 
+import { readExtendedAdjustment } from '../adjustments/extended';
 import type {
   CurvePoint,
   CurvesParams,
@@ -94,6 +95,22 @@ const HSL_RANGE_NAMES: Record<HslRangeName, true> = {
   magentas: true,
 };
 const BUFFER_KINDS: Record<BufferKind, true> = { rgba8: true, alpha8: true };
+
+const ADJUSTMENT_TYPES: Record<AdjustmentParams['type'], true> = {
+  hsl: true,
+  curves: true,
+  levels: true,
+  exposure: true,
+  contrast: true,
+  highlights: true,
+  shadows: true,
+  lux: true,
+  warmth: true,
+  tint: true,
+  splitTone: true,
+  fade: true,
+  vignette: true,
+};
 
 const MIN_CURVE_POINTS = 2;
 const MAX_CURVE_POINTS = 16;
@@ -266,12 +283,7 @@ function exposureParams(value: unknown, path: string): ExposureParams {
 
 function adjustment(value: unknown, path: string): AdjustmentParams {
   const fields = record(value, path);
-  const type = oneOf(fields, 'type', path, {
-    hsl: true,
-    curves: true,
-    levels: true,
-    exposure: true,
-  });
+  const type = oneOf<AdjustmentParams['type']>(fields, 'type', path, ADJUSTMENT_TYPES);
   const params = field(fields, 'params');
   const paramsPath = `${path}.params`;
   switch (type) {
@@ -283,6 +295,12 @@ function adjustment(value: unknown, path: string): AdjustmentParams {
       return { type, params: levelsParams(params, paramsPath) };
     case 'exposure':
       return { type, params: exposureParams(params, paramsPath) };
+    default: {
+      const extended = record(params, paramsPath);
+      return readExtendedAdjustment(type, (key, min, max) =>
+        number(extended, key, paramsPath, min, max),
+      );
+    }
   }
 }
 

@@ -196,7 +196,21 @@ test('the Layers footer button opens the same list with keyboard menu behaviour'
   await button.click();
   const menu = page.getByTestId('new-adjustment-menu');
   await expect(menu).toBeVisible();
-  await expect(menu.getByRole('menuitem')).toHaveText(['HSL', 'Curves', 'Levels', 'Exposure']);
+  await expect(menu.getByRole('menuitem')).toHaveText([
+    'HSL',
+    'Curves',
+    'Levels',
+    'Exposure',
+    'Contrast',
+    'Highlights',
+    'Shadows',
+    'Lux',
+    'Warmth',
+    'Tint',
+    'Split Tone',
+    'Fade',
+    'Vignette',
+  ]);
   await expect(menu.getByRole('menuitem', { name: 'HSL' })).toBeFocused();
 
   await page.keyboard.press('Escape');
@@ -206,12 +220,13 @@ test('the Layers footer button opens the same list with keyboard menu behaviour'
   await button.click();
   await expect(menu.getByRole('menuitem', { name: 'HSL' })).toBeFocused();
   await page.keyboard.press('End');
-  await expect(menu.getByRole('menuitem', { name: 'Exposure' })).toBeFocused();
+  await expect(menu.getByRole('menuitem', { name: 'Vignette' })).toBeFocused();
+  await expect(menu.getByRole('menuitem', { name: 'Vignette' })).toBeInViewport();
   await page.keyboard.press('Enter');
   const state = await adjustmentSnapshot(page);
-  expect(state?.type).toBe('exposure');
-  expect(state?.names).toEqual(['Adjustments', 'Exposure']);
-  await expect(page.getByTestId('exposure-controls')).toBeVisible();
+  expect(state?.type).toBe('vignette');
+  expect(state?.names).toEqual(['Adjustments', 'Vignette']);
+  await expect(page.getByTestId('vignette-controls')).toBeVisible();
 });
 
 test('HSL hue drag previews live, commits one undo step, undoes and persists in .pvs', async ({
