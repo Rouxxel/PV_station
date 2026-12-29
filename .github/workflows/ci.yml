@@ -49,6 +49,9 @@ jobs:
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium
 
+      - name: 4K autosave responsiveness
+        run: npm run bench -- --project=chromium-headless-autosave
+
       - name: End-to-end tests
         run: npm run e2e -- --reporter=list,html
 

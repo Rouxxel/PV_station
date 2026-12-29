@@ -169,12 +169,12 @@ function CanvasSizeDialog({ titleId, close }: DialogComponentProps) {
     changeSide(side, String(next));
   };
 
-  const apply = () => {
+  const apply = async () => {
     if (!valid || width === null || height === null) return;
     lastOptions = { relative, anchor, extension };
     const extensionColor = resolveCanvasExtension(extension, getAppStore().getState().colors);
     close();
-    const done = resizeCanvas({ width, height, anchor, extension: extensionColor });
+    const done = await resizeCanvas({ width, height, anchor, extension: extensionColor });
     if (done) refitView(doc.id);
   };
 

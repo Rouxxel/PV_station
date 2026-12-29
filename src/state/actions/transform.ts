@@ -39,8 +39,6 @@ import type {
 import {
   invertMat3,
   multiplyMat3,
-  resample,
-  resampleAlpha,
   translateMap,
   type ResampleMethod,
 } from '../../core/geometry/resample';
@@ -51,17 +49,23 @@ import {
   identityFields,
   isIdentity,
   normalizeAngle,
-  quadBounds,
   transformMatrix,
   transformQuad,
   type TransformFields,
 } from '../../core/geometry/transform';
 import type { Mat3, Point } from '../../core/geometry/viewport';
-import { isEmpty, selectionFromAlpha } from '../../core/selection/selection';
+import {
+  handleTransformRequest,
+  type TransformRequest,
+  type TransformResponse,
+  type RenderedTransform,
+} from '../../core/geometry/transformRequest';
+import type { TransformSourcePixels } from '../../core/geometry/transformPixels';
+import { copyForWorker, runWorkerTask, transferBuffers } from '../../core/workerTask';
+export { renderTransform, type TransformSourcePixels } from '../../core/geometry/transformPixels';
 import { getAppStore, type AppState, type AppStore } from '../store';
 import { commitPixelCommand, type DocChange } from './history';
 import { refuse } from './layers';
-import { selectionClip } from './paint';
 import { activeSelection, isQuickMaskState } from './selection';
 
 type Pixels = Uint8ClampedArray | Uint8Array;
@@ -87,12 +91,6 @@ export const DEFAULT_TRANSFORM_METHOD: ResampleMethod = 'bicubic';
 
 /** The smallest extent (px) a numeric W/H may set; smaller values are rejected. */
 const MIN_EXTENT_PX = 1;
-
-export interface TransformSourcePixels {
-  readonly pixels: Uint8ClampedArray;
-  readonly width: number;
-  readonly height: number;
-}
 
 /** What the renderer draws in place of the session's layer buffer. */
 export interface TransformPreviewData {
@@ -159,6 +157,8 @@ interface Session {
 }
 
 let session: Session | null = null;
+let opening: AbortController | null = null;
+let rendering: AbortController | null = null;
 /** True while this module writes the tool options (its own subscription ignores that). */
 let writing = false;
 let lastUnit: SizeUnit = 'percent';
@@ -201,74 +201,10 @@ function transformableLayer(doc: Document): PixelLayer | null {
 
 /** Menu `enabled`: an active visible pixel layer, outside Quick Mask, no session open. */
 export function canTransform(state: AppState): boolean {
-  if (session !== null || isQuickMaskState(state)) return false;
+  if (session !== null || opening !== null || isQuickMaskState(state)) return false;
   const id = state.activeDocumentId;
   const doc = id === null ? undefined : state.documents[id]?.doc;
   return !!doc && transformableLayer(doc) !== null;
-}
-
-/** Bounds of the pixels with alpha > 0 in a straight RGBA buffer, or null. */
-function contentBounds(pixels: Pixels, width: number, height: number): Rect | null {
-  let x0 = width;
-  let y0 = height;
-  let x1 = -1;
-  let y1 = -1;
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      if (pixels[(y * width + x) * 4 + 3] === 0) continue;
-      if (x < x0) x0 = x;
-      if (x > x1) x1 = x;
-      if (y < y0) y0 = y;
-      if (y > y1) y1 = y;
-    }
-  }
-  return x1 < 0 ? null : { x: x0, y: y0, width: x1 - x0 + 1, height: y1 - y0 + 1 };
-}
-
-function crop(pixels: Pixels, width: number, rect: Rect): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(rect.width * rect.height * 4);
-  for (let y = 0; y < rect.height; y++) {
-    const from = ((rect.y + y) * width + rect.x) * 4;
-    out.set(pixels.subarray(from, from + rect.width * 4), y * rect.width * 4);
-  }
-  return out;
-}
-
-/**
- * Splits the layer into the part that stays (`base`) and the lifted source pixels (layer-space
- * bounds `rect`). Null when nothing visible would be transformed.
- */
-function liftSource(
-  buffer: Pixels,
-  layer: PixelLayer,
-  selection: Selection | null,
-): { base: Uint8ClampedArray | null; pixels: Uint8ClampedArray; rect: Rect } | null {
-  const { width, height } = layer;
-  if (!selection) {
-    const rect = contentBounds(buffer, width, height);
-    return rect ? { base: null, pixels: crop(buffer, width, rect), rect } : null;
-  }
-  const clip = selectionClip(selection, layer);
-  const base = new Uint8ClampedArray(buffer);
-  const floating = new Uint8ClampedArray(width * height * 4);
-  for (let i = 0; i < width * height; i++) {
-    const s = clip[i]!;
-    if (s === 0) continue;
-    const o = i * 4;
-    const a = buffer[o + 3]!;
-    if (a === 0) continue;
-    const lifted = Math.round((a * s) / 255);
-    const kept = a - lifted;
-    base[o + 3] = kept;
-    if (kept === 0) base.fill(0, o, o + 3);
-    if (lifted === 0) continue;
-    floating[o] = buffer[o]!;
-    floating[o + 1] = buffer[o + 1]!;
-    floating[o + 2] = buffer[o + 2]!;
-    floating[o + 3] = lifted;
-  }
-  const rect = contentBounds(floating, width, height);
-  return rect ? { base, pixels: crop(floating, width, rect), rect } : null;
 }
 
 /**
@@ -277,11 +213,11 @@ function liftSource(
  * layers show `LAYER LOCKED`, hidden or non-pixel layers their notice), there is nothing visible
  * to transform, Quick Mask is on, or a session is already open.
  */
-export function beginTransform(
+export async function beginTransform(
   store: AppStore = getAppStore(),
   options: BeginTransformOptions = {},
-): boolean {
-  if (session) return false;
+): Promise<boolean> {
+  if (session || opening) return false;
   const state = store.getState();
   if (isQuickMaskState(state)) return false;
   const documentId = state.activeDocumentId;
@@ -295,7 +231,39 @@ export function beginTransform(
   const before = state.bufferStore.get(layer.buffer);
   if (!before || before.length !== layer.width * layer.height * 4) return false;
   const selection = activeSelection(doc);
-  const lifted = liftSource(before, layer, selection);
+  const request: TransformRequest = { kind: 'lift', pixels: before, layer, selection };
+  let lifted: Extract<TransformResponse, { kind: 'lift' }>['value'];
+  if (shouldOffloadTransform(before, selection, 256 * 1024)) {
+    const job = new AbortController();
+    opening = job;
+    const previousTool = state.activeToolId;
+    const unsubscribe = store.subscribe((current) => {
+      if (
+        current.activeDocumentId !== documentId ||
+        current.documents[documentId]?.doc !== doc ||
+        current.bufferStore.get(layer.buffer) !== before ||
+        current.activeToolId !== previousTool ||
+        isQuickMaskState(current)
+      )
+        job.abort();
+    });
+    try {
+      const result = await transformInWorker(request, job.signal);
+      if (result.kind !== 'lift' || job.signal.aborted) return false;
+      lifted = result.value;
+    } catch (error) {
+      if (!job.signal.aborted) console.warn('Free Transform preparation failed', error);
+      options.onEnd?.('cancel');
+      return false;
+    } finally {
+      unsubscribe();
+      if (opening === job) opening = null;
+    }
+  } else {
+    const result = handleTransformRequest(request);
+    if (result.kind !== 'lift') return false;
+    lifted = result.value;
+  }
   if (!lifted) return false;
   const sourceRect = {
     x: lifted.rect.x + layer.offsetX,
@@ -468,7 +436,10 @@ function watchStore(s: Session): () => void {
       });
       return;
     }
-    if (state.toolOptions[TRANSFORM_TOOL_ID] !== previous.toolOptions[TRANSFORM_TOOL_ID]) {
+    if (
+      !rendering &&
+      state.toolOptions[TRANSFORM_TOOL_ID] !== previous.toolOptions[TRANSFORM_TOOL_ID]
+    ) {
       applyOptions(s);
     }
   });
@@ -476,6 +447,7 @@ function watchStore(s: Session): () => void {
 
 function endSession(s: Session, reason: TransformEndReason, restoreTool: boolean): void {
   if (session !== s) return;
+  rendering?.abort();
   session = null;
   s.unsubscribe();
   notify();
@@ -485,7 +457,7 @@ function endSession(s: Session, reason: TransformEndReason, restoreTool: boolean
 /** Previews new fields (no history). Ignored without a session or for a degenerate scale. */
 export function setTransformFields(fields: TransformFields): void {
   const s = session;
-  if (!s) return;
+  if (!s || rendering) return;
   if (
     !Number.isFinite(fields.x) ||
     !Number.isFinite(fields.y) ||
@@ -501,7 +473,7 @@ export function setTransformFields(fields: TransformFields): void {
 
 export function setTransformMethod(method: ResampleMethod): void {
   const s = session;
-  if (!s || s.method === method) return;
+  if (!s || rendering || s.method === method) return;
   s.method = method;
   refresh(s);
 }
@@ -514,133 +486,20 @@ export function flipTransform(axis: 'horizontal' | 'vertical'): void {
 
 /** Ends the session without changing anything (Escape / ✕). */
 export function cancelTransform(options: EndTransformOptions = {}): void {
+  opening?.abort();
   const s = session;
   if (s) endSession(s, 'cancel', options.restoreTool ?? true);
-}
-
-/**
- * The layer after the transform: `base` (or transparent) with one resample of `source` placed
- * over it (straight-alpha source-over), clipped to the layer buffer, plus the changed rect in
- * layer pixels (null when nothing changed). Pure: exported for tests.
- */
-export function renderTransform(input: {
-  layer: { width: number; height: number; offsetX: number; offsetY: number };
-  base: Pixels | null;
-  source: TransformSourcePixels;
-  sourceRect: Rect;
-  fields: TransformFields;
-  method: ResampleMethod;
-}): { pixels: Uint8ClampedArray; rect: Rect | null } {
-  const { layer, base, source, sourceRect, fields, method } = input;
-  const { width, height, offsetX, offsetY } = layer;
-  const out = base ? new Uint8ClampedArray(base) : new Uint8ClampedArray(width * height * 4);
-  const forward = transformMatrix(sourceRect, fields);
-  const bounds = quadBounds(transformQuad(sourceRect, fields));
-  // Layer-space destination box, padded for the bicubic footprint, clipped to the layer.
-  const dst = clip(
-    Math.floor(bounds.x - offsetX) - 2,
-    Math.floor(bounds.y - offsetY) - 2,
-    Math.ceil(bounds.x + bounds.width - offsetX) + 2,
-    Math.ceil(bounds.y + bounds.height - offsetY) + 2,
-    width,
-    height,
-  );
-  if (dst) {
-    const inverse = multiplyMat3(
-      translateMap(-sourceRect.x, -sourceRect.y),
-      multiplyMat3(invertMat3(forward), translateMap(offsetX + dst.x, offsetY + dst.y)),
-    );
-    const patch = resample(
-      source.pixels,
-      source.width,
-      source.height,
-      dst.width,
-      dst.height,
-      inverse,
-      method,
-    );
-    placeOver(out, width, patch, dst);
-  }
-  const lifted = {
-    x: sourceRect.x - offsetX,
-    y: sourceRect.y - offsetY,
-    width: sourceRect.width,
-    height: sourceRect.height,
-  };
-  return { pixels: out, rect: dst ? union(lifted, dst) : lifted };
-}
-
-/** The box [left, right) × [top, bottom) clipped to `width × height`, or null when empty. */
-function clip(
-  left: number,
-  top: number,
-  right: number,
-  bottom: number,
-  width: number,
-  height: number,
-): Rect | null {
-  const x = Math.max(0, left);
-  const y = Math.max(0, top);
-  const r = Math.min(width, right);
-  const b = Math.min(height, bottom);
-  return r > x && b > y ? { x, y, width: r - x, height: b - y } : null;
-}
-
-function union(a: Rect, b: Rect): Rect {
-  const x = Math.min(a.x, b.x);
-  const y = Math.min(a.y, b.y);
-  return {
-    x,
-    y,
-    width: Math.max(a.x + a.width, b.x + b.width) - x,
-    height: Math.max(a.y + a.height, b.y + b.height) - y,
-  };
-}
-
-/** Straight-alpha source-over of `patch` (rect-sized) onto `out` (row width `width`). */
-function placeOver(out: Uint8ClampedArray, width: number, patch: Uint8ClampedArray, rect: Rect) {
-  for (let y = 0; y < rect.height; y++) {
-    for (let x = 0; x < rect.width; x++) {
-      const i = (y * rect.width + x) * 4;
-      const fa = patch[i + 3]!;
-      if (fa === 0) continue;
-      const d = ((rect.y + y) * width + rect.x + x) * 4;
-      const da = out[d + 3]!;
-      if (fa === 255 || da === 0) {
-        out[d] = patch[i]!;
-        out[d + 1] = patch[i + 1]!;
-        out[d + 2] = patch[i + 2]!;
-        out[d + 3] = fa;
-        continue;
-      }
-      const as = fa / 255;
-      const keep = (da / 255) * (1 - as);
-      const ao = as + keep;
-      for (let c = 0; c < 3; c++) {
-        out[d + c] = Math.round((patch[i + c]! * as + out[d + c]! * keep) / ao);
-      }
-      out[d + 3] = Math.round(ao * 255);
-    }
-  }
-}
-
-/** The selection carried through the transform (bilinear), or null when it left the canvas. */
-function transformedSelection(selection: Selection, forward: Mat3): Selection | null {
-  const { width, height, alpha } = selection;
-  const moved = resampleAlpha(alpha, width, height, width, height, invertMat3(forward), 'bilinear');
-  const next = selectionFromAlpha(width, height, moved);
-  return isEmpty(next) ? null : next;
 }
 
 /**
  * Commits the open session as ONE `Free Transform` step (Enter / ✓): one resample of the
  * untouched source with the final fields. Resolves to true when a step was recorded; false
  * without a session or when unchanged fields end a normal session. The store changes
- * synchronously.
+ * after the pixels are prepared and the source still matches.
  */
-export function commitTransform(options: EndTransformOptions = {}): Promise<boolean> {
+export async function commitTransform(options: EndTransformOptions = {}): Promise<boolean> {
   const s = session;
-  if (!s) return Promise.resolve(false);
+  if (!s || rendering) return false;
   const restoreTool = options.restoreTool ?? true;
   if (!intact(s)) {
     endSession(s, 'cancel', restoreTool);
@@ -651,20 +510,53 @@ export function commitTransform(options: EndTransformOptions = {}): Promise<bool
     endSession(s, 'cancel', restoreTool);
     return Promise.resolve(false);
   }
-  // Detach first: the commit's own store change must not cancel the session.
+  let rendered: RenderedTransform | null = null;
+  if (!identity) {
+    const request: TransformRequest = {
+      kind: 'render',
+      layer: s.layer,
+      base: s.base,
+      source: s.source,
+      sourceRect: s.sourceRect,
+      fields: s.fields,
+      method: s.method,
+      selection: s.selection,
+    };
+    if (shouldOffloadTransform(s.before, s.selection, 64 * 1024)) {
+      const job = new AbortController();
+      rendering = job;
+      try {
+        const result = await transformInWorker(request, job.signal);
+        if (result.kind !== 'render' || job.signal.aborted || !intact(s)) return false;
+        rendered = result.value;
+      } catch (error) {
+        if (!job.signal.aborted) {
+          console.warn('Free Transform rendering failed', error);
+          endSession(s, 'cancel', restoreTool);
+        }
+        return false;
+      } finally {
+        if (rendering === job) rendering = null;
+      }
+    } else {
+      const result = handleTransformRequest(request);
+      if (result.kind === 'render') rendered = result.value;
+    }
+  }
+  // Detach before the Place hook and pixel edit so they cannot cancel their own transform.
   session = null;
   s.unsubscribe();
   const prepared = s.beforeCommit?.() === true;
-  if (identity) {
+  if (!rendered) {
     notify();
     if (restoreTool) s.onEnd?.('commit');
-    return Promise.resolve(prepared);
+    return prepared;
   }
-  const { pixels, rect } = renderTransform(s);
+  const { pixels, rect } = rendered;
   let docChange: DocChange | undefined;
   if (s.selection) {
     const original = s.selection;
-    const moved = transformedSelection(original, transformMatrix(s.sourceRect, s.fields));
+    const moved = rendered.selection;
     docChange = {
       apply: (doc) => ({ ...doc, selection: moved }),
       revert: (doc) => ({ ...doc, selection: original }),
@@ -687,6 +579,52 @@ export function commitTransform(options: EndTransformOptions = {}): Promise<bool
   notify();
   if (restoreTool) s.onEnd?.('commit');
   return recorded;
+}
+
+function shouldOffloadTransform(
+  pixels: Pixels,
+  selection: Selection | null,
+  maxMainThreadBytes: number,
+): boolean {
+  return (
+    typeof Worker !== 'undefined' &&
+    Math.max(pixels.byteLength, selection?.alpha.byteLength ?? 0) > maxMainThreadBytes
+  );
+}
+
+async function transformInWorker(
+  request: TransformRequest,
+  signal: AbortSignal,
+): Promise<Exclude<TransformResponse, { kind: 'error' }>> {
+  const selection = request.selection
+    ? { ...request.selection, alpha: await copyForWorker(request.selection.alpha, signal) }
+    : null;
+  const arrays: Pixels[] = selection ? [selection.alpha] : [];
+  let owned: TransformRequest;
+  if (request.kind === 'lift') {
+    const pixels = await copyForWorker(request.pixels, signal);
+    owned = { ...request, pixels, selection };
+    arrays.push(pixels);
+  } else {
+    const pixels = await copyForWorker(request.source.pixels, signal);
+    const base = request.base ? await copyForWorker(request.base, signal) : null;
+    owned = { ...request, source: { ...request.source, pixels }, base, selection };
+    arrays.push(pixels);
+    if (base) arrays.push(base);
+  }
+  signal.throwIfAborted();
+  const worker = new Worker(
+    new URL('../../core/geometry/transformPixels.worker.ts', import.meta.url),
+    { type: 'module' },
+  );
+  const response = await runWorkerTask<TransformRequest, TransformResponse>(
+    worker,
+    owned,
+    transferBuffers(arrays),
+    signal,
+  );
+  if (response.kind === 'error') throw new Error(response.message);
+  return response;
 }
 
 /** The renderer's preview of the open session when it belongs to `store`'s active document. */

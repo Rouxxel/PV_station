@@ -3,8 +3,7 @@
 // (unless the command sets `marksDirty: false`, e.g. selection changes, which are never saved).
 
 import {
-  compressSnapshot,
-  extractRect,
+  checkSnapshotRect,
   restoreSnapshot,
   type BufferLayout,
   type PixelArray,
@@ -13,7 +12,7 @@ import {
 } from '../../core/history/compress';
 import type { Command, HistoryStack } from '../../core/history/history';
 import type { BufferId, Document, Layer } from '../../core/document/types';
-import { compressInWorker } from '../historyWorker';
+import { compressHistoryRect, restoreHistorySnapshot } from '../historyWorker';
 import { getAppStore, type AppStore, type DocumentEntry } from '../store';
 
 // Pixel commands compress their snapshots asynchronously, so their push lands a little after the
@@ -22,6 +21,11 @@ import { getAppStore, type AppStore, type DocumentEntry } from '../store';
 // they run once the edit is recorded and never step over (or drop) it.
 const tails = new WeakMap<HistoryStack, Promise<void>>();
 const inFlight = new Set<Promise<void>>();
+const editVersions = new WeakMap<HistoryStack, number>();
+
+function recordEdit(stack: HistoryStack): void {
+  editVersions.set(stack, (editVersions.get(stack) ?? 0) + 1);
+}
 
 function enqueuePush(stack: HistoryStack, task: () => Promise<void> | void): Promise<void> {
   const run = (tails.get(stack) ?? Promise.resolve()).then(task);
@@ -107,21 +111,80 @@ export function commit(command: Command, store: AppStore = getAppStore()): boole
   } else {
     stack.push(command);
   }
+  recordEdit(stack);
   replaceDoc(store, id, entry, doc, commandMarksDirty(command));
   return true;
 }
 
 type Step = 'undo' | 'redo';
 
+interface PixelChange {
+  width: number;
+  before: PixelSnapshot;
+  after: PixelSnapshot;
+  prepared?: PixelArray;
+}
+
+const pixelChanges = new WeakMap<Command, PixelChange>();
+
+function stepCommand(stack: HistoryStack, step: Step): Command | null {
+  return step === 'undo' ? stack.peekUndo() : stack.peekRedo();
+}
+
 /** Runs `step` on document `id` if it still owns `stack` and the step is available. */
 function applyStep(store: AppStore, id: string, stack: HistoryStack, step: Step): boolean {
   const entry = store.getState().documents[id];
   if (!entry || entry.history !== stack) return false;
   if (step === 'undo' ? !stack.canUndo : !stack.canRedo) return false;
-  const command = step === 'undo' ? stack.peekUndo() : stack.peekRedo();
+  const command = stepCommand(stack, step);
   const doc = step === 'undo' ? stack.undo(entry.doc) : stack.redo(entry.doc);
   replaceDoc(store, id, entry, doc, commandMarksDirty(command));
   return true;
+}
+
+function largePixelStep(store: AppStore, id: string, command: Command | null): boolean {
+  if (!command || typeof Worker === 'undefined') return false;
+  const change = pixelChanges.get(command);
+  if (!change) return false;
+  const { bufferStore, documents } = store.getState();
+  return (
+    documents[id] !== undefined &&
+    (bufferStore.get(change.before.bufferId)?.byteLength ?? 0) > 512 * 1024
+  );
+}
+
+async function applyQueuedStep(
+  store: AppStore,
+  id: string,
+  stack: HistoryStack,
+  step: Step,
+): Promise<void> {
+  const command = stepCommand(stack, step);
+  if (!command || !largePixelStep(store, id, command)) {
+    applyStep(store, id, stack, step);
+    return;
+  }
+
+  const change = pixelChanges.get(command)!;
+  const snapshot = step === 'undo' ? change.before : change.after;
+  const initial = store.getState();
+  const doc = initial.documents[id]?.doc;
+  const pixels = initial.bufferStore.get(snapshot.bufferId);
+  if (!doc || !pixels) return;
+  const prepared = await restoreHistorySnapshot(pixels, change.width, snapshot);
+  const state = store.getState();
+  if (
+    state.documents[id]?.doc !== doc ||
+    state.bufferStore.get(snapshot.bufferId) !== pixels ||
+    stepCommand(stack, step) !== command
+  )
+    return;
+  change.prepared = prepared;
+  try {
+    applyStep(store, id, stack, step);
+  } finally {
+    delete change.prepared;
+  }
 }
 
 function requestStep(store: AppStore, step: Step): boolean {
@@ -129,10 +192,15 @@ function requestStep(store: AppStore, step: Step): boolean {
   if (!active) return false;
   const [id, entry] = active;
   const stack = entry.history;
-  if (!hasQueuedPush(stack)) return applyStep(store, id, stack, step);
+  if (!hasQueuedPush(stack) && !largePixelStep(store, id, stepCommand(stack, step))) {
+    return applyStep(store, id, stack, step);
+  }
+  const version = editVersions.get(stack);
   void enqueuePush(stack, () => {
-    applyStep(store, id, stack, step);
-  }).catch(() => {});
+    if (editVersions.get(stack) === version) return applyQueuedStep(store, id, stack, step);
+  }).catch((error: unknown) => {
+    console.warn('Unable to prepare history step', error);
+  });
   return true;
 }
 
@@ -215,34 +283,25 @@ function pixelCommand(
   after: PixelSnapshot,
   docChange: DocChange | undefined,
 ): Command {
-  return {
+  const change: PixelChange = { width, before, after };
+  const command: Command = {
     label,
     bytes: before.data.byteLength + after.data.byteLength,
     apply(doc) {
       const next = docChange ? docChange.apply(doc) : doc;
-      pasteSnapshot(store, width, after);
+      if (change.prepared) setBuffer(store, after.bufferId, change.prepared);
+      else pasteSnapshot(store, width, after);
       return next;
     },
     revert(doc) {
       const next = docChange ? docChange.revert(doc) : doc;
-      pasteSnapshot(store, width, before);
+      if (change.prepared) setBuffer(store, before.bufferId, change.prepared);
+      else pasteSnapshot(store, width, before);
       return next;
     },
   };
-}
-
-/** Compresses `raw` in the worker; if the worker fails, recompresses `rect` of `buffer` here. */
-async function compressRect(
-  raw: Uint8Array,
-  buffer: PixelArray,
-  layout: BufferLayout,
-  rect: PixelRect,
-): Promise<Uint8Array> {
-  try {
-    return await compressInWorker(raw);
-  } catch {
-    return compressSnapshot(extractRect(buffer, layout, rect));
-  }
+  pixelChanges.set(command, change);
+  return command;
 }
 
 /**
@@ -267,8 +326,9 @@ export async function commitPixelCommand(
   const layout = input.layout ?? bufferLayoutOf(doc, bufferId);
   if (!layout) throw new Error(`Buffer ${bufferId} is not used by the active document`);
   const snapshotRect = { ...rect };
-  const rawBefore = extractRect(before, layout, snapshotRect);
-  const rawAfter = extractRect(after, layout, snapshotRect);
+  checkSnapshotRect(before, layout, snapshotRect);
+  const stack = entry.history;
+  recordEdit(stack);
 
   const { documents, bufferStore } = store.getState();
   store.setState({
@@ -276,11 +336,10 @@ export async function commitPixelCommand(
     documents: { ...documents, [id]: { ...entry, doc, dirty: true } },
   });
 
-  const stack = entry.history;
   await enqueuePush(stack, async () => {
     const [beforeData, afterData] = await Promise.all([
-      compressRect(rawBefore, before, layout, snapshotRect),
-      compressRect(rawAfter, after, layout, snapshotRect),
+      compressHistoryRect(before, layout, snapshotRect),
+      compressHistoryRect(after, layout, snapshotRect),
     ]);
     const snapshot = (data: Uint8Array): PixelSnapshot => ({
       bufferId,

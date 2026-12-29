@@ -263,15 +263,20 @@ function reset(store: AppStore): boolean {
   return changed;
 }
 
-function commitCrop(ctx: ToolContext): void {
+async function commitCrop(ctx: ToolContext): Promise<void> {
   const s = ensureState(ctx.doc);
   // The untouched whole-canvas rectangle commits nothing.
   if (s.pristine) return;
   const store = ctx.actions.store;
-  const done = cropDocument(s.rect, { deleteCropped: ctx.options.deleteCropped !== false }, store);
+  const pending = cropDocument(
+    s.rect,
+    { deleteCropped: ctx.options.deleteCropped !== false },
+    store,
+  );
+  reset(store);
+  const done = await pending;
   const doc = activeDocument(store);
   if (done && doc) ctx.view.setViewport(fitViewport(ctx.view.viewport, doc));
-  reset(store);
 }
 
 export const tool: Tool = {

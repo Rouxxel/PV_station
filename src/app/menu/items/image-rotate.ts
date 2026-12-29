@@ -13,8 +13,8 @@ import { refitView } from '../../dialogs/ImageSizeDialog';
 import { TRIM_DIALOG_ID } from '../../dialogs/TrimDialog';
 import type { MenuEntry } from '../menuModel';
 
-function runAndRefit(operation: () => boolean): void {
-  if (!operation()) return;
+async function runAndRefit(operation: () => Promise<boolean>): Promise<void> {
+  if (!(await operation())) return;
   const { activeDocumentId } = getAppStore().getState();
   if (activeDocumentId !== null) refitView(activeDocumentId);
 }
@@ -46,7 +46,7 @@ export const items: readonly MenuEntry[] = [
     label: '180°',
     enabled: canChangeImageSize,
     run: () => {
-      rotateCanvas('180');
+      void rotateCanvas('180');
     },
   },
   {
@@ -57,7 +57,7 @@ export const items: readonly MenuEntry[] = [
     label: 'Flip Canvas Horizontal',
     enabled: canChangeImageSize,
     run: () => {
-      flipCanvas('horizontal');
+      void flipCanvas('horizontal');
     },
   },
   {
@@ -68,7 +68,7 @@ export const items: readonly MenuEntry[] = [
     label: 'Flip Canvas Vertical',
     enabled: canChangeImageSize,
     run: () => {
-      flipCanvas('vertical');
+      void flipCanvas('vertical');
     },
   },
   {

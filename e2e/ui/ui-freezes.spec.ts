@@ -110,3 +110,137 @@ test('autosave keeps the editor responsive during idle, menu opening and tool sw
     expect(report.whileSaving, JSON.stringify(report)).toBe(true);
   }
 });
+
+test('large history snapshots survive a worker failure and restore in request order', async ({
+  page,
+}) => {
+  let workerAttempted = false;
+  await page.route('**/src/state/history.worker.ts*', (route) => {
+    workerAttempted = true;
+    return route.abort();
+  });
+  await page.goto('/');
+  await expect(page.getByRole('menubar')).toBeVisible();
+
+  const result = await page.evaluate(async () => {
+    const load = async <T>(path: string) => (await import(path)) as T;
+    const { createAppStore } =
+      await load<typeof import('../../src/state/store')>('/src/state/store.ts');
+    const { newDocumentFromPixels } = await load<
+      typeof import('../../src/state/actions/documents')
+    >('/src/state/actions/documents.ts');
+    const { commitPixelCommand, historySettled, undo, redo } = await load<
+      typeof import('../../src/state/actions/history')
+    >('/src/state/actions/history.ts');
+    const store = createAppStore();
+    const width = 1024;
+    const height = 1024;
+    const before = new Uint8ClampedArray(width * height * 4);
+    for (let offset = 0; offset < before.length; offset++) before[offset] = (offset * 17) & 0xff;
+    const after = before.map((value) => 255 - value);
+    const id = newDocumentFromPixels(
+      { name: 'History fixture', width, height, pixels: before },
+      store,
+    );
+    const entry = store.getState().documents[id]!;
+    const layer = entry.doc.layers[0];
+    if (!layer || layer.kind !== 'pixel') throw new Error('Missing fixture layer');
+    const bufferId = layer.buffer;
+    const samePixels = (expected: Uint8ClampedArray) => {
+      const actual = store.getState().bufferStore.get(bufferId);
+      return (
+        actual?.length === expected.length &&
+        actual.every((value, offset) => value === expected[offset])
+      );
+    };
+    const commit = commitPixelCommand(
+      { label: 'Change pixels', bufferId, rect: { x: 0, y: 0, width, height }, before, after },
+      store,
+    );
+    const queuedUndo = undo(store);
+    const queuedRedo = redo(store);
+    await commit;
+    await historySettled();
+    const redone = samePixels(after) && entry.history.undoCount === 1;
+    const requestedUndo = undo(store);
+    await historySettled();
+    return {
+      queuedUndo,
+      queuedRedo,
+      redone,
+      requestedUndo,
+      restored: samePixels(before) && entry.history.redoCount === 1,
+    };
+  });
+  expect(workerAttempted, 'history worker was exercised before the fallback').toBe(true);
+  expect(result).toEqual({
+    queuedUndo: true,
+    queuedRedo: true,
+    redone: true,
+    requestedUndo: true,
+    restored: true,
+  });
+});
+
+test('large selection and transform jobs apply exact pixels through the worker paths', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await expect(page.getByRole('menubar')).toBeVisible();
+
+  const result = await page.evaluate(async () => {
+    const load = async <T>(path: string) => (await import(path)) as T;
+    const { createAppStore } =
+      await load<typeof import('../../src/state/store')>('/src/state/store.ts');
+    const { newDocumentFromPixels } = await load<
+      typeof import('../../src/state/actions/documents')
+    >('/src/state/actions/documents.ts');
+    const { applyRasterSelection, deselect } = await load<
+      typeof import('../../src/state/actions/selection')
+    >('/src/state/actions/selection.ts');
+    const { rasterizeEllipse } = await load<typeof import('../../src/core/selection/rasterize')>(
+      '/src/core/selection/rasterize.ts',
+    );
+    const { beginTransform, commitTransform, flipTransform } = await load<
+      typeof import('../../src/state/actions/transform')
+    >('/src/state/actions/transform.ts');
+    const store = createAppStore();
+    const width = 512;
+    const height = 384;
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    for (let i = 0; i < width * height; i++) {
+      const x = i % width;
+      pixels.set([x & 255, x >> 8, i % 127, 255], i * 4);
+    }
+    const id = newDocumentFromPixels({ name: 'Work in background', width, height, pixels }, store);
+    const rect = { x: 0, y: 0, width, height };
+    const alpha = await new Promise<Uint8Array>((resolve) => {
+      const unsubscribe = store.subscribe((state) => {
+        const selection = state.documents[id]?.doc.selection;
+        if (selection) {
+          unsubscribe();
+          resolve(selection.alpha);
+        }
+      });
+      applyRasterSelection({ kind: 'ellipse', rect, antiAlias: true }, 'new', 0, 'Ellipse', store);
+    });
+    const expected = rasterizeEllipse(width, height, rect, { antiAlias: true });
+    const selected = alpha.every((value, i) => value === expected[i]);
+    deselect(store);
+
+    const layer = store.getState().documents[id]?.doc.layers[0];
+    if (!layer || layer.kind !== 'pixel') throw new Error('Missing fixture layer');
+    const started = await beginTransform(store);
+    flipTransform('horizontal');
+    const committed = await commitTransform();
+    const transformed = store.getState().bufferStore.get(layer.buffer);
+    const flipped = transformed?.every((value, i) => {
+      const pixel = i >>> 2;
+      const row = Math.floor(pixel / width);
+      const x = pixel % width;
+      return value === pixels[(row * width + width - x - 1) * 4 + (i % 4)];
+    });
+    return { selected, started, committed, flipped };
+  });
+  expect(result).toEqual({ selected: true, started: true, committed: true, flipped: true });
+});

@@ -1,59 +1,96 @@
 import type { BufferId, Document } from '../core/document/types';
-import { serializeProject, type PixelData } from '../core/project/format';
-import { pngCodec } from './pngCodecAdapter';
+import { collectBuffers } from '../core/document/tree';
+import { copyWorkerBuffers, runWorkerTask, transferBuffers } from '../core/workerTask';
+import { ProjectFormatError, type LoadedProject } from '../core/project/format';
+import { NotYetSupportedError } from '../core/compositing/reference';
+import { ImageCodecError } from './imageCodec';
+import {
+  handleFileRequest,
+  type FileResult,
+  type FileWorkerRequest,
+  type FileWorkerResponse,
+  type FileWorkerError,
+  type OpenedPixels,
+  type ProjectInput,
+} from './fileCodecs';
+import type { ExportOptions } from './fileActions';
 
-export interface RecoverySerializeRequest {
-  doc: Document;
-  buffers: ReadonlyMap<BufferId, PixelData>;
-  app: string;
+function rethrow({ message, ...error }: FileWorkerError): never {
+  switch (error.kind) {
+    case 'project':
+      throw new ProjectFormatError(error.code, message);
+    case 'image':
+      throw new ImageCodecError(error.code, message);
+    case 'unsupported':
+      throw new NotYetSupportedError(error.code, error.layerId);
+    case 'other':
+      throw new Error(message);
+  }
 }
 
-export type RecoverySerializeResponse = { bytes: Uint8Array } | { error: string };
+async function runFileRequest<K extends keyof FileResult>(
+  request: Extract<FileWorkerRequest, { kind: K }>,
+): Promise<FileResult[K]> {
+  if (typeof Worker === 'undefined') return (await handleFileRequest(request)) as FileResult[K];
 
-// Live editor buffers remain attached. Copy at most 2 MiB per task before transferring ownership.
-const COPY_CHUNK_BYTES = 2 * 1024 * 1024;
-
-export async function serializeRecoveryProject(
-  doc: Document,
-  buffers: ReadonlyMap<BufferId, PixelData>,
-  app: string,
-): Promise<Uint8Array> {
-  // Node tests have no browser Worker. Actual worker failures propagate for the next autosave to retry.
-  if (typeof Worker === 'undefined') return serializeProject(doc, buffers, pngCodec, { app });
-
-  const copies = new Map<BufferId, PixelData>();
-  const transferable: ArrayBuffer[] = [];
-  for (const [id, pixels] of buffers) {
-    const copy = new Uint8Array(pixels.length);
-    for (let start = 0; start < pixels.length; start += COPY_CHUNK_BYTES) {
-      copy.set(pixels.subarray(start, start + COPY_CHUNK_BYTES), start);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  let transfer: Transferable[];
+  let owned: FileWorkerRequest;
+  if ('bytes' in request) {
+    owned = request;
+    transfer = transferBuffers([request.bytes]);
+  } else {
+    const referenced = new Map<BufferId, Uint8Array | Uint8ClampedArray>();
+    for (const id of collectBuffers(request.doc.layers)) {
+      const pixels = request.buffers.get(id);
+      if (pixels) referenced.set(id, pixels);
     }
-    copies.set(id, copy);
-    transferable.push(copy.buffer);
+    const buffers = await copyWorkerBuffers(referenced);
+    // None of the file formats persist a selection.
+    owned = { ...request, doc: { ...request.doc, selection: null }, buffers };
+    transfer = transferBuffers(buffers.values());
   }
-
   const worker = new Worker(new URL('./projectSerialization.worker.ts', import.meta.url), {
     type: 'module',
   });
-  try {
-    return await new Promise<Uint8Array>((resolve, reject) => {
-      worker.onmessage = ({ data }: MessageEvent<RecoverySerializeResponse>) => {
-        if ('error' in data) reject(new Error(data.error));
-        else resolve(data.bytes);
-      };
-      worker.onerror = () => reject(new Error('Recovery serialization worker failed'));
-      worker.onmessageerror = () =>
-        reject(new Error('Recovery serialization worker response could not be read'));
-      // Selections are not part of the project format; a large selection must not be cloned.
-      const request: RecoverySerializeRequest = {
-        doc: { ...doc, selection: null },
-        buffers: copies,
-        app,
-      };
-      worker.postMessage(request, transferable);
-    });
-  } finally {
-    worker.terminate();
-  }
+  const result = await runWorkerTask<FileWorkerRequest, FileWorkerResponse>(
+    worker,
+    owned,
+    transfer,
+  );
+  if ('error' in result) rethrow(result.error);
+  return result.value as FileResult[K];
+}
+
+export function serializeRecoveryProject(
+  doc: Document,
+  buffers: ProjectInput['buffers'],
+  app: string,
+): Promise<Uint8Array> {
+  return runFileRequest<'serialize'>({ kind: 'serialize', doc, buffers, app, thumbnail: false });
+}
+
+export function serializeSavedProject(
+  doc: Document,
+  buffers: ProjectInput['buffers'],
+  app: string,
+): Promise<Uint8Array> {
+  return runFileRequest<'serialize'>({ kind: 'serialize', doc, buffers, app, thumbnail: true });
+}
+
+/** The input is a disposable result of readFile; the worker takes ownership. */
+export function openProjectBytes(bytes: Uint8Array): Promise<LoadedProject> {
+  return runFileRequest<'open-project'>({ kind: 'open-project', bytes });
+}
+
+/** The input is a disposable result of readFile; the worker takes ownership. */
+export function openImageBytes(bytes: Uint8Array, mime?: string): Promise<OpenedPixels> {
+  return runFileRequest<'open-image'>({ kind: 'open-image', bytes, ...(mime ? { mime } : {}) });
+}
+
+export function exportDocumentBytes(
+  doc: Document,
+  buffers: ProjectInput['buffers'],
+  options: ExportOptions,
+): Promise<Uint8Array> {
+  return runFileRequest<'export'>({ kind: 'export', doc, buffers, options });
 }

@@ -16,10 +16,9 @@
 // While drawing, the path's outline is shown as marching ants by the selection overlay pass.
 
 import { docToScreen, type Point } from '../core/geometry/viewport';
-import { rasterizePolygon } from '../core/selection/rasterize';
-import { selectionFromAlpha, type SelectionMode } from '../core/selection/selection';
+import type { SelectionMode } from '../core/selection/selection';
 import { setSelectionPreview } from '../render/passes/selection.pass';
-import { activeSelection, applySelectionShape, deselect } from '../state/actions/selection';
+import { activeSelection, applyRasterSelection } from '../state/actions/selection';
 import { marqueeMode, marqueeOptionsSchema } from './marquee';
 import type { Tool, ToolContext, ToolOption, ToolPointer } from './types';
 
@@ -77,14 +76,8 @@ export function commitLassoPath(
   label: string,
 ): boolean {
   const store = ctx.actions.store;
-  const { width, height } = ctx.doc;
-  const alpha = rasterizePolygon(width, height, points, {
-    antiAlias: ctx.options.antiAlias !== false,
-    fillRule: 'nonzero',
-  });
-  if (!alpha.some((v) => v !== 0)) return mode === 'new' ? deselect(store) : false;
-  return applySelectionShape(
-    selectionFromAlpha(width, height, alpha),
+  return applyRasterSelection(
+    { kind: 'polygon', points, antiAlias: ctx.options.antiAlias !== false },
     mode,
     Number(ctx.options.feather) || 0,
     label,

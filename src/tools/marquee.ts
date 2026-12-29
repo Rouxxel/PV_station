@@ -19,16 +19,11 @@
 //   nothing. Escape cancels a drag (through `onKey`, once the canvas view routes tool keys).
 
 import type { Rect } from '../core/document/types';
-import { rasterizeEllipse, rasterizeRect } from '../core/selection/rasterize';
-import {
-  MAX_FEATHER_RADIUS,
-  selectionFromAlpha,
-  type SelectionMode,
-} from '../core/selection/selection';
+import { MAX_FEATHER_RADIUS, type SelectionMode } from '../core/selection/selection';
 import { setSelectionPreview } from '../render/passes/selection.pass';
 import {
   activeSelection,
-  applySelectionShape,
+  applyRasterSelection,
   canModifySelection,
   deselect,
   isQuickMaskState,
@@ -316,13 +311,8 @@ export function createMarqueeTool(shape: MarqueeShape): Tool {
         if (mode === 'new') deselect(store);
         return;
       }
-      const { width, height } = ctx.doc;
-      const alpha =
-        shape === 'rect'
-          ? rasterizeRect(width, height, rect, { antiAlias: false })
-          : rasterizeEllipse(width, height, rect, { antiAlias: ctx.options.antiAlias !== false });
-      applySelectionShape(
-        selectionFromAlpha(width, height, alpha),
+      applyRasterSelection(
+        { kind: shape, rect, antiAlias: shape === 'ellipse' && ctx.options.antiAlias !== false },
         mode,
         Number(ctx.options.feather) || 0,
         MARQUEE_LABELS[shape],

@@ -25,20 +25,28 @@ import {
   combine,
   createFullSelection,
   feather,
-  invert,
   isEmpty,
   MAX_FEATHER_RADIUS,
   selectionFromAlpha,
   type SelectionMode,
 } from '../../core/selection/selection';
+import { MAX_BORDER_WIDTH, MAX_MODIFY_RADIUS } from '../../core/selection/morphology';
 import {
-  border,
-  contract,
-  expand,
-  MAX_BORDER_WIDTH,
-  MAX_MODIFY_RADIUS,
-  smooth,
-} from '../../core/selection/morphology';
+  calculateSelection,
+  type ModifyKind,
+  type SelectionOperation,
+  type SelectionRequest,
+  type SelectionResponse,
+  type SelectionResult,
+  type SelectionShape,
+} from '../../core/selection/selectionRequest';
+import { collectBuffers } from '../../core/document/tree';
+import {
+  copyForWorker,
+  copyWorkerBuffers,
+  runWorkerTask,
+  transferBuffers,
+} from '../../core/workerTask';
 import type { BufferId, Document, Rect, Selection } from '../../core/document/types';
 import type { Command, HistoryStack } from '../../core/history/history';
 import { getAppStore, type AppState, type AppStore, type DocumentEntry } from '../store';
@@ -48,6 +56,7 @@ const reselectMemory = new WeakMap<HistoryStack, Selection>();
 
 /** Quick Mask buffer per document (history stack): present = Quick Mask on. Never mutated. */
 const quickMasks = new WeakMap<HistoryStack, Uint8Array>();
+const quickMaskSelections = new WeakMap<Uint8Array, Selection>();
 
 function quickMaskOf(entry: DocumentEntry | undefined): Uint8Array | null {
   if (!entry) return null;
@@ -85,7 +94,11 @@ function currentSelection(entry: DocumentEntry | undefined): Selection | null {
   if (!entry) return null;
   const quickMask = quickMaskOf(entry);
   if (!quickMask) return activeSelection(entry.doc);
-  const selection = selectionFromAlpha(entry.doc.width, entry.doc.height, quickMask);
+  let selection = quickMaskSelections.get(quickMask);
+  if (!selection) {
+    selection = selectionFromAlpha(entry.doc.width, entry.doc.height, quickMask);
+    quickMaskSelections.set(quickMask, selection);
+  }
   return isEmpty(selection) ? null : selection;
 }
 
@@ -218,22 +231,12 @@ export function reselect(store: AppStore = getAppStore()): boolean {
 
 /** Inverse (Ctrl+Shift+I): selects what was not selected. */
 export function invertSelection(store: AppStore = getAppStore()): boolean {
-  const active = activeEntry(store);
-  if (!active) return false;
-  const quickMask = quickMaskOf(active[1]);
-  if (quickMask) {
-    const inverted = new Uint8Array(quickMask.length);
-    for (let i = 0; i < quickMask.length; i++) inverted[i] = 255 - quickMask[i]!;
-    return commitQuickMaskBuffer('Inverse', inverted, store);
-  }
-  const current = activeSelection(active[1].doc);
-  if (!current) return false;
-  return setSelection(invert(current), 'Inverse', store);
+  return runSelectionOperation({ kind: 'inverse' }, 'Inverse', store);
 }
 
 // ------------------------------------------------------------------ Select > Modify
 
-export type ModifyKind = 'expand' | 'contract' | 'smooth' | 'feather' | 'border';
+export type { ModifyKind } from '../../core/selection/selectionRequest';
 
 export interface ModifySpec {
   /** Menu label (without the ellipsis) and dialog title. */
@@ -285,27 +288,6 @@ export const MODIFY_SPECS: Readonly<Record<ModifyKind, ModifySpec>> = {
   },
 };
 
-/** `selection` modified by `kind` with `amount` px (already validated), as a new selection. */
-export function modifiedSelection(
-  selection: Selection,
-  kind: ModifyKind,
-  amount: number,
-): Selection {
-  const { width, height, alpha } = selection;
-  switch (kind) {
-    case 'expand':
-      return selectionFromAlpha(width, height, expand(alpha, width, height, amount));
-    case 'contract':
-      return selectionFromAlpha(width, height, contract(alpha, width, height, amount));
-    case 'smooth':
-      return selectionFromAlpha(width, height, smooth(alpha, width, height, amount));
-    case 'border':
-      return selectionFromAlpha(width, height, border(alpha, width, height, amount));
-    case 'feather':
-      return feather(selection, amount);
-  }
-}
-
 /**
  * Select > Modify: applies `kind` with `amount` px (clamped to the PRD range, rounded to the
  * accepted decimals) to the active selection as one undoable step (`Expand Selection`, …).
@@ -320,13 +302,159 @@ export function modifySelection(
   if (!spec || !Number.isFinite(amount)) return false;
   const active = activeEntry(store);
   if (!active) return false;
-  const current = currentSelection(active[1]);
-  if (!current) return false;
   const scale = 10 ** spec.decimals;
   const value = Math.min(spec.max, Math.max(spec.min, Math.round(amount * scale) / scale));
-  const next = modifiedSelection(current, kind, value);
-  if (sameAlpha(current.alpha, next.alpha)) return false;
-  return setSelection(next, spec.historyLabel, store);
+  return runSelectionOperation(
+    { kind: 'modify', modifier: kind, amount: value },
+    spec.historyLabel,
+    store,
+  );
+}
+
+export function applyRasterSelection(
+  shape: SelectionShape,
+  mode: SelectionMode,
+  featherRadius: number,
+  label: string,
+  store: AppStore = getAppStore(),
+): boolean {
+  return runSelectionOperation({ kind: 'shape', shape, mode, featherRadius }, label, store);
+}
+
+function commitSelectionResult(result: SelectionResult, label: string, store: AppStore): boolean {
+  switch (result.kind) {
+    case 'selection':
+      if (quickMaskOf(activeEntry(store)?.[1])) {
+        quickMaskSelections.set(result.selection.alpha, result.selection);
+      }
+      return setSelection(result.selection, label, store);
+    case 'deselect':
+      return deselect(store);
+    case 'unchanged':
+      return false;
+  }
+}
+
+interface QueuedSelection {
+  operation: SelectionOperation;
+  label: string;
+}
+
+interface PendingSelections {
+  jobs: QueuedSelection[];
+  controller: AbortController;
+}
+
+const pendingSelections = new WeakMap<AppStore, PendingSelections>();
+
+function runSelectionOperation(
+  operation: SelectionOperation,
+  label: string,
+  store: AppStore,
+): boolean {
+  const active = activeEntry(store);
+  if (!active) return false;
+  const { doc } = active[1];
+  // Small simple commands retain immediate feedback. Polygon cost also depends on point count.
+  const complexPolygon =
+    operation.kind === 'shape' &&
+    operation.shape.kind === 'polygon' &&
+    operation.shape.points.length > 64;
+  if (typeof Worker === 'undefined' || (doc.width * doc.height <= 65_536 && !complexPolygon)) {
+    return commitSelectionResult(
+      calculateSelection(selectionRequest(operation, active[1], store)),
+      label,
+      store,
+    );
+  }
+
+  const existing = pendingSelections.get(store);
+  if (existing && !existing.controller.signal.aborted) {
+    existing.jobs.push({ operation, label });
+    return true;
+  }
+  const pending = { jobs: [{ operation, label }], controller: new AbortController() };
+  pendingSelections.set(store, pending);
+  void processSelections(pending, store).finally(() => {
+    if (pendingSelections.get(store) === pending) pendingSelections.delete(store);
+  });
+  return true;
+}
+
+function selectionRequest(
+  operation: SelectionOperation,
+  entry: DocumentEntry,
+  store: AppStore,
+): SelectionRequest {
+  const { doc } = entry;
+  const quickMask = quickMaskOf(entry);
+  const buffers = new Map<BufferId, Uint8Array | Uint8ClampedArray>();
+  if (operation.kind === 'shape' && operation.shape.kind === 'wand') {
+    const source = store.getState().bufferStore;
+    for (const bufferId of collectBuffers(doc.layers)) {
+      const pixels = source.get(bufferId);
+      if (pixels) buffers.set(bufferId, pixels);
+    }
+  }
+  return { operation, doc, quickMask, buffers };
+}
+
+async function processSelections(pending: PendingSelections, store: AppStore): Promise<void> {
+  const { controller, jobs } = pending;
+  while (jobs.length > 0 && !controller.signal.aborted) {
+    const { operation, label } = jobs.shift()!;
+    const active = activeEntry(store);
+    if (!active) return;
+    const request = selectionRequest(operation, active[1], store);
+    const { doc, quickMask, buffers } = request;
+    const unsubscribe = store.subscribe((state) => {
+      if (
+        state.activeDocumentId !== doc.id ||
+        state.documents[doc.id]?.doc !== doc ||
+        quickMaskOf(state.documents[doc.id]) !== quickMask ||
+        [...buffers].some(([bufferId, pixels]) => state.bufferStore.get(bufferId) !== pixels)
+      )
+        controller.abort();
+    });
+    let result: SelectionResult;
+    try {
+      result = await runSelectionWorker(request, controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) console.warn(label + ' background operation failed', error);
+      return;
+    } finally {
+      unsubscribe();
+    }
+    if (!controller.signal.aborted) commitSelectionResult(result, label, store);
+  }
+}
+
+async function runSelectionWorker(
+  request: SelectionRequest,
+  signal: AbortSignal,
+): Promise<SelectionResult> {
+  const { doc } = request;
+  const quickMask = request.quickMask ? await copyForWorker(request.quickMask, signal) : null;
+  const selection =
+    !quickMask && doc.selection
+      ? { ...doc.selection, alpha: await copyForWorker(doc.selection.alpha, signal) }
+      : null;
+  const buffers = await copyWorkerBuffers(request.buffers, signal);
+  signal.throwIfAborted();
+  const owned = [...buffers.values()];
+  if (quickMask) owned.push(quickMask);
+  if (selection) owned.push(selection.alpha);
+  const worker = new Worker(new URL('../../core/selection/selection.worker.ts', import.meta.url), {
+    type: 'module',
+  });
+  const response = await runWorkerTask<SelectionRequest, SelectionResponse>(
+    worker,
+    { ...request, doc: { ...doc, selection }, quickMask, buffers },
+    transferBuffers(owned),
+    signal,
+  );
+  if ('error' in response) throw new Error(response.error);
+  return response.result;
 }
 
 function sameAlpha(a: Uint8Array, b: Uint8Array): boolean {

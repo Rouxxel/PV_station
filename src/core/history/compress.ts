@@ -2,7 +2,8 @@
 // Node-testable; the Web Worker in `state/historyWorker.ts` runs the same functions off the main
 // thread.
 
-import { deflateSync, inflateSync } from 'fflate';
+import { Deflate, deflateSync, inflateSync } from 'fflate';
+import { copyForWorker } from '../workerTask';
 import type { BufferId } from '../document/types';
 
 /** Integer pixel rectangle inside a buffer. */
@@ -158,4 +159,108 @@ export function restoreSnapshot<T extends PixelArray>(
   const { rect, channels } = snapshot;
   const pixels = decompressSnapshot(snapshot.data, rectByteLength(rect, channels));
   return applyRect(buffer, { width, channels }, rect, pixels);
+}
+
+export type HistoryWorkerRequest =
+  | { id: number; op: 'compress'; data: Uint8Array }
+  | { id: number; op: 'decompress'; data: Uint8Array; expectedLength: number }
+  | { id: number; op: 'restore'; buffer: PixelArray; width: number; snapshot: PixelSnapshot };
+
+export type HistoryWorkerResponse =
+  { id: number; ok: true; data: PixelArray } | { id: number; ok: false; error: string };
+
+export function handleHistoryWorkerRequest(
+  request: Exclude<HistoryWorkerRequest, { op: 'restore' }>,
+): { id: number; ok: true; data: Uint8Array } | { id: number; ok: false; error: string };
+export function handleHistoryWorkerRequest(request: HistoryWorkerRequest): HistoryWorkerResponse;
+export function handleHistoryWorkerRequest(request: HistoryWorkerRequest): HistoryWorkerResponse {
+  try {
+    let data: PixelArray;
+    switch (request.op) {
+      case 'compress':
+        data = compressSnapshot(request.data);
+        break;
+      case 'decompress':
+        data = decompressSnapshot(request.data, request.expectedLength);
+        break;
+      case 'restore':
+        data = restoreSnapshot(request.buffer, request.width, request.snapshot);
+        break;
+    }
+    return { id: request.id, ok: true, data };
+  } catch (error) {
+    return { id: request.id, ok: false, error: String(error) };
+  }
+}
+
+const bytesPerTask = 2 * 1024 * 1024;
+const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+export function checkSnapshotRect(buffer: PixelArray, layout: BufferLayout, rect: PixelRect): void {
+  validateRect(rect, layout.width, bufferHeight(buffer, layout));
+}
+
+export async function extractRectInTasks(
+  buffer: PixelArray,
+  layout: BufferLayout,
+  rect: PixelRect,
+): Promise<Uint8Array> {
+  checkSnapshotRect(buffer, layout, rect);
+  const length = rectByteLength(rect, layout.channels);
+  if (length <= bytesPerTask) return extractRect(buffer, layout, rect);
+  const pixels = new Uint8Array(length);
+  const rowBytes = rect.width * layout.channels;
+  const rows = Math.max(1, Math.floor(bytesPerTask / rowBytes));
+  for (let row = 0; row < rect.height; row += rows) {
+    const part = { ...rect, y: rect.y + row, height: Math.min(rows, rect.height - row) };
+    pixels.set(extractRect(buffer, layout, part), row * rowBytes);
+    await nextTask();
+  }
+  return pixels;
+}
+
+export async function applyRectInTasks(
+  buffer: PixelArray,
+  layout: BufferLayout,
+  rect: PixelRect,
+  pixels: Uint8Array,
+): Promise<PixelArray> {
+  checkSnapshotRect(buffer, layout, rect);
+  if (pixels.length !== rectByteLength(rect, layout.channels)) {
+    throw new RangeError('History snapshot has the wrong length');
+  }
+  const target = asBytes(await copyForWorker(buffer));
+  const rowBytes = layout.width * layout.channels;
+  const rectRowBytes = rect.width * layout.channels;
+  const rows = Math.max(1, Math.floor(bytesPerTask / Math.max(1, rectRowBytes)));
+  for (let base = 0; base < rect.height; base += rows) {
+    for (let row = base; row < Math.min(base + rows, rect.height); row++) {
+      const start = (rect.y + row) * rowBytes + rect.x * layout.channels;
+      target.set(pixels.subarray(row * rectRowBytes, (row + 1) * rectRowBytes), start);
+    }
+    if (pixels.length > bytesPerTask) await nextTask();
+  }
+  return buffer instanceof Uint8ClampedArray
+    ? new Uint8ClampedArray(target.buffer, target.byteOffset, target.byteLength)
+    : target;
+}
+
+/** A worker crash must not move a full deflate back to the editor thread. */
+export async function compressSnapshotInTasks(raw: Uint8Array): Promise<Uint8Array> {
+  const blockSize = 128 * 1024;
+  if (raw.length <= blockSize || typeof Worker === 'undefined') return compressSnapshot(raw);
+  const blocks: Uint8Array[] = [];
+  const deflater = new Deflate({ level: SNAPSHOT_DEFLATE_LEVEL }, (block) => blocks.push(block));
+  for (let start = 0; start < raw.length; start += blockSize) {
+    deflater.push(raw.subarray(start, start + blockSize), start + blockSize >= raw.length);
+    await nextTask();
+  }
+  const compressed = new Uint8Array(blocks.reduce((total, block) => total + block.length, 0));
+  let offset = 0;
+  for (const block of blocks) {
+    compressed.set(block, offset);
+    offset += block.length;
+    if (compressed.length > bytesPerTask) await nextTask();
+  }
+  return compressed;
 }

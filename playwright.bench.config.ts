@@ -32,10 +32,21 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium-headed-gpu',
+      testMatch: 'bench.spec.ts',
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 1440, height: 900 },
         deviceScaleFactor: 1,
+      },
+    },
+    {
+      name: 'chromium-headless-autosave',
+      testMatch: 'idle-responsiveness.spec.ts',
+      use: {
+        ...devices['Desktop Chrome'],
+        // Use Chromium's unified headless mode so task instrumentation matches the full browser.
+        channel: 'chromium',
+        headless: true,
       },
     },
   ],

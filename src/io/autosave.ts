@@ -6,14 +6,13 @@
 
 import { collectBuffers } from '../core/document/tree';
 import type { BufferId, Document } from '../core/document/types';
-import { deserializeProject, type LoadedProject, type PixelData } from '../core/project/format';
+import { type LoadedProject, type PixelData } from '../core/project/format';
 import { markDirty, openLoadedDocument, setFilePath } from '../state/actions/documents';
 import { openDialog } from '../state/actions/ui';
 import { getAppStore, type AppState, type AppStore } from '../state/store';
 import { PROJECT_APP } from './fileActions';
 import { appDataDir, listDir, NativeError, readFile, removeFile, writeFileAtomic } from './native';
-import { pngCodec } from './pngCodecAdapter';
-import { serializeRecoveryProject } from './projectSerialization';
+import { openProjectBytes, serializeRecoveryProject } from './projectSerialization';
 
 export const AUTOSAVE_INTERVAL_MS = 120_000;
 export const RECOVERY_FOLDER = 'recovery';
@@ -315,7 +314,7 @@ export async function findRecoveryItems(): Promise<RecoveryItem[]> {
     for (const entry of present) {
       try {
         const bytes = await readFile(await copyPath(entry.docId));
-        items.push({ entry, damaged: false, project: await deserializeProject(bytes, pngCodec) });
+        items.push({ entry, damaged: false, project: await openProjectBytes(bytes) });
       } catch {
         items.push({ entry, damaged: true });
       }
