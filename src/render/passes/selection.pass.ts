@@ -16,11 +16,12 @@
 //   when either happens so the view schedules a frame.
 
 import type { Rect, Selection } from '../../core/document/types';
+import { selectionOutline } from '../../core/selection/outline';
+import { copyForWorker, runWorkerTask, transferBuffers } from '../../core/workerTask';
 import { createProgram, type Program } from '../gl/program';
 import type { OverlayPass, OverlayPassContext } from '../renderer';
 
-/** Coverage at or above this byte counts as inside for the outline. */
-export const OUTLINE_THRESHOLD = 128;
+export { OUTLINE_THRESHOLD, selectionOutline } from '../../core/selection/outline';
 /** Time between dash steps (ms). */
 export const ANTS_STEP_MS = 200;
 /** Steps per full dash cycle (one black + one white dash). */
@@ -47,47 +48,6 @@ export interface PathSelectionPreview {
 }
 
 export type SelectionPreview = ShapeSelectionPreview | PathSelectionPreview;
-
-/**
- * The selection outline as line segments `[x0, y0, x1, y1, …]` in document pixels: the edges
- * between pixels inside (coverage ≥ 128) and outside, horizontal and vertical runs merged.
- */
-export function selectionOutline(selection: Selection): Float32Array {
-  const { width, height, alpha, bounds } = selection;
-  const out: number[] = [];
-  if (bounds.width <= 0 || bounds.height <= 0) return new Float32Array(0);
-  const inside = (x: number, y: number) =>
-    x >= 0 && y >= 0 && x < width && y < height && alpha[y * width + x]! >= OUTLINE_THRESHOLD;
-  const x0 = bounds.x;
-  const x1 = bounds.x + bounds.width;
-  const y0 = bounds.y;
-  const y1 = bounds.y + bounds.height;
-  // Horizontal edges at y = ey, between rows ey - 1 and ey.
-  for (let ey = y0; ey <= y1; ey++) {
-    let start = -1;
-    for (let x = x0; x <= x1; x++) {
-      const edge = x < x1 && inside(x, ey - 1) !== inside(x, ey);
-      if (edge && start < 0) start = x;
-      else if (!edge && start >= 0) {
-        out.push(start, ey, x, ey);
-        start = -1;
-      }
-    }
-  }
-  // Vertical edges at x = ex, between columns ex - 1 and ex.
-  for (let ex = x0; ex <= x1; ex++) {
-    let start = -1;
-    for (let y = y0; y <= y1; y++) {
-      const edge = y < y1 && inside(ex - 1, y) !== inside(ex, y);
-      if (edge && start < 0) start = y;
-      else if (!edge && start >= 0) {
-        out.push(ex, start, ex, y);
-        start = -1;
-      }
-    }
-  }
-  return new Float32Array(out);
-}
 
 /** Segments of the preview outline in document pixels; `zoom` picks the ellipse resolution. */
 export function previewOutline(preview: SelectionPreview, zoom: number): Float32Array {
@@ -126,21 +86,57 @@ export function previewOutline(preview: SelectionPreview, zoom: number): Float32
 }
 
 const outlines = new WeakMap<Selection, Float32Array>();
+let pendingOutline: { selection: Selection; job: AbortController } | undefined;
 
-function outlineOf(selection: Selection): Float32Array {
-  let outline = outlines.get(selection);
-  if (!outline) {
-    outline = selectionOutline(selection);
+function outlineOf(selection: Selection): Float32Array | undefined {
+  const cached = outlines.get(selection);
+  if (cached) return cached;
+  if (typeof Worker === 'undefined' || selection.bounds.width * selection.bounds.height <= 65_536) {
+    const outline = selectionOutline(selection);
     outlines.set(selection, outline);
+    return outline;
   }
-  return outline;
+  if (pendingOutline?.selection === selection && !pendingOutline.job.signal.aborted) return;
+  pendingOutline?.job.abort();
+  const job = new AbortController();
+  pendingOutline = { selection, job };
+  void buildOutline(selection, job.signal)
+    .then((outline) => {
+      if (job.signal.aborted) return;
+      outlines.set(selection, outline);
+      overlayVersion++;
+      notify();
+    })
+    .catch((error: unknown) => {
+      if (!job.signal.aborted) {
+        outlines.set(selection, new Float32Array(0));
+        console.warn('Selection outline worker failed', error);
+      }
+    })
+    .finally(() => {
+      if (pendingOutline?.job === job) pendingOutline = undefined;
+    });
+}
+
+async function buildOutline(selection: Selection, signal: AbortSignal): Promise<Float32Array> {
+  const alpha = await copyForWorker(selection.alpha, signal);
+  signal.throwIfAborted();
+  const worker = new Worker(new URL('../../core/selection/outline.worker.ts', import.meta.url), {
+    type: 'module',
+  });
+  return runWorkerTask<Selection, Float32Array>(
+    worker,
+    { ...selection, alpha },
+    transferBuffers([alpha]),
+    signal,
+  );
 }
 
 // ------------------------------------------------------------------ module state
 
 let preview: SelectionPreview | null = null;
-let previewVersion = 0;
-let drawnPreviewVersion = -1;
+let overlayVersion = 0;
+let drawnOverlayVersion = -1;
 let animating = false;
 let drawnStep = -1;
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -154,7 +150,7 @@ function notify(): void {
 export function setSelectionPreview(next: SelectionPreview | null): void {
   if (next === null && preview === null) return;
   preview = next;
-  previewVersion++;
+  overlayVersion++;
   notify();
 }
 
@@ -277,7 +273,9 @@ function draw(ctx: OverlayPassContext): void {
     selection.height === document.height &&
     !(preview?.replaces ?? false);
   const showPreview = !!document && preview !== null;
-  drawnPreviewVersion = previewVersion;
+  if (pendingOutline && pendingOutline.selection !== selection) pendingOutline.job.abort();
+  const outline = showSelection ? outlineOf(selection) : undefined;
+  drawnOverlayVersion = overlayVersion;
   const motion = !reducedMotion();
   const step = motion ? currentStep() : 0;
   drawnStep = step;
@@ -297,9 +295,8 @@ function draw(ctx: OverlayPassContext): void {
   gl.uniform1f(res.program.uniform('u_dash'), dash);
   gl.uniform1f(res.program.uniform('u_phase'), (step * 2 * dash) / STEPS_PER_CYCLE);
 
-  if (showSelection && selection) {
+  if (selection && outline) {
     if (res.uploaded !== selection) {
-      const outline = outlineOf(selection);
       gl.bindBuffer(gl.ARRAY_BUFFER, res.selectionBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, outline, gl.STATIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
@@ -324,14 +321,18 @@ export const pass: OverlayPass = {
   order: 100,
   draw,
   isDirty() {
-    if (drawnPreviewVersion !== previewVersion) return true;
+    if (drawnOverlayVersion !== overlayVersion) return true;
     return animating && !reducedMotion() && currentStep() !== drawnStep;
   },
   subscribe(listener) {
     listeners.add(listener);
     return () => {
       listeners.delete(listener);
-      if (listeners.size === 0) stopTick();
+      if (listeners.size === 0) {
+        stopTick();
+        pendingOutline?.job.abort();
+        pendingOutline = undefined;
+      }
     };
   },
 };

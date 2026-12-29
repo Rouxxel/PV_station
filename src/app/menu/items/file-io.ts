@@ -169,7 +169,7 @@ export async function placeFile(): Promise<void> {
   if (!placement) return;
   const previous = store.getState().activeToolId;
   const back = previous === TRANSFORM_TOOL_ID ? 'move' : previous;
-  const started = beginTransform(store, {
+  const started = await beginTransform(store, {
     commitIdentity: true,
     beforeCommit: () => commitPlacement(placement, store),
     onEnd: (reason) => {
@@ -179,7 +179,9 @@ export async function placeFile(): Promise<void> {
   });
   if (!started) {
     // A fully transparent image has nothing the transform session can lift; the layer still places.
-    commitPlacement(placement, store);
+    if (store.getState().documents[placement.documentId]?.doc === placement.after) {
+      commitPlacement(placement, store);
+    }
     return;
   }
   activateTool(TRANSFORM_TOOL_ID, store);

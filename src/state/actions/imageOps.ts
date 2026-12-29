@@ -8,23 +8,29 @@
 // arrays. The Layers-panel selection (active/selected layers) is UI state and is left as it is on
 // undo and redo (image ops never add or remove layers).
 
-import {
-  canvasSize,
-  crop,
-  flipCanvas as flipCanvasOp,
-  imageSize,
-  revealAll as revealAllOp,
-  rotateCanvas as rotateCanvasOp,
-  trim,
-  type CanvasSizeOptions,
-  type CropOptions,
-  type FlipCanvasAxis,
-  type ImageOpResult,
-  type ImageSizeOptions,
-  type Pixels,
-  type RotateCanvasRotation,
-  type TrimOptions,
+import type {
+  CanvasSizeOptions,
+  CropOptions,
+  FlipCanvasAxis,
+  ImageOpResult,
+  ImageSizeOptions,
+  Pixels,
+  RotateCanvasRotation,
+  TrimOptions,
 } from '../../core/document/imageOps';
+import {
+  calculateImageOp,
+  type ImageOperation,
+  type ImageOpRequest,
+  type ImageOpResponse,
+} from '../../core/document/imageOpRequest';
+import { collectBuffers } from '../../core/document/tree';
+import {
+  copyForWorker,
+  copyWorkerBuffers,
+  runWorkerTask,
+  transferBuffers,
+} from '../../core/workerTask';
 import type { BufferId, Document, Rect } from '../../core/document/types';
 import type { Command } from '../../core/history/history';
 import { getAppStore, type AppState, type AppStore } from '../store';
@@ -104,24 +110,8 @@ export function cropDocument(
   rect: Rect,
   options: CropOptions,
   store: AppStore = getAppStore(),
-): boolean {
-  const doc = activeDoc(store);
-  if (!doc || !canCrop(store)) return false;
-  let result: ImageOpResult;
-  try {
-    result = crop(doc, store.getState().bufferStore, rect, options);
-  } catch (error) {
-    if (error instanceof RangeError) return false;
-    throw error;
-  }
-  const next = result.doc;
-  const unchanged =
-    next.width === doc.width &&
-    next.height === doc.height &&
-    result.buffers.size === 0 &&
-    JSON.stringify(next.layers) === JSON.stringify(doc.layers);
-  if (unchanged) return false;
-  return commitImageOp(CROP_LABEL, doc, result, store);
+): Promise<boolean> {
+  return runImageOp(CROP_LABEL, { kind: 'crop', rect, options }, store);
 }
 
 /** Menu state: image-wide operations need an open document outside Quick Mask. */
@@ -129,62 +119,98 @@ export function canChangeImageSize(state: AppState): boolean {
   return state.activeDocumentId !== null && !isQuickMaskState(state);
 }
 
-function sameGuides(before: Document, after: Document): boolean {
-  return (
-    before.guides.length === after.guides.length &&
-    before.guides.every((guide, index) => {
-      const other = after.guides[index];
-      return (
-        other !== undefined &&
-        guide.id === other.id &&
-        guide.axis === other.axis &&
-        guide.position === other.position
-      );
-    })
-  );
+interface PendingImageOps {
+  controller: AbortController;
+  tail: Promise<boolean>;
 }
 
-function sameSelection(before: Document, after: Document): boolean {
-  const a = before.selection;
-  const b = after.selection;
-  if (a === null || b === null) return a === b;
-  if (
-    a.width !== b.width ||
-    a.height !== b.height ||
-    a.bounds.x !== b.bounds.x ||
-    a.bounds.y !== b.bounds.y ||
-    a.bounds.width !== b.bounds.width ||
-    a.bounds.height !== b.bounds.height ||
-    a.alpha.length !== b.alpha.length
-  ) {
-    return false;
-  }
-  for (let i = 0; i < a.alpha.length; i++) if (a.alpha[i] !== b.alpha[i]) return false;
-  return true;
+const pendingImageOps = new WeakMap<AppStore, PendingImageOps>();
+
+function runImageOp(label: string, operation: ImageOperation, store: AppStore): Promise<boolean> {
+  const previous = pendingImageOps.get(store);
+  const pending = previous && !previous.controller.signal.aborted ? previous : undefined;
+  const controller = pending?.controller ?? new AbortController();
+  const run = () =>
+    controller.signal.aborted ? false : executeImageOp(label, operation, store, controller);
+  const task = pending ? pending.tail.then(run) : Promise.resolve(run());
+  const entry = { controller, tail: task };
+  pendingImageOps.set(store, entry);
+  return task.finally(() => {
+    if (pendingImageOps.get(store) === entry) pendingImageOps.delete(store);
+  });
 }
 
-/** Runs `op` on the active document; a RangeError (invalid input) records nothing. */
-function runImageOp(label: string, op: (doc: Document) => ImageOpResult, store: AppStore): boolean {
+/** Runs the CPU operation on coherent snapshot copies and drops a stale result. */
+async function executeImageOp(
+  label: string,
+  operation: ImageOperation,
+  store: AppStore,
+  job: AbortController,
+): Promise<boolean> {
+  const state = store.getState();
   const doc = activeDoc(store);
-  if (!doc || !canChangeImageSize(store.getState())) return false;
-  let result: ImageOpResult;
-  try {
-    result = op(doc);
-  } catch (error) {
-    if (error instanceof RangeError) return false;
-    throw error;
+  if (!doc || !canChangeImageSize(state)) return false;
+  const buffers = new Map<BufferId, Pixels>();
+  for (const id of collectBuffers(doc.layers)) {
+    const pixels = state.bufferStore.get(id);
+    if (pixels) buffers.set(id, pixels);
   }
-  const next = result.doc;
-  const unchanged =
-    next.width === doc.width &&
-    next.height === doc.height &&
-    next.ppi === doc.ppi &&
-    result.buffers.size === 0 &&
-    sameGuides(doc, next) &&
-    sameSelection(doc, next) &&
-    JSON.stringify(next.layers) === JSON.stringify(doc.layers);
-  if (unchanged) return false;
-  return commitImageOp(label, doc, result, store);
+
+  const inputBytes = [...buffers.values()].reduce((total, pixels) => total + pixels.byteLength, 0);
+  const inputPixels = doc.width * doc.height;
+  const size =
+    operation.kind === 'resize-image' || operation.kind === 'resize-canvas'
+      ? operation.options
+      : doc;
+  const outputPixels = size.width * size.height;
+  // Keep tiny operations and metadata-only changes immediate.
+  const metadataOnly = operation.kind === 'resize-image' && !operation.options.resample;
+  const bounded =
+    inputPixels <= 16_384 &&
+    outputPixels <= 16_384 &&
+    inputBytes * Math.max(1, outputPixels / inputPixels) <= 256 * 1024;
+  if (typeof Worker === 'undefined' || bounded || metadataOnly) {
+    const result = calculateImageOp({ operation, doc, buffers });
+    return result !== null && commitImageOp(label, doc, result, store);
+  }
+  const stillCurrent = () =>
+    activeDoc(store) === doc &&
+    canChangeImageSize(store.getState()) &&
+    [...buffers].every(([id, pixels]) => store.getState().bufferStore.get(id) === pixels);
+  const unsubscribe = store.subscribe(() => {
+    if (!stillCurrent()) job.abort();
+  });
+  try {
+    const owned = await copyWorkerBuffers(buffers, job.signal);
+    const selection = doc.selection
+      ? { ...doc.selection, alpha: await copyForWorker(doc.selection.alpha, job.signal) }
+      : null;
+    job.signal.throwIfAborted();
+    const arrays = [...owned.values()];
+    if (selection) arrays.push(selection.alpha);
+    const request: ImageOpRequest = { operation, doc: { ...doc, selection }, buffers: owned };
+    const worker = new Worker(new URL('../../core/document/imageOps.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+    const response = await runWorkerTask<ImageOpRequest, ImageOpResponse>(
+      worker,
+      request,
+      transferBuffers(arrays),
+      job.signal,
+    );
+    if ('error' in response) throw new Error(response.error);
+    unsubscribe();
+    return (
+      !job.signal.aborted &&
+      response.result !== null &&
+      commitImageOp(label, doc, response.result, store)
+    );
+  } catch (error) {
+    if (!job.signal.aborted) console.warn(label + ' background operation failed', error);
+    return false;
+  } finally {
+    unsubscribe();
+  }
 }
 
 /**
@@ -193,68 +219,46 @@ function runImageOp(label: string, op: (doc: Document) => ImageOpResult, store: 
  * false, recording nothing, without a document, in Quick Mask, for invalid options or when
  * nothing would change.
  */
-export function resizeImage(options: ImageSizeOptions, store: AppStore = getAppStore()): boolean {
-  return runImageOp(
-    IMAGE_SIZE_LABEL,
-    (doc) => imageSize(doc, store.getState().bufferStore, options),
-    store,
-  );
+export function resizeImage(
+  options: ImageSizeOptions,
+  store: AppStore = getAppStore(),
+): Promise<boolean> {
+  return runImageOp(IMAGE_SIZE_LABEL, { kind: 'resize-image', options }, store);
 }
 
-/**
- * Image > Canvas Size as one `Canvas Size` step (see `canvasSize` for the anchor and extension
- * rules). Returns false, recording nothing, without a document, in Quick Mask, for an invalid
- * size or when the size does not change.
- */
-export function resizeCanvas(options: CanvasSizeOptions, store: AppStore = getAppStore()): boolean {
-  return runImageOp(
-    CANVAS_SIZE_LABEL,
-    (doc) => canvasSize(doc, store.getState().bufferStore, options),
-    store,
-  );
+/** Image > Canvas Size with the requested anchor and extension. */
+export function resizeCanvas(
+  options: CanvasSizeOptions,
+  store: AppStore = getAppStore(),
+): Promise<boolean> {
+  return runImageOp(CANVAS_SIZE_LABEL, { kind: 'resize-canvas', options }, store);
 }
 
-/**
- * Image > Rotate Canvas as one `Rotate Canvas` step: an exact quarter/half turn of every pixel
- * buffer, mask, selection, layer offset and guide. Returns false without a document or in Quick
- * Mask; invalid data from the core operation records nothing.
- */
+/** Image > Rotate Canvas as one undoable exact turn. */
 export function rotateCanvas(
   rotation: RotateCanvasRotation,
   store: AppStore = getAppStore(),
-): boolean {
-  return runImageOp(
-    ROTATE_CANVAS_LABEL,
-    (doc) => rotateCanvasOp(doc, store.getState().bufferStore, rotation),
-    store,
-  );
+): Promise<boolean> {
+  return runImageOp(ROTATE_CANVAS_LABEL, { kind: 'rotate', rotation }, store);
 }
 
-/** Image > Flip Canvas Horizontal / Vertical as one exact, undoable `Flip Canvas` step. */
-export function flipCanvas(axis: FlipCanvasAxis, store: AppStore = getAppStore()): boolean {
-  return runImageOp(
-    FLIP_CANVAS_LABEL,
-    (doc) => flipCanvasOp(doc, store.getState().bufferStore, axis),
-    store,
-  );
+/** Image > Flip Canvas as one undoable operation. */
+export function flipCanvas(
+  axis: FlipCanvasAxis,
+  store: AppStore = getAppStore(),
+): Promise<boolean> {
+  return runImageOp(FLIP_CANVAS_LABEL, { kind: 'flip', axis }, store);
 }
 
-/**
- * Image > Trim… as one `Trim` step. Nothing is recorded when the flattened composite has no
- * removable uniform border (or when the whole canvas is uniform).
- */
-export function trimDocument(options: TrimOptions, store: AppStore = getAppStore()): boolean {
-  return runImageOp(TRIM_LABEL, (doc) => trim(doc, store.getState().bufferStore, options), store);
+/** Image > Trim removes a uniform border from the flattened composite. */
+export function trimDocument(
+  options: TrimOptions,
+  store: AppStore = getAppStore(),
+): Promise<boolean> {
+  return runImageOp(TRIM_LABEL, { kind: 'trim', options }, store);
 }
 
-/**
- * Image > Reveal All as one `Reveal All` step. Nothing is recorded when every pixel layer already
- * lies inside the canvas.
- */
-export function revealAll(store: AppStore = getAppStore()): boolean {
-  return runImageOp(
-    REVEAL_ALL_LABEL,
-    (doc) => revealAllOp(doc, store.getState().bufferStore),
-    store,
-  );
+/** Image > Reveal All expands the canvas to show every pixel layer. */
+export function revealAll(store: AppStore = getAppStore()): Promise<boolean> {
+  return runImageOp(REVEAL_ALL_LABEL, { kind: 'reveal-all' }, store);
 }

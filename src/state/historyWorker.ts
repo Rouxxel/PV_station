@@ -1,62 +1,26 @@
-// History snapshot compression off the main thread.
-//
-// This module is both the Web Worker entry (loaded through Vite's
-// `new Worker(new URL('./historyWorker.ts', import.meta.url), { type: 'module' })`) and the
-// client API the app calls. When `Worker` is unavailable (Node tests) or the worker fails, the
-// client runs the same pure functions synchronously, so results are identical either way.
+// Pixel compression and large undo/redo preparation. Live editor arrays are never detached.
+import {
+  applyRectInTasks,
+  compressChunksInTasks,
+  extractRectChunks,
+  handleHistoryWorkerRequest,
+  type BufferLayout,
+  type HistoryWorkerRequest,
+  type HistoryWorkerResponse,
+  type PixelArray,
+  type PixelRect,
+  type PixelSnapshot,
+} from '../core/history/compress';
+import { copyForWorker, transferBuffers } from '../core/workerTask';
 
-import { compressSnapshot, decompressSnapshot } from '../core/history/compress';
-
-export type HistoryWorkerRequest =
-  | { id: number; op: 'compress'; data: Uint8Array }
-  | { id: number; op: 'decompress'; data: Uint8Array; expectedLength: number };
-
-export type HistoryWorkerResponse =
-  { id: number; ok: true; data: Uint8Array } | { id: number; ok: false; error: string };
-
-/** Runs one request. Pure; used by the worker and by the synchronous fallback. */
-export function handleHistoryWorkerRequest(request: HistoryWorkerRequest): HistoryWorkerResponse {
-  try {
-    const data =
-      request.op === 'compress'
-        ? compressSnapshot(request.data)
-        : decompressSnapshot(request.data, request.expectedLength);
-    return { id: request.id, ok: true, data };
-  } catch (error) {
-    return { id: request.id, ok: false, error: String(error) };
-  }
-}
-
-/** The parts of `DedicatedWorkerGlobalScope` this module uses (the project's lib is DOM). */
-interface WorkerScope {
-  onmessage: ((event: MessageEvent<HistoryWorkerRequest>) => void) | null;
-  postMessage(message: HistoryWorkerResponse, transfer: Transferable[]): void;
-}
-
-function isWorkerScope(): boolean {
-  const scope = globalThis as { WorkerGlobalScope?: abstract new () => unknown };
-  return (
-    typeof scope.WorkerGlobalScope === 'function' && globalThis instanceof scope.WorkerGlobalScope
-  );
-}
-
-if (isWorkerScope()) {
-  const scope = globalThis as unknown as WorkerScope;
-  scope.onmessage = (event) => {
-    const response = handleHistoryWorkerRequest(event.data);
-    scope.postMessage(response, response.ok ? [response.data.buffer as ArrayBuffer] : []);
-  };
-}
-
-// ---- Client ----
+export { handleHistoryWorkerRequest, type HistoryWorkerRequest, type HistoryWorkerResponse };
 
 interface Pending {
-  resolve(data: Uint8Array): void;
+  resolve(data: PixelArray): void;
   reject(error: Error): void;
 }
 
 let worker: Worker | null = null;
-/** True once creating or running the worker has failed; everything then runs synchronously. */
 let workerBroken = false;
 let nextId = 0;
 const pending = new Map<number, Pending>();
@@ -70,57 +34,175 @@ function failAll(reason: string): void {
 }
 
 function getWorker(): Worker | null {
-  if (worker || workerBroken) return worker;
-  if (typeof Worker === 'undefined') return null;
+  if (worker || workerBroken || typeof Worker === 'undefined') return worker;
   try {
-    worker = new Worker(new URL('./historyWorker.ts', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./history.worker.ts', import.meta.url), { type: 'module' });
   } catch {
     workerBroken = true;
     return null;
   }
-  worker.onmessage = (event: MessageEvent<HistoryWorkerResponse>) => {
-    const response = event.data;
-    const entry = pending.get(response.id);
+  worker.onmessage = ({ data }: MessageEvent<HistoryWorkerResponse>) => {
+    const entry = pending.get(data.id);
     if (!entry) return;
-    pending.delete(response.id);
-    if (response.ok) entry.resolve(response.data);
-    else entry.reject(new Error(response.error));
+    pending.delete(data.id);
+    if (data.ok) entry.resolve(data.data);
+    else entry.reject(new Error(data.error));
   };
   worker.onerror = () => failAll('History worker failed');
+  worker.onmessageerror = () => failAll('History worker reply was unreadable');
   return worker;
 }
 
-function runSync(request: HistoryWorkerRequest): Promise<Uint8Array> {
-  const response = handleHistoryWorkerRequest(request);
-  return response.ok ? Promise.resolve(response.data) : Promise.reject(new Error(response.error));
-}
-
-function run(request: HistoryWorkerRequest): Promise<Uint8Array> {
-  const target = getWorker();
-  if (!target) return runSync(request);
-  const { data } = request;
-  // Transfer a tight buffer only: a view into a larger buffer would hand the worker (and detach)
-  // bytes the caller still owns.
-  const owned = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
-  const message = owned ? request : { ...request, data: data.slice() };
-  return new Promise<Uint8Array>((resolve, reject) => {
+function run(
+  request: HistoryWorkerRequest,
+  target: Worker,
+  transfer: Transferable[],
+): Promise<PixelArray> {
+  return new Promise((resolve, reject) => {
     pending.set(request.id, { resolve, reject });
-    target.postMessage(message, [message.data.buffer as ArrayBuffer]);
+    try {
+      target.postMessage(request, transfer);
+    } catch (error) {
+      pending.delete(request.id);
+      reject(error);
+    }
   });
 }
 
-/**
- * Deflates `raw` (level 1) in the history worker. Takes ownership of `raw`: its buffer is
- * transferred to the worker, so pass a fresh array (e.g. from `extractRect`) and do not reuse it.
- * Rejects if the worker crashes; later calls then run synchronously on the main thread.
- */
-export function compressInWorker(raw: Uint8Array): Promise<Uint8Array> {
-  return run({ id: nextId++, op: 'compress', data: raw });
+/** Deflates `raw` in the worker, which takes ownership of its backing buffer. */
+export async function compressInWorker(raw: Uint8Array): Promise<Uint8Array> {
+  const target = getWorker();
+  if (!target) return compressChunksInTasks([raw]);
+  const owned =
+    raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
+      ? raw
+      : await copyForWorker(raw);
+  return (await run(
+    { id: nextId++, op: 'compress', data: owned },
+    target,
+    transferBuffers([owned]),
+  )) as Uint8Array;
 }
 
-/** Inflates a snapshot in the history worker. Takes ownership of `bytes` like `compressInWorker`. */
-export function decompressInWorker(bytes: Uint8Array, expectedLength: number): Promise<Uint8Array> {
-  return run({ id: nextId++, op: 'decompress', data: bytes, expectedLength });
+export async function compressHistoryRect(
+  buffer: PixelArray,
+  layout: BufferLayout,
+  rect: PixelRect,
+): Promise<Uint8Array> {
+  const chunks = await extractRectChunks(buffer, layout, rect);
+  const target = getWorker();
+  if (!target) return compressChunksInTasks(chunks);
+  try {
+    return (await run(
+      { id: nextId++, op: 'compress-chunks', chunks },
+      target,
+      transferBuffers(chunks),
+    )) as Uint8Array;
+  } catch {
+    const fallback = chunks.some((chunk) => chunk.buffer.byteLength === 0)
+      ? await extractRectChunks(buffer, layout, rect)
+      : chunks;
+    return compressChunksInTasks(fallback);
+  }
+}
+
+async function inflateInTasks(bytes: Uint8Array, expectedLength: number): Promise<Uint8Array> {
+  let inputOffset = 0;
+  const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (inputOffset === bytes.length) {
+        controller.close();
+        return;
+      }
+      const chunk = bytes.subarray(
+        inputOffset,
+        inputOffset + 128 * 1024,
+      ) as Uint8Array<ArrayBuffer>;
+      controller.enqueue(chunk);
+      inputOffset += chunk.byteLength;
+    },
+  }).pipeThrough(new DecompressionStream('deflate-raw'));
+  const reader = stream.getReader();
+  const pixels = new Uint8Array(expectedLength);
+  let offset = 0;
+  let sinceYield = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      pixels.set(chunk.value, offset);
+      offset += chunk.value.length;
+      sinceYield += chunk.value.length;
+      if (sinceYield >= 2 * 1024 * 1024) {
+        sinceYield = 0;
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+    if (offset !== expectedLength) throw new RangeError('History snapshot length changed');
+    return pixels;
+  } finally {
+    await reader.cancel();
+  }
+}
+
+/** Inflates an owned snapshot. The worker may detach its backing buffer. */
+export async function decompressInWorker(
+  bytes: Uint8Array,
+  expectedLength: number,
+): Promise<Uint8Array> {
+  const target = getWorker();
+  if (!target) return inflateInTasks(bytes, expectedLength);
+  const owned =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes
+      : await copyForWorker(bytes);
+  return (await run(
+    { id: nextId++, op: 'decompress', data: owned, expectedLength },
+    target,
+    transferBuffers([owned]),
+  )) as Uint8Array;
+}
+
+export async function restoreHistorySnapshot(
+  buffer: PixelArray,
+  width: number,
+  snapshot: PixelSnapshot,
+): Promise<PixelArray> {
+  const target = getWorker();
+  const { rect, channels, data } = snapshot;
+  const full =
+    rect.x === 0 &&
+    rect.y === 0 &&
+    rect.width === width &&
+    rect.height * width * channels === buffer.length;
+  const expectedLength = rect.width * rect.height * channels;
+  if (target) {
+    try {
+      const bytes = await copyForWorker(data);
+      if (full) {
+        const pixels = await decompressInWorker(bytes, expectedLength);
+        return buffer instanceof Uint8ClampedArray
+          ? new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength)
+          : pixels;
+      }
+      const copy = await copyForWorker(buffer);
+      return await run(
+        {
+          id: nextId++,
+          op: 'restore',
+          buffer: copy,
+          width,
+          snapshot: { ...snapshot, data: bytes },
+        },
+        target,
+        transferBuffers([copy, bytes]),
+      );
+    } catch {
+      // The retained snapshot and editor buffer stay attached across both attempts.
+    }
+  }
+  const pixels = await inflateInTasks(data, expectedLength);
+  return applyRectInTasks(buffer, { width, channels }, rect, pixels);
 }
 
 /** @internal Test hook: drops the worker and the failure flag. */

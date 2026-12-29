@@ -2,7 +2,8 @@
 // Node-testable; the Web Worker in `state/historyWorker.ts` runs the same functions off the main
 // thread.
 
-import { deflateSync, inflateSync } from 'fflate';
+import { Deflate, deflateSync, inflateSync } from 'fflate';
+import { copyForWorker } from '../workerTask';
 import type { BufferId } from '../document/types';
 
 /** Integer pixel rectangle inside a buffer. */
@@ -158,4 +159,140 @@ export function restoreSnapshot<T extends PixelArray>(
   const { rect, channels } = snapshot;
   const pixels = decompressSnapshot(snapshot.data, rectByteLength(rect, channels));
   return applyRect(buffer, { width, channels }, rect, pixels);
+}
+
+export type HistoryWorkerRequest =
+  | { id: number; op: 'compress'; data: Uint8Array }
+  | { id: number; op: 'compress-chunks'; chunks: Uint8Array[] }
+  | { id: number; op: 'decompress'; data: Uint8Array; expectedLength: number }
+  | { id: number; op: 'restore'; buffer: PixelArray; width: number; snapshot: PixelSnapshot };
+
+export type HistoryWorkerResponse =
+  { id: number; ok: true; data: PixelArray } | { id: number; ok: false; error: string };
+
+export function handleHistoryWorkerRequest(
+  request: Exclude<HistoryWorkerRequest, { op: 'restore' }>,
+): { id: number; ok: true; data: Uint8Array } | { id: number; ok: false; error: string };
+export function handleHistoryWorkerRequest(request: HistoryWorkerRequest): HistoryWorkerResponse;
+export function handleHistoryWorkerRequest(request: HistoryWorkerRequest): HistoryWorkerResponse {
+  try {
+    let data: PixelArray;
+    switch (request.op) {
+      case 'compress':
+        data = compressSnapshot(request.data);
+        break;
+      case 'compress-chunks':
+        data = compressSnapshot(joinChunks(request.chunks));
+        break;
+      case 'decompress':
+        data = decompressSnapshot(request.data, request.expectedLength);
+        break;
+      case 'restore':
+        data = restoreSnapshot(request.buffer, request.width, request.snapshot);
+        break;
+    }
+    return { id: request.id, ok: true, data };
+  } catch (error) {
+    return { id: request.id, ok: false, error: String(error) };
+  }
+}
+
+const bytesPerTask = 2 * 1024 * 1024;
+const captureBytesPerTask = 256 * 1024;
+const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+export function checkSnapshotRect(buffer: PixelArray, layout: BufferLayout, rect: PixelRect): void {
+  validateRect(rect, layout.width, bufferHeight(buffer, layout));
+}
+
+/**
+ * Copies large dirty rectangles into independently transferable row bands. Allocate each band
+ * after a task boundary so capturing the before and after sides does not allocate two 4K arrays
+ * in the task that installed the new pixels.
+ */
+export async function extractRectChunks(
+  buffer: PixelArray,
+  layout: BufferLayout,
+  rect: PixelRect,
+): Promise<Uint8Array[]> {
+  checkSnapshotRect(buffer, layout, rect);
+  if (rectByteLength(rect, layout.channels) <= captureBytesPerTask) {
+    return [extractRect(buffer, layout, rect)];
+  }
+  const chunks: Uint8Array[] = [];
+  const rows = Math.max(1, Math.floor(captureBytesPerTask / (rect.width * layout.channels)));
+  for (let row = 0; row < rect.height; row += rows) {
+    await nextTask();
+    chunks.push(
+      extractRect(buffer, layout, {
+        ...rect,
+        y: rect.y + row,
+        height: Math.min(rows, rect.height - row),
+      }),
+    );
+  }
+  return chunks;
+}
+
+export async function applyRectInTasks(
+  buffer: PixelArray,
+  layout: BufferLayout,
+  rect: PixelRect,
+  pixels: Uint8Array,
+): Promise<PixelArray> {
+  checkSnapshotRect(buffer, layout, rect);
+  if (pixels.length !== rectByteLength(rect, layout.channels)) {
+    throw new RangeError('History snapshot has the wrong length');
+  }
+  const target = asBytes(await copyForWorker(buffer));
+  const rowBytes = layout.width * layout.channels;
+  const rectRowBytes = rect.width * layout.channels;
+  const rows = Math.max(1, Math.floor(bytesPerTask / Math.max(1, rectRowBytes)));
+  for (let base = 0; base < rect.height; base += rows) {
+    for (let row = base; row < Math.min(base + rows, rect.height); row++) {
+      const start = (rect.y + row) * rowBytes + rect.x * layout.channels;
+      target.set(pixels.subarray(row * rectRowBytes, (row + 1) * rectRowBytes), start);
+    }
+    if (pixels.length > bytesPerTask) await nextTask();
+  }
+  return buffer instanceof Uint8ClampedArray
+    ? new Uint8ClampedArray(target.buffer, target.byteOffset, target.byteLength)
+    : target;
+}
+
+function joinChunks(chunks: readonly Uint8Array[]): Uint8Array {
+  if (chunks.length === 1) return chunks[0]!;
+  const result = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return result;
+}
+
+/** A worker crash must not move a full deflate or raw 4K allocation back to the editor. */
+export async function compressChunksInTasks(chunks: readonly Uint8Array[]): Promise<Uint8Array> {
+  const blockSize = 128 * 1024;
+  if (typeof Worker === 'undefined' || (chunks.length === 1 && chunks[0]!.length <= blockSize)) {
+    return compressSnapshot(joinChunks(chunks));
+  }
+
+  const blocks: Uint8Array[] = [];
+  const deflater = new Deflate({ level: SNAPSHOT_DEFLATE_LEVEL }, (block) => blocks.push(block));
+  for (const [index, chunk] of chunks.entries()) {
+    for (let start = 0; start < chunk.length; start += blockSize) {
+      const end = start + blockSize;
+      deflater.push(chunk.subarray(start, end), index === chunks.length - 1 && end >= chunk.length);
+      await nextTask();
+    }
+  }
+  const compressed = new Uint8Array(blocks.reduce((total, block) => total + block.length, 0));
+  let offset = 0;
+  for (const block of blocks) {
+    compressed.set(block, offset);
+    offset += block.length;
+    if (compressed.length > bytesPerTask) await nextTask();
+  }
+  return compressed;
 }

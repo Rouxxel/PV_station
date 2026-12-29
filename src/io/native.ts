@@ -1,3 +1,4 @@
+import { copyForWorker } from '../core/workerTask';
 // The only module that talks to Tauri: file bytes through the native commands in
 // src-tauri/src/commands/files.rs, file dialogs through the dialog plugin, and the app data
 // directory. Outside Tauri (browser dev server, tests) the same API is served by an in-memory
@@ -105,10 +106,10 @@ function checkPath(path: string): string {
   return virtualKey(path);
 }
 
-function virtualRead(path: string): Uint8Array {
+function virtualRead(path: string): Promise<Uint8Array> {
   const bytes = virtualFiles.get(checkPath(path));
   if (!bytes) throw new NativeError('not-found');
-  return bytes.slice();
+  return copyForWorker(bytes);
 }
 
 function virtualWrite(path: string, bytes: Uint8Array, allowTransfer: boolean): void {

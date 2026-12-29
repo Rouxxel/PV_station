@@ -22,12 +22,12 @@ import { activateTool } from '../../../tools/registry';
 import type { MenuEntry } from '../menuModel';
 
 /** Opens Free Transform on the active document; true when a session started. */
-export function startFreeTransform(store: AppStore = getAppStore()): boolean {
+export async function startFreeTransform(store: AppStore = getAppStore()): Promise<boolean> {
   if (isTransforming()) return false;
   if (isFloating()) void commitMove();
   const previous = store.getState().activeToolId;
   const back = previous === TRANSFORM_TOOL_ID ? 'move' : previous;
-  const started = beginTransform(store, {
+  const started = await beginTransform(store, {
     onEnd: () => {
       if (store.getState().activeToolId === TRANSFORM_TOOL_ID) activateTool(back, store);
     },
@@ -36,13 +36,16 @@ export function startFreeTransform(store: AppStore = getAppStore()): boolean {
   return started;
 }
 
-function flip(axis: 'horizontal' | 'vertical', store: AppStore = getAppStore()): void {
+async function flip(
+  axis: 'horizontal' | 'vertical',
+  store: AppStore = getAppStore(),
+): Promise<void> {
   if (isTransforming()) {
     flipTransform(axis);
     return;
   }
   if (isFloating()) void commitMove();
-  if (!beginTransform(store)) return;
+  if (!(await beginTransform(store))) return;
   flipTransform(axis);
   void commitTransform();
 }
@@ -59,7 +62,7 @@ export const items: readonly MenuEntry[] = [
     shortcut: { keys: 'Ctrl+T', context: 'global' },
     enabled: canTransform,
     run: () => {
-      startFreeTransform();
+      void startFreeTransform();
     },
   },
   {

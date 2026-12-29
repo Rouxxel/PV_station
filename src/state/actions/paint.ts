@@ -29,7 +29,8 @@ import {
   type StrokePoint,
 } from '../../core/brush/dabs';
 import { findLayer } from '../../core/document/ops';
-import type { BufferId, Document, Rect, Selection } from '../../core/document/types';
+import type { BufferId, Document, Rect } from '../../core/document/types';
+import { selectionClip } from '../../core/selection/selection';
 import type { StrokeRenderer } from '../../tools/types';
 import { getAppStore, type AppStore } from '../store';
 import { commitPixelCommand } from './history';
@@ -127,31 +128,7 @@ export function quickMaskTarget(doc: Pick<Document, 'width' | 'height'>): Resolv
   };
 }
 
-/**
- * The selection's coverage in a target's own pixels (`width × height` bytes, the target placed at
- * `offsetX/offsetY` in the document); pixels outside the document get 0. A document-sized target
- * at 0,0 shares the selection's array.
- */
-export function selectionClip(
-  selection: Selection,
-  target: Pick<ResolvedTarget, 'width' | 'height' | 'offsetX' | 'offsetY'>,
-): Uint8Array {
-  const { width, height, offsetX, offsetY } = target;
-  if (offsetX === 0 && offsetY === 0 && width === selection.width && height === selection.height) {
-    return selection.alpha;
-  }
-  const clip = new Uint8Array(width * height);
-  const x0 = Math.max(0, -offsetX);
-  const x1 = Math.min(width, selection.width - offsetX);
-  if (x1 <= x0) return clip;
-  for (let y = 0; y < height; y++) {
-    const docY = y + offsetY;
-    if (docY < 0 || docY >= selection.height) continue;
-    const from = docY * selection.width + offsetX;
-    clip.set(selection.alpha.subarray(from + x0, from + x1), y * width + x0);
-  }
-  return clip;
-}
+export { selectionClip } from '../../core/selection/selection';
 
 function isStrokeRenderer(renderer: Partial<StrokeRenderer>): renderer is StrokeRenderer {
   return (

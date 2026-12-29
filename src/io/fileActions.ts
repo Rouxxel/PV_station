@@ -8,26 +8,17 @@
 // are reduced to a fixed reason per typed error code and name only the file, never a full path
 // or an OS message.
 
-import { compositeDocument, NotYetSupportedError } from '../core/compositing/reference';
+import { NotYetSupportedError } from '../core/compositing/reference';
 import type { PixelBuffers } from '../core/compositing/reference';
-import { DEFAULT_PPI } from '../core/document/ops';
 import type { Document } from '../core/document/types';
 import {
-  deserializeProject,
-  MAX_THUMBNAIL_SIZE,
   ProjectFormatError,
-  serializeProject,
   type LoadedProject,
   type ProjectFormatErrorCode,
-  type RgbaImage,
 } from '../core/project/format';
 import {
-  decodeImage,
-  encodeJpeg,
-  encodePng,
   ImageCodecError,
   MAX_IMAGE_SIDE,
-  sniffImageMime,
   type ImageCodecErrorCode,
   type ImageMime,
 } from './imageCodec';
@@ -40,8 +31,22 @@ import {
   type FileFilter,
   type NativeErrorCode,
 } from './native';
-import { pngCodec } from './pngCodecAdapter';
-import { getJpegPpi, getPngPpi, MAX_JPEG_PPI, setJpegPpi, setPngPpi } from './ppiMetadata';
+import {
+  exportDocumentBytes,
+  openImageBytes,
+  openProjectBytes,
+  serializeSavedProject,
+} from './projectSerialization';
+
+export {
+  DEFAULT_JPEG_QUALITY,
+  MAX_JPEG_QUALITY,
+  MIN_JPEG_QUALITY,
+  downscaleRgba,
+  jpegQualityFactor,
+  projectThumbnail,
+  readImagePpi,
+} from './fileCodecs';
 
 export const OPEN_IMAGE_FILTERS: readonly FileFilter[] = [
   { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] },
@@ -68,10 +73,6 @@ export const OPEN_FILE_FILTERS: readonly FileFilter[] = [
 export const PROJECT_APP = 'PV Station 0.1.0';
 
 export type ExportFormat = 'png' | 'jpeg';
-
-export const MIN_JPEG_QUALITY = 1;
-export const MAX_JPEG_QUALITY = 100;
-export const DEFAULT_JPEG_QUALITY = 90;
 
 export interface ExportOptions {
   format: ExportFormat;
@@ -233,17 +234,6 @@ function mimeOf(fileName: string): ImageMime | undefined {
 }
 
 /** PPI stored in the file, or `DEFAULT_PPI` when absent, unreadable or not a positive number. */
-export function readImagePpi(bytes: Uint8Array): number {
-  let ppi: number | null = null;
-  try {
-    const format = sniffImageMime(bytes);
-    if (format === 'image/png') ppi = getPngPpi(bytes);
-    else if (format === 'image/jpeg') ppi = getJpegPpi(bytes);
-  } catch {
-    // Damaged metadata is not worth refusing an image that decoded: fall back to the default.
-  }
-  return ppi !== null && Number.isFinite(ppi) && ppi > 0 ? ppi : DEFAULT_PPI;
-}
 
 /** Shared image picker for Open and Place: images only, then decode the chosen file. */
 async function pickImage(): Promise<OpenImageResult> {
@@ -282,7 +272,7 @@ export async function readImageFile(
   const fileName = fileNameOf(path);
   try {
     const bytes = await readFile(path);
-    const decoded = await decodeImage(bytes, mimeOf(fileName));
+    const decoded = await openImageBytes(bytes, mimeOf(fileName));
     return {
       status: 'opened',
       image: {
@@ -290,7 +280,7 @@ export async function readImageFile(
         name: stemOf(fileName),
         width: decoded.width,
         height: decoded.height,
-        ppi: readImagePpi(bytes),
+        ppi: decoded.ppi,
         pixels: decoded.pixels,
       },
     };
@@ -313,27 +303,18 @@ export function withExportExtension(path: string, format: ExportFormat): string 
 }
 
 /** The JPEG quality as the 0–1 value the encoder takes, clamped to 1–100 whole steps first. */
-export function jpegQualityFactor(quality: number): number {
-  const steps = Number.isFinite(quality) ? Math.round(quality) : DEFAULT_JPEG_QUALITY;
-  return Math.min(MAX_JPEG_QUALITY, Math.max(MIN_JPEG_QUALITY, steps)) / 100;
-}
 
 /**
  * The flattened visible document as file bytes: PNG keeps alpha, JPEG is composited on white.
  * Both carry the document PPI. Throws `NotYetSupportedError` for layer kinds the CPU compositor
  * does not handle yet.
  */
-export async function encodeDocument(
+export function encodeDocument(
   doc: Document,
   buffers: PixelBuffers,
   options: ExportOptions,
 ): Promise<Uint8Array> {
-  const pixels = compositeDocument(doc, buffers).toStraightRgba8();
-  if (options.format === 'png') {
-    return setPngPpi(encodePng(pixels, doc.width, doc.height), doc.ppi);
-  }
-  const jpeg = await encodeJpeg(pixels, doc.width, doc.height, jpegQualityFactor(options.quality));
-  return setJpegPpi(jpeg, Math.min(doc.ppi, MAX_JPEG_PPI));
+  return exportDocumentBytes(doc, buffers, options);
 }
 
 /**
@@ -360,7 +341,7 @@ export async function exportImage(
   const path = withExportExtension(chosen, options.format);
   try {
     const bytes = await encodeDocument(doc, buffers, options);
-    await writeFileAtomic(path, bytes);
+    await writeFileAtomic(path, bytes, { allowTransfer: true });
     return { status: 'exported', path };
   } catch (error) {
     return failure('export', fileNameOf(path), error);
@@ -415,73 +396,10 @@ export async function openProject(path: string): Promise<OpenProjectResult> {
   const fileName = fileNameOf(path);
   try {
     const bytes = await readFile(path);
-    const project = await deserializeProject(bytes, pngCodec);
+    const project = await openProjectBytes(bytes);
     return { status: 'opened', opened: { path, fileName, name: stemOf(fileName), project } };
   } catch (error) {
     return failure('open', fileName, error);
-  }
-}
-
-/**
- * Box-filters straight RGBA8 down so the longest side is at most `maxSide` (never upscales).
- * Colours are averaged weighted by alpha, so transparent pixels do not darken edges.
- */
-export function downscaleRgba(
-  pixels: Uint8ClampedArray,
-  width: number,
-  height: number,
-  maxSide: number,
-): RgbaImage {
-  const scale = Math.min(1, maxSide / Math.max(width, height));
-  const outW = Math.max(1, Math.round(width * scale));
-  const outH = Math.max(1, Math.round(height * scale));
-  if (outW === width && outH === height) return { width, height, pixels: pixels.slice() };
-  const out = new Uint8ClampedArray(outW * outH * 4);
-  for (let oy = 0; oy < outH; oy++) {
-    const y0 = Math.floor((oy * height) / outH);
-    const y1 = Math.max(y0 + 1, Math.floor(((oy + 1) * height) / outH));
-    for (let ox = 0; ox < outW; ox++) {
-      const x0 = Math.floor((ox * width) / outW);
-      const x1 = Math.max(x0 + 1, Math.floor(((ox + 1) * width) / outW));
-      let r = 0;
-      let g = 0;
-      let b = 0;
-      let a = 0;
-      for (let y = y0; y < y1; y++) {
-        for (let x = x0; x < x1; x++) {
-          const i = (y * width + x) * 4;
-          const alpha = pixels[i + 3] ?? 0;
-          r += (pixels[i] ?? 0) * alpha;
-          g += (pixels[i + 1] ?? 0) * alpha;
-          b += (pixels[i + 2] ?? 0) * alpha;
-          a += alpha;
-        }
-      }
-      const o = (oy * outW + ox) * 4;
-      const count = (x1 - x0) * (y1 - y0);
-      if (a > 0) {
-        out[o] = Math.round(r / a);
-        out[o + 1] = Math.round(g / a);
-        out[o + 2] = Math.round(b / a);
-      }
-      out[o + 3] = Math.round(a / count);
-    }
-  }
-  return { width: outW, height: outH, pixels: out };
-}
-
-/**
- * The project thumbnail: the CPU composite (works without the GPU) scaled to at most
- * `MAX_THUMBNAIL_SIZE` px. Undefined for documents the CPU compositor cannot handle yet; those
- * are saved without a thumbnail.
- */
-export function projectThumbnail(doc: Document, buffers: PixelBuffers): RgbaImage | undefined {
-  try {
-    const pixels = compositeDocument(doc, buffers).toStraightRgba8();
-    return downscaleRgba(pixels, doc.width, doc.height, MAX_THUMBNAIL_SIZE);
-  } catch (error) {
-    if (error instanceof NotYetSupportedError) return undefined;
-    throw error;
   }
 }
 
@@ -505,6 +423,25 @@ export interface SavedProject {
 export type SaveProjectResult =
   { status: 'saved'; saved: SavedProject } | { status: 'cancelled' } | FileActionFailure;
 
+// Serialize writes to a path in request order, even when a newer snapshot would encode faster.
+const projectWrites = new Map<string, Promise<SaveProjectResult>>();
+
+function enqueueProjectWrite(
+  doc: Document,
+  buffers: PixelBuffers,
+  path: string,
+): Promise<SaveProjectResult> {
+  const key = [...projectWrites.keys()].find((inFlight) => samePath(inFlight, path)) ?? path;
+  const previous = projectWrites.get(key);
+  const queued = previous
+    ? previous.then(() => writeProject(doc, buffers, path))
+    : writeProject(doc, buffers, path);
+  projectWrites.set(key, queued);
+  return queued.finally(() => {
+    if (projectWrites.get(key) === queued) projectWrites.delete(key);
+  });
+}
+
 /** Serializes the document under the file's name and writes it atomically to `path`. */
 async function writeProject(
   doc: Document,
@@ -515,12 +452,8 @@ async function writeProject(
   const name = stemOf(fileName);
   try {
     const named = doc.name === name ? doc : { ...doc, name };
-    const thumbnail = projectThumbnail(named, buffers);
-    const bytes = await serializeProject(named, buffers, pngCodec, {
-      app: PROJECT_APP,
-      ...(thumbnail ? { thumbnail } : {}),
-    });
-    await writeFileAtomic(path, bytes);
+    const bytes = await serializeSavedProject(named, buffers, PROJECT_APP);
+    await writeFileAtomic(path, bytes, { allowTransfer: true });
     return { status: 'saved', saved: { path, name } };
   } catch (error) {
     return failure('save', fileName, error);
@@ -545,7 +478,7 @@ export async function saveProjectAs(
     return isCancelled(error) ? { status: 'cancelled' } : failure('save', null, error);
   }
   if (chosen === null) return { status: 'cancelled' };
-  return writeProject(doc, buffers, withProjectExtension(chosen));
+  return enqueueProjectWrite(doc, buffers, withProjectExtension(chosen));
 }
 
 /**
@@ -557,6 +490,7 @@ export async function saveProject(
   buffers: PixelBuffers,
   filePath: string | null,
 ): Promise<SaveProjectResult> {
-  if (filePath !== null && isProjectPath(filePath)) return writeProject(doc, buffers, filePath);
+  if (filePath !== null && isProjectPath(filePath))
+    return enqueueProjectWrite(doc, buffers, filePath);
   return saveProjectAs(doc, buffers);
 }

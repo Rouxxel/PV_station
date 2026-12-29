@@ -206,11 +206,11 @@ function ImageSizeDialog({ titleId, close }: DialogComponentProps) {
     }
   };
 
-  const apply = () => {
+  const apply = async () => {
     if (!valid || width === null || height === null) return;
     lastOptions = { constrain, resample, method };
     close();
-    const done = resizeImage({ width, height, ppi, resample, method });
+    const done = await resizeImage({ width, height, ppi, resample, method });
     if (done && (width !== oldW || height !== oldH)) refitView(doc.id);
   };
 

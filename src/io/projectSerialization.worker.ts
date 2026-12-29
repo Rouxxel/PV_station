@@ -1,18 +1,28 @@
-import { serializeProject } from '../core/project/format';
-import { pngCodec } from './pngCodecAdapter';
-import type { RecoverySerializeRequest, RecoverySerializeResponse } from './projectSerialization';
+import { transferBuffers } from '../core/workerTask';
+import {
+  fileWorkerError,
+  handleFileRequest,
+  type FileWorkerRequest,
+  type FileWorkerResponse,
+} from './fileCodecs';
 
-interface SerializationWorkerScope {
-  onmessage: ((event: MessageEvent<RecoverySerializeRequest>) => void) | null;
-  postMessage(message: RecoverySerializeResponse, transfer: Transferable[]): void;
+interface FileWorkerScope {
+  onmessage: ((event: MessageEvent<FileWorkerRequest>) => void) | null;
+  postMessage(message: FileWorkerResponse, transfer: Transferable[]): void;
 }
 
-const scope = globalThis as unknown as SerializationWorkerScope;
-scope.onmessage = async ({ data: { doc, buffers, app } }) => {
+const scope = globalThis as unknown as FileWorkerScope;
+scope.onmessage = async ({ data }) => {
   try {
-    const bytes = await serializeProject(doc, buffers, pngCodec, { app });
-    scope.postMessage({ bytes }, [bytes.buffer as ArrayBuffer]);
+    const value = await handleFileRequest(data);
+    const arrays =
+      value instanceof Uint8Array
+        ? [value]
+        : 'buffers' in value
+          ? [...value.buffers.values(), ...(value.thumbnail ? [value.thumbnail.pixels] : [])]
+          : [value.pixels];
+    scope.postMessage({ value }, transferBuffers(arrays));
   } catch (error) {
-    scope.postMessage({ error: String(error) }, []);
+    scope.postMessage({ error: fileWorkerError(error) }, []);
   }
 };

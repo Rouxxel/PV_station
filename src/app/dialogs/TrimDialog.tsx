@@ -49,12 +49,12 @@ function TrimDialog({ titleId, close }: DialogComponentProps) {
     setSides((current) => ({ ...current, [side]: checked }));
   };
 
-  const apply = () => {
+  const apply = async () => {
     if (!valid || doc === null) return;
     const options: TrimOptions = { basedOn, ...sides };
     lastOptions = options;
     close();
-    const done = trimDocument(options);
+    const done = await trimDocument(options);
     if (done) refitView(doc.id);
   };
 
