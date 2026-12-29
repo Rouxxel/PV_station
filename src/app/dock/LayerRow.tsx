@@ -344,6 +344,8 @@ export interface LayerRowProps {
   dragging?: boolean;
   /** A drag is poised to drop inside this group. */
   dropInside?: boolean;
+  /** A drag is poised to wrap this row and the dragged layer in a new group. */
+  dropGroup?: boolean;
   docWidth: number;
   docHeight: number;
   docId: string;
@@ -421,6 +423,7 @@ export const LayerRow = memo(function LayerRow(props: LayerRowProps) {
       data-clipped={layer.clipped ? '' : undefined}
       data-dragging={props.dragging ? '' : undefined}
       data-drop-inside={props.dropInside ? '' : undefined}
+      data-drop-group={props.dropGroup ? '' : undefined}
       onMouseDown={(event) => {
         if (event.button !== 0 || editing) return;
         props.onSelect(event, layer);

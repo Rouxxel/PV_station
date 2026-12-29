@@ -7,6 +7,7 @@
 import {
   createId,
   findLayer,
+  MAX_GROUP_DEPTH,
   setActiveLayer,
   setSelectedLayers,
   updateLayer,
@@ -115,15 +116,62 @@ export function groupLayers(store: AppStore = getAppStore(), layerId?: LayerId):
   if (targets.length === 0) return false;
   if (targets.some((layer) => layer.locked)) return refuse('LAYER LOCKED');
 
+  return commitGroup(store, doc, targets, targets.at(-1)!.id);
+}
+
+/** Non-group rows which can be wrapped with the dragged layer at the target's position. */
+export function layerPairDropTargets(
+  layers: readonly Layer[],
+  sourceId: LayerId,
+): ReadonlySet<LayerId> {
+  const targets = new Set<LayerId>();
+  const source = findLayer(layers, sourceId);
+  if (!source || source.locked) return targets;
+  for (let parent = parentOf(layers, sourceId); parent; parent = parentOf(layers, parent.id)) {
+    if (parent.locked) return targets;
+  }
+
+  const groupHeight = (layer: Layer): number =>
+    layer.kind === 'group'
+      ? 1 + layer.children.reduce((height, child) => Math.max(height, groupHeight(child)), 0)
+      : 0;
+  const maxTargetDepth = MAX_GROUP_DEPTH - 1 - groupHeight(source);
+  const visit = (siblings: readonly Layer[], depth: number) => {
+    if (depth > maxTargetDepth) return;
+    for (const layer of siblings) {
+      if (layer.id === sourceId || layer.locked) continue;
+      if (layer.kind === 'group') visit(layer.children, depth + 1);
+      else targets.add(layer.id);
+    }
+  };
+  visit(layers, 0);
+  return targets;
+}
+
+/** Wraps both layers at the drop target in one undoable Group Layers command. */
+export function groupLayerPair(sourceId: LayerId, targetId: LayerId): boolean {
+  const store = getAppStore();
+  const doc = activeDoc(store);
+  if (!doc || !layerPairDropTargets(doc.layers, sourceId).has(targetId)) return false;
+  const targets = flatten(doc.layers).filter(
+    (layer) => layer.id === sourceId || layer.id === targetId,
+  );
+  return commitGroup(store, doc, targets, targetId);
+}
+
+function commitGroup(
+  store: AppStore,
+  doc: Document,
+  targets: readonly Layer[],
+  anchorId: LayerId,
+): boolean {
   const selectedIds = new Set(targets.map((layer) => layer.id));
-  const topmost = targets.at(-1)!;
-  const slot = slotOf(doc.layers, topmost.id);
-  // Removing the selected siblings below the topmost one compacts its slot downwards. Inserting
-  // there keeps a contiguous selection in exactly the same visual stacking position.
-  const compactedBeforeTop = slot.siblings
-    .slice(0, slot.index + 1)
+  const slot = slotOf(doc.layers, anchorId);
+  // Keep the anchor's position after removing any selected siblings below it.
+  const removedBelow = slot.siblings
+    .slice(0, slot.index)
     .filter((layer) => selectedIds.has(layer.id)).length;
-  const insertionIndex = slot.index - compactedBeforeTop + 1;
+  const insertionIndex = slot.index - removedBelow;
 
   let next = doc;
   for (const layer of targets) next = removeLayer(next, layer.id);
