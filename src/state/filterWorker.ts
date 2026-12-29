@@ -23,15 +23,12 @@ async function copyBytes<T extends Pixels>(source: T, copy: T, signal: AbortSign
   return copy;
 }
 
-export async function runFilterWorker(
+async function postFilterWork(
+  worker: Worker,
   image: FilterImage,
   filter: Filter,
   signal: AbortSignal,
-): Promise<Pixels | null> {
-  signal.throwIfAborted();
-  // The state tests run without a browser. In the app, a worker failure is recoverable via retry.
-  if (typeof window === 'undefined') return filterPixels(image, filter);
-
+): Promise<void> {
   const { pixels, selection } = image;
   const pixelCopy = await copyBytes(
     pixels,
@@ -45,7 +42,6 @@ export async function runFilterWorker(
     : null;
   signal.throwIfAborted();
 
-  const worker = new Worker(new URL('./filter.worker.ts', import.meta.url), { type: 'module' });
   const work: FilterWork = {
     image: {
       ...image,
@@ -56,7 +52,22 @@ export async function runFilterWorker(
   };
   const transfer = [pixelCopy.buffer as ArrayBuffer];
   if (alpha) transfer.push(alpha.buffer as ArrayBuffer);
+  worker.postMessage(work, transfer);
+}
 
+export async function runFilterWorker(
+  image: FilterImage,
+  filter: Filter,
+  signal: AbortSignal,
+): Promise<Pixels | null> {
+  signal.throwIfAborted();
+  // The state tests run without a browser. In the app, a worker failure is recoverable via retry.
+  if (typeof window === 'undefined') return filterPixels(image, filter);
+
+  // Start loading the worker module while the main thread copies the input in chunks.
+  const worker = new Worker(new URL('./filter.worker.ts', import.meta.url), { type: 'module' });
+  const copy = new AbortController();
+  const copySignal = AbortSignal.any([signal, copy.signal]);
   let abort = () => {};
   try {
     return await new Promise<Pixels | null>((resolve, reject) => {
@@ -69,9 +80,10 @@ export async function runFilterWorker(
         if (data.ok) resolve(data.pixels);
         else fail();
       };
-      worker.postMessage(work, transfer);
+      void postFilterWork(worker, image, filter, copySignal).catch(reject);
     });
   } finally {
+    copy.abort();
     signal.removeEventListener('abort', abort);
     worker.terminate();
   }

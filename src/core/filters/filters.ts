@@ -63,36 +63,17 @@ function mixByte(original: number, filtered: number, coverage: number): number {
   return Math.round(original + (bounded - original) * coverage);
 }
 
-/** One horizontal box-blur row. RGB sums are weighted by alpha so hidden RGB cannot bleed. */
-function sumRow(pixels: Pixels, width: number, y: number, radius: number, out: Int32Array): void {
-  const start = y * width * 4;
-  const last = start + (width - 1) * 4;
-  const firstAlpha = pixels[start + 3]!;
-  let a = firstAlpha * radius;
-  let r = pixels[start]! * a;
-  let g = pixels[start + 1]! * a;
-  let b = pixels[start + 2]! * a;
-  for (let x = 0; x <= radius; x++) {
-    const i = Math.min(last, start + x * 4);
-    const weight = pixels[i + 3]!;
-    a += weight;
-    r += pixels[i]! * weight;
-    g += pixels[i + 1]! * weight;
-    b += pixels[i + 2]! * weight;
-  }
-  for (let i = 0; i < width * 4; i += 4) {
-    out[i] = r;
-    out[i + 1] = g;
-    out[i + 2] = b;
-    out[i + 3] = a;
-    const add = Math.min(last, start + i + (radius + 1) * 4);
-    const remove = Math.max(start, start + i - radius * 4);
-    const incoming = pixels[add + 3]!;
-    const outgoing = pixels[remove + 3]!;
-    a += incoming - outgoing;
-    r += pixels[add]! * incoming - pixels[remove]! * outgoing;
-    g += pixels[add + 1]! * incoming - pixels[remove + 1]! * outgoing;
-    b += pixels[add + 2]! * incoming - pixels[remove + 2]! * outgoing;
+/** Update the vertical box sums with the bottom row entering and the top row leaving. */
+function advanceVertical(pixels: Pixels, added: number, removed: number, sums: Int32Array): void {
+  for (let i = 0; i < sums.length; i += 4) {
+    const incoming = pixels[added + i + 3]!;
+    const outgoing = pixels[removed + i + 3]!;
+    sums[i] = sums[i]! + pixels[added + i]! * incoming - pixels[removed + i]! * outgoing;
+    sums[i + 1] =
+      sums[i + 1]! + pixels[added + i + 1]! * incoming - pixels[removed + i + 1]! * outgoing;
+    sums[i + 2] =
+      sums[i + 2]! + pixels[added + i + 2]! * incoming - pixels[removed + i + 2]! * outgoing;
+    sums[i + 3] = sums[i + 3]! + incoming - outgoing;
   }
 }
 
@@ -106,43 +87,79 @@ function sharpen(
   const { left, right, top, bottom } = area;
   const { amount, radius, threshold } = filter;
   const strength = amount / 100;
-  // Rolling vertical box sums need only 2r+1 horizontally blurred rows, even for a 4K layer.
-  // Border samples repeat the nearest edge. At the maximum radius, sums fit signed 32-bit.
   const stride = width * 4;
-  const rows = Array.from({ length: radius * 2 + 1 }, () => new Int32Array(stride));
+  // Sum the alpha-weighted box vertically first, then roll the horizontal window over that
+  // single row of sums. Integer sums make the order of these passes immaterial to rounding.
   const vertical = new Int32Array(stride);
-  for (let i = 0; i < rows.length; i++) {
-    const row = rows[i]!;
-    sumRow(pixels, width, Math.max(0, Math.min(height - 1, top - radius + i)), radius, row);
-    for (let c = 0; c < stride; c++) vertical[c] = vertical[c]! + row[c]!;
+  for (let dy = -radius; dy <= radius; dy++) {
+    const row = Math.max(0, Math.min(height - 1, top + dy)) * stride;
+    for (let j = 0; j < stride; j += 4) {
+      const a = pixels[row + j + 3]!;
+      vertical[j] = vertical[j]! + pixels[row + j]! * a;
+      vertical[j + 1] = vertical[j + 1]! + pixels[row + j + 1]! * a;
+      vertical[j + 2] = vertical[j + 2]! + pixels[row + j + 2]! * a;
+      vertical[j + 3] = vertical[j + 3]! + a;
+    }
   }
   const coverageMask = selection?.alpha;
   let changed = false;
-  let nextRow = 0;
   for (let y = top; y < bottom; y++) {
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let a = 0;
+    for (let dx = -radius; dx <= radius; dx++) {
+      const col = Math.max(0, Math.min(width - 1, left + dx)) * 4;
+      r += vertical[col]!;
+      g += vertical[col + 1]!;
+      b += vertical[col + 2]!;
+      a += vertical[col + 3]!;
+    }
     const maskRow = (y + offsetY) * (selection?.width ?? 0) + offsetX;
+    const pixelRow = y * stride;
     for (let x = left; x < right; x++) {
-      const col = x * 4;
-      const i = y * stride + col;
-      if (pixels[i + 3] === 0) continue;
-      const coverage = coverageMask ? coverageMask[maskRow + x]! / 255 : 1;
-      if (coverage === 0) continue;
-      const inverseWeight = 1 / vertical[col + 3]!;
-      for (let c = 0; c < 3; c++) {
-        const original = pixels[i + c]!;
-        const detail = original - vertical[col + c]! * inverseWeight;
-        if (Math.abs(detail) <= threshold) continue;
-        const result = mixByte(original, original + detail * strength, coverage);
-        out[i + c] = result;
-        if (result !== original) changed = true;
+      const i = pixelRow + x * 4;
+      if (pixels[i + 3] !== 0) {
+        const coverage = coverageMask ? coverageMask[maskRow + x]! / 255 : 1;
+        if (coverage !== 0) {
+          const inverseWeight = 1 / a;
+          const red = pixels[i]!;
+          const redDetail = red - r * inverseWeight;
+          if (Math.abs(redDetail) > threshold) {
+            const result = mixByte(red, red + redDetail * strength, coverage);
+            out[i] = result;
+            if (result !== red) changed = true;
+          }
+          const green = pixels[i + 1]!;
+          const greenDetail = green - g * inverseWeight;
+          if (Math.abs(greenDetail) > threshold) {
+            const result = mixByte(green, green + greenDetail * strength, coverage);
+            out[i + 1] = result;
+            if (result !== green) changed = true;
+          }
+          const blue = pixels[i + 2]!;
+          const blueDetail = blue - b * inverseWeight;
+          if (Math.abs(blueDetail) > threshold) {
+            const result = mixByte(blue, blue + blueDetail * strength, coverage);
+            out[i + 2] = result;
+            if (result !== blue) changed = true;
+          }
+        }
       }
+      const add = Math.min(width - 1, x + radius + 1) * 4;
+      const remove = Math.max(0, x - radius) * 4;
+      r += vertical[add]! - vertical[remove]!;
+      g += vertical[add + 1]! - vertical[remove + 1]!;
+      b += vertical[add + 2]! - vertical[remove + 2]!;
+      a += vertical[add + 3]! - vertical[remove + 3]!;
     }
     if (y + 1 === bottom) break;
-    const row = rows[nextRow]!;
-    for (let c = 0; c < stride; c++) vertical[c] = vertical[c]! - row[c]!;
-    sumRow(pixels, width, Math.min(height - 1, y + radius + 1), radius, row);
-    for (let c = 0; c < stride; c++) vertical[c] = vertical[c]! + row[c]!;
-    nextRow = (nextRow + 1) % rows.length;
+    advanceVertical(
+      pixels,
+      Math.min(height - 1, y + radius + 1) * stride,
+      Math.max(0, y - radius) * stride,
+      vertical,
+    );
   }
   return changed;
 }
