@@ -8,7 +8,7 @@
 import { parseHex } from '../core/color/convert';
 import type { BrushMode, Rgb8 } from '../core/brush/dabs';
 import { beginStroke, cancelStroke, endStroke, isStroking, strokeTo } from '../state/actions/paint';
-import type { Tool, ToolContext, ToolOption, ToolPointer } from './types';
+import type { Tool, ToolContext, ToolOption, ToolOptionValues, ToolPointer } from './types';
 
 export const MIN_BRUSH_SIZE = 1;
 export const MAX_BRUSH_SIZE = 2500;
@@ -87,6 +87,10 @@ export function paintOptionsSchema(): ToolOption[] {
   ];
 }
 
+export function paintBrushSize(options: ToolOptionValues): number {
+  return Number(options.size) || 30;
+}
+
 function percent(value: unknown, fallback: number): number {
   const n = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
   return Math.min(1, Math.max(0, n / 100));
@@ -106,11 +110,12 @@ export interface PaintToolConfig {
   label: string;
   key: string;
   icon: string;
+  cursor: string;
   mode: BrushMode;
 }
 
 /** A Brush-like tool: one stroke per primary-button (or pen/touch) gesture. */
-export function createPaintTool({ id, label, key, icon, mode }: PaintToolConfig): Tool {
+export function createPaintTool({ id, label, key, icon, cursor, mode }: PaintToolConfig): Tool {
   /** Pointer of the stroke in progress (strokes are owned by `paint.ts`, one at a time). */
   let pointerId: number | null = null;
 
@@ -124,7 +129,7 @@ export function createPaintTool({ id, label, key, icon, mode }: PaintToolConfig)
     id,
     label,
     shortcut: { keys: key, context: 'canvas' },
-    cursor: 'crosshair',
+    cursor,
     icon,
     optionsSchema: paintOptionsSchema(),
     onDeactivate: finish,
@@ -138,7 +143,7 @@ export function createPaintTool({ id, label, key, icon, mode }: PaintToolConfig)
         color: colourOf(ctx.colors.fg),
         store: ctx.actions.store,
         brush: {
-          size: Number(options.size) || 30,
+          size: paintBrushSize(options),
           hardness: percent(options.hardness, 100),
           opacity: percent(options.opacity, 100),
           flow: percent(options.flow, 100),
@@ -166,5 +171,6 @@ export const tool: Tool = createPaintTool({
   label: 'Brush',
   key: 'B',
   icon: 'brush',
+  cursor: 'var(--brush-cursor, crosshair)',
   mode: 'paint',
 });

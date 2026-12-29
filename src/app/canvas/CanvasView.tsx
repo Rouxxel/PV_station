@@ -31,6 +31,7 @@ import { toToolPointers } from '../../tools/input';
 import { getTool, getToolOptions, setToolOption } from '../../tools/registry';
 import type { StrokeRenderer, Tool, ToolContext, ToolRenderer } from '../../tools/types';
 import { isMacPlatform, registerShortcutSource, type ShortcutBinding } from '../shortcuts';
+import { CursorPreview } from './cursorPreview';
 import {
   getViewport,
   openingViewport,
@@ -65,9 +66,11 @@ function wheelPixels(delta: number, mode: number, pagePx: number): number {
 /** Active tools that keep Ctrl (Cmd)-drag to themselves instead of the temporary Move. */
 const NO_TEMPORARY_MOVE = new Set(['move', 'hand', 'zoom', TRANSFORM_TOOL_ID]);
 
+const MAC_PLATFORM = isMacPlatform();
+
 /** The modifier that turns a drag into the temporary Move: Ctrl, Cmd (Meta) on macOS. */
 function moveModifier(event: KeyboardEvent | PointerEvent): boolean {
-  return isMacPlatform() ? event.metaKey : event.ctrlKey;
+  return MAC_PLATFORM ? event.metaKey : event.ctrlKey;
 }
 
 function isMoveModifierKey(key: string): boolean {
@@ -135,6 +138,7 @@ function brushSizeShortcuts(store: AppStore): ShortcutBinding[] {
 /** The non-React part of the view: renderer, sizing, input and frame scheduling. */
 class CanvasController {
   private readonly renderer: Renderer | null;
+  private readonly cursorPreview: CursorPreview;
   /** Stroke sessions for tools: the renderer's, plus a frame request per change. */
   private readonly strokes: ToolRenderer;
   private readonly cleanups: (() => void)[] = [];
@@ -165,6 +169,7 @@ class CanvasController {
     }
     this.renderer = renderer;
     this.strokes = renderer ? this.strokeApi(renderer) : {};
+    this.cursorPreview = new CursorPreview(host, canvas, store);
     this.cleanups.push(registerShortcutSource(() => brushSizeShortcuts(this.store)));
     this.observeSize();
     this.watchDevicePixelRatio();
@@ -177,6 +182,7 @@ class CanvasController {
     if (this.frame) cancelAnimationFrame(this.frame);
     this.frame = 0;
     for (const cleanup of this.cleanups.splice(0)) cleanup();
+    this.cursorPreview.dispose();
     this.renderer?.dispose();
   }
 
@@ -303,6 +309,7 @@ class CanvasController {
       this.deviceHeight = deviceSize(entry.contentRect.height, this.dpr, entry, 'blockSize');
       this.syncViewport();
       this.requestFrame();
+      this.cursorPreview.refresh();
     });
     try {
       observer.observe(this.canvas, { box: 'device-pixel-content-box' });
@@ -342,10 +349,15 @@ class CanvasController {
           state.bufferStore !== previous.bufferStore
         ) {
           this.requestFrame();
+          this.cursorPreview.refresh();
+        }
+        if (state.toolOptions[state.activeToolId] !== previous.toolOptions[state.activeToolId]) {
+          this.cursorPreview.refresh();
         }
         if (
           state.activeToolId !== previous.activeToolId ||
-          state.activeDocumentId !== previous.activeDocumentId
+          state.activeDocumentId !== previous.activeDocumentId ||
+          state.dialog !== previous.dialog
         ) {
           this.updateCursor();
         }
@@ -358,20 +370,30 @@ class CanvasController {
       this.renderer?.subscribePasses(() => this.requestFrame()) ?? (() => {}),
       viewportStore.subscribe((state, previous) => {
         const id = this.store.getState().activeDocumentId;
-        if (id !== null && state.viewports[id] !== previous.viewports[id]) this.requestFrame();
+        if (id !== null && state.viewports[id] !== previous.viewports[id]) {
+          this.requestFrame();
+          this.cursorPreview.refresh();
+        }
       }),
     );
   }
 
   private updateCursor(): void {
     let cursor = 'default';
+    let previewTool: string | undefined;
+    const state = this.store.getState();
     if (this.active().doc) {
       if (this.gesture?.tool === handTool) cursor = 'grabbing';
       else if (this.spaceHeld) cursor = 'grab';
       else if (this.gesture?.tool.id === 'move' || this.temporaryMoveArmed()) cursor = 'move';
-      else cursor = getTool(this.store.getState().activeToolId)?.cursor ?? 'default';
+      else {
+        const tool = getTool(state.activeToolId);
+        cursor = tool?.cursor ?? 'default';
+        if (state.dialog === null) previewTool = tool?.id;
+      }
     }
     this.canvas.style.cursor = cursor;
+    this.cursorPreview.setTool(previewTool);
   }
 
   private toolContext(tool: Tool): ToolContext | null {
@@ -414,10 +436,20 @@ class CanvasController {
   }
 
   private listen(): void {
+    this.on(this.canvas, 'pointerenter', (event) => {
+      if (!this.gesture || this.gesture.pointerId === event.pointerId)
+        this.cursorPreview.track(event);
+    });
+    this.on(this.canvas, 'pointerleave', (event) => {
+      if (!this.gesture || this.gesture.pointerId === event.pointerId) this.cursorPreview.leave();
+    });
     this.on(this.canvas, 'pointerdown', (event) => this.pointerDown(event));
     this.on(this.canvas, 'pointermove', (event) => this.pointerMove(event));
     this.on(this.canvas, 'pointerup', (event) => this.pointerUp(event));
-    this.on(this.canvas, 'pointercancel', (event) => this.pointerUp(event));
+    this.on(this.canvas, 'pointercancel', (event) => {
+      this.pointerUp(event);
+      this.cursorPreview.leave();
+    });
     // Native and non-passive so Ctrl+wheel can cancel the browser's page zoom.
     this.on(this.host, 'wheel', (event) => this.wheel(event), { passive: false });
     // Capture phase, so a key the tool consumes never reaches the shortcut handler (bubble).
@@ -444,6 +476,7 @@ class CanvasController {
       if (isMoveModifierKey(event.key)) this.setMoveModifier(false);
     });
     this.onWindow('blur', () => {
+      this.cursorPreview.leave();
       this.releaseSpace();
       this.setMoveModifier(false);
     });
@@ -518,6 +551,7 @@ class CanvasController {
     this.canvas.focus({ preventScroll: true });
     this.canvas.setPointerCapture(event.pointerId);
     this.gesture = { tool, pointerId: event.pointerId };
+    this.cursorPreview.track(event);
     const pointers = toToolPointers(event, ctx.viewport, this.canvas.getBoundingClientRect());
     const pointer = pointers[pointers.length - 1];
     if (pointer) tool.onPointerDown?.(pointer, ctx);
@@ -534,9 +568,11 @@ class CanvasController {
     const gesture = this.gesture;
     if (!gesture) this.syncMoveModifier(event);
     if (gesture && gesture.pointerId !== event.pointerId) return;
-    // Without a gesture the active tool sees hover moves (buttons = 0).
-    const tool =
-      gesture?.tool ?? (this.spaceHeld ? null : getTool(this.store.getState().activeToolId));
+    this.cursorPreview.track(event);
+    // Paint and Eyedropper need coalesced tool samples only during a gesture.
+    const activeId = this.store.getState().activeToolId;
+    if (!gesture && (PAINT_TOOL_IDS.includes(activeId) || activeId === 'eyedropper')) return;
+    const tool = gesture?.tool ?? (this.spaceHeld ? null : getTool(activeId));
     if (!tool?.onPointerMove) return;
     const ctx = this.toolContext(tool);
     if (!ctx) return;
@@ -550,6 +586,7 @@ class CanvasController {
     const gesture = this.gesture;
     if (!gesture || gesture.pointerId !== event.pointerId) return;
     this.gesture = null;
+    this.cursorPreview.track(event);
     if (this.canvas.hasPointerCapture(event.pointerId)) {
       this.canvas.releasePointerCapture(event.pointerId);
     }

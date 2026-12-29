@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <path id="brush" fill="none" d="M20 4L11.5 12.5L14 15L22 6ZM11.5 12.5C8.5 12.5 7 14 7 17C7 19 5.5 20.5 4 21C8 21.5 13.5 21 14 15"/>
+  <use href="#brush" stroke="#0a0a0a" stroke-width="3.5" stroke-linejoin="round"/>
+  <use href="#brush" stroke="#fafafa" stroke-width="1.5" stroke-linejoin="round"/>
+</svg>

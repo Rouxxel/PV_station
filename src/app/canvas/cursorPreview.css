@@ -1,0 +1,27 @@
+.pasteboard {
+  --brush-cursor: url('./cursors/brush.svg') 4 21, crosshair;
+  --eraser-cursor: url('./cursors/eraser.svg') 4 20, crosshair;
+  --eyedropper-cursor: url('./cursors/eyedropper.svg') 4 20, crosshair;
+}
+
+.cursor-preview {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  box-shadow:
+    0 0 0 1px #0a0a0a,
+    0 0 0 2px #fafafa;
+}
+
+.cursor-preview[data-cursor-preview='brush'],
+.cursor-preview[data-cursor-preview='eraser'] {
+  translate: -50% -50%;
+}
+
+.cursor-preview[data-brush-shape='circle']:is(
+    [data-cursor-preview='brush'],
+    [data-cursor-preview='eraser']
+  ) {
+  border-radius: 50%;
+}
