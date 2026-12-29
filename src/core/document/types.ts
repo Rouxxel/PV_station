@@ -38,6 +38,26 @@ interface LayerBase {
   clipped: boolean;
 }
 
+/** Straight sRGB channels and alpha, all integer bytes in 0..255. */
+export type TextColor = readonly [red: number, green: number, blue: number, alpha: number];
+
+export interface TextBackgroundBox {
+  color: TextColor;
+  /** Uniform padding around the text, in document pixels. */
+  padding: number;
+}
+
+export interface TextLayerData {
+  /** Plain text, including line breaks. */
+  text: string;
+  fontFamily: string;
+  /** Font size in document pixels. */
+  fontSize: number;
+  color: TextColor;
+  alignment: 'left' | 'center' | 'right';
+  background?: TextBackgroundBox;
+}
+
 export interface PixelLayer extends LayerBase {
   kind: 'pixel';
   blendMode: BlendMode;
@@ -47,6 +67,8 @@ export interface PixelLayer extends LayerBase {
   height: number;
   offsetX: number; // placement in document space
   offsetY: number;
+  /** Editable source for titles. The pixel buffer holds the saved appearance. */
+  text?: TextLayerData;
 }
 
 export type CoreAdjustmentParams =

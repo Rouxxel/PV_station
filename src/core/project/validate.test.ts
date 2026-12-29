@@ -7,7 +7,7 @@ import {
   defaultLevelsParams,
 } from '../adjustments/types';
 import { EXTENDED_ADJUSTMENT_CASES } from '../../test/fixtures/adjustments/extendedCases';
-import type { Document } from '../document/types';
+import type { Document, TextLayerData } from '../document/types';
 import {
   assertDocumentInvariants,
   parseManifest,
@@ -125,6 +125,14 @@ function expectCode(manifest: unknown, code: ProjectFormatErrorCode): ProjectFor
   return error;
 }
 
+const EDITABLE_TEXT: TextLayerData = {
+  text: 'Title\nSubtitle',
+  fontFamily: 'Space Grotesk',
+  fontSize: 16.5,
+  color: [0, 64, 128, 255],
+  alignment: 'left',
+};
+
 describe('parseManifest', () => {
   it('accepts a valid manifest and returns only known fields', () => {
     const manifest = validManifest();
@@ -133,9 +141,53 @@ describe('parseManifest', () => {
     const parsed = parseManifest(manifest);
     expect(parsed).not.toHaveProperty('extra');
     expect(parsed.document).not.toHaveProperty('selection');
+    expect(parsed.document.layers[0]).not.toHaveProperty('text');
     const expected = validManifest();
     expect(parsed.document).toEqual(expected.document);
     expect({ ...parsed.buffers }).toEqual(expected.buffers);
+  });
+
+  it('accepts plain text without a background box and drops unknown metadata fields', () => {
+    const text = { ...EDITABLE_TEXT, text: '' };
+    const manifest = withValue('document.layers.0.text', { ...text, extra: true });
+    expect(parseManifest(manifest).document.layers[0]).toHaveProperty('text', text);
+  });
+
+  it.each([
+    ['', null, ''],
+    ['', [], ''],
+    ['.text', 8, '.text'],
+    ['.fontFamily', '  ', '.fontFamily'],
+    ['.fontSize', 0, '.fontSize'],
+    ['.fontSize', -12, '.fontSize'],
+    ['.fontSize', 16385, '.fontSize'],
+    ['.fontSize', Infinity, '.fontSize'],
+    ['.fontSize', '12', '.fontSize'],
+    ['.alignment', 'justify', '.alignment'],
+    ['.alignment', undefined, '.alignment'],
+    ['.color', '#ffffff', '.color'],
+    ['.color', [1, 2, 3], '.color'],
+    ['.color', [1, 2, 3, 256], '.color[3]'],
+    ['.color', [-1, 2, 3, 255], '.color[0]'],
+    ['.color', [1, 2.5, 3, 255], '.color[1]'],
+    ['.background', null, '.background'],
+    ['.background', { color: [0, 0, 0, -1], padding: 2 }, '.background.color[3]'],
+    ['.background', { color: [0, 0, 0, 128], padding: -1 }, '.background.padding'],
+    ['.background', { color: [0, 0, 0, 128] }, '.background.padding'],
+  ])('rejects malformed editable text%s = %j', (suffix, value, errorSuffix) => {
+    const textPath = 'document.layers.0.text';
+    const manifest = withValue(textPath, { ...EDITABLE_TEXT });
+    const [parent, key] = at(manifest, textPath + suffix);
+    if (value === undefined) delete parent[key];
+    else parent[key] = value;
+    expect(expectCode(manifest, 'BAD_MANIFEST').message).toContain(
+      `document.layers[0].text${errorSuffix}`,
+    );
+  });
+
+  it('rejects editable text metadata on a group', () => {
+    const manifest = withValue('document.layers.1.text', EDITABLE_TEXT);
+    expect(expectCode(manifest, 'BAD_MANIFEST').message).toContain('document.layers[1].text');
   });
 
   it('accepts all extended adjustments alongside the original types in a nested v1 project', () => {
