@@ -204,6 +204,9 @@ test('large selection and transform jobs apply exact pixels through the worker p
     const { beginTransform, commitTransform, flipTransform } = await load<
       typeof import('../../src/state/actions/transform')
     >('/src/state/actions/transform.ts');
+    const { historySettled, undo } = await load<typeof import('../../src/state/actions/history')>(
+      '/src/state/actions/history.ts',
+    );
     const store = createAppStore();
     const width = 512;
     const height = 384;
@@ -240,7 +243,24 @@ test('large selection and transform jobs apply exact pixels through the worker p
       const x = pixel % width;
       return value === pixels[(row * width + width - x - 1) * 4 + (i % 4)];
     });
-    return { selected, started, committed, flipped };
+    const requestedUndo = undo(store);
+    await historySettled();
+    const restored = store.getState().bufferStore.get(layer.buffer);
+    return {
+      selected,
+      started,
+      committed,
+      flipped,
+      requestedUndo,
+      undoRestoredPixels: restored?.every((value, index) => value === pixels[index]),
+    };
   });
-  expect(result).toEqual({ selected: true, started: true, committed: true, flipped: true });
+  expect(result).toEqual({
+    selected: true,
+    started: true,
+    committed: true,
+    flipped: true,
+    requestedUndo: true,
+    undoRestoredPixels: true,
+  });
 });

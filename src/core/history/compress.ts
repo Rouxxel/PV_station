@@ -163,6 +163,7 @@ export function restoreSnapshot<T extends PixelArray>(
 
 export type HistoryWorkerRequest =
   | { id: number; op: 'compress'; data: Uint8Array }
+  | { id: number; op: 'compress-chunks'; chunks: Uint8Array[] }
   | { id: number; op: 'decompress'; data: Uint8Array; expectedLength: number }
   | { id: number; op: 'restore'; buffer: PixelArray; width: number; snapshot: PixelSnapshot };
 
@@ -180,6 +181,9 @@ export function handleHistoryWorkerRequest(request: HistoryWorkerRequest): Histo
       case 'compress':
         data = compressSnapshot(request.data);
         break;
+      case 'compress-chunks':
+        data = compressSnapshot(joinChunks(request.chunks));
+        break;
       case 'decompress':
         data = decompressSnapshot(request.data, request.expectedLength);
         break;
@@ -194,29 +198,40 @@ export function handleHistoryWorkerRequest(request: HistoryWorkerRequest): Histo
 }
 
 const bytesPerTask = 2 * 1024 * 1024;
+const captureBytesPerTask = 256 * 1024;
 const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 export function checkSnapshotRect(buffer: PixelArray, layout: BufferLayout, rect: PixelRect): void {
   validateRect(rect, layout.width, bufferHeight(buffer, layout));
 }
 
-export async function extractRectInTasks(
+/**
+ * Copies large dirty rectangles into independently transferable row bands. Allocate each band
+ * after a task boundary so capturing the before and after sides does not allocate two 4K arrays
+ * in the task that installed the new pixels.
+ */
+export async function extractRectChunks(
   buffer: PixelArray,
   layout: BufferLayout,
   rect: PixelRect,
-): Promise<Uint8Array> {
+): Promise<Uint8Array[]> {
   checkSnapshotRect(buffer, layout, rect);
-  const length = rectByteLength(rect, layout.channels);
-  if (length <= bytesPerTask) return extractRect(buffer, layout, rect);
-  const pixels = new Uint8Array(length);
-  const rowBytes = rect.width * layout.channels;
-  const rows = Math.max(1, Math.floor(bytesPerTask / rowBytes));
-  for (let row = 0; row < rect.height; row += rows) {
-    const part = { ...rect, y: rect.y + row, height: Math.min(rows, rect.height - row) };
-    pixels.set(extractRect(buffer, layout, part), row * rowBytes);
-    await nextTask();
+  if (rectByteLength(rect, layout.channels) <= captureBytesPerTask) {
+    return [extractRect(buffer, layout, rect)];
   }
-  return pixels;
+  const chunks: Uint8Array[] = [];
+  const rows = Math.max(1, Math.floor(captureBytesPerTask / (rect.width * layout.channels)));
+  for (let row = 0; row < rect.height; row += rows) {
+    await nextTask();
+    chunks.push(
+      extractRect(buffer, layout, {
+        ...rect,
+        y: rect.y + row,
+        height: Math.min(rows, rect.height - row),
+      }),
+    );
+  }
+  return chunks;
 }
 
 export async function applyRectInTasks(
@@ -245,15 +260,32 @@ export async function applyRectInTasks(
     : target;
 }
 
-/** A worker crash must not move a full deflate back to the editor thread. */
-export async function compressSnapshotInTasks(raw: Uint8Array): Promise<Uint8Array> {
+function joinChunks(chunks: readonly Uint8Array[]): Uint8Array {
+  if (chunks.length === 1) return chunks[0]!;
+  const result = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return result;
+}
+
+/** A worker crash must not move a full deflate or raw 4K allocation back to the editor. */
+export async function compressChunksInTasks(chunks: readonly Uint8Array[]): Promise<Uint8Array> {
   const blockSize = 128 * 1024;
-  if (raw.length <= blockSize || typeof Worker === 'undefined') return compressSnapshot(raw);
+  if (typeof Worker === 'undefined' || (chunks.length === 1 && chunks[0]!.length <= blockSize)) {
+    return compressSnapshot(joinChunks(chunks));
+  }
+
   const blocks: Uint8Array[] = [];
   const deflater = new Deflate({ level: SNAPSHOT_DEFLATE_LEVEL }, (block) => blocks.push(block));
-  for (let start = 0; start < raw.length; start += blockSize) {
-    deflater.push(raw.subarray(start, start + blockSize), start + blockSize >= raw.length);
-    await nextTask();
+  for (const [index, chunk] of chunks.entries()) {
+    for (let start = 0; start < chunk.length; start += blockSize) {
+      const end = start + blockSize;
+      deflater.push(chunk.subarray(start, end), index === chunks.length - 1 && end >= chunk.length);
+      await nextTask();
+    }
   }
   const compressed = new Uint8Array(blocks.reduce((total, block) => total + block.length, 0));
   let offset = 0;

@@ -1,8 +1,8 @@
 // Pixel compression and large undo/redo preparation. Live editor arrays are never detached.
 import {
   applyRectInTasks,
-  compressSnapshotInTasks,
-  extractRectInTasks,
+  compressChunksInTasks,
+  extractRectChunks,
   handleHistoryWorkerRequest,
   type BufferLayout,
   type HistoryWorkerRequest,
@@ -72,7 +72,7 @@ function run(
 /** Deflates `raw` in the worker, which takes ownership of its backing buffer. */
 export async function compressInWorker(raw: Uint8Array): Promise<Uint8Array> {
   const target = getWorker();
-  if (!target) return compressSnapshotInTasks(raw);
+  if (!target) return compressChunksInTasks([raw]);
   const owned =
     raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength
       ? raw
@@ -89,12 +89,20 @@ export async function compressHistoryRect(
   layout: BufferLayout,
   rect: PixelRect,
 ): Promise<Uint8Array> {
-  const raw = await extractRectInTasks(buffer, layout, rect);
+  const chunks = await extractRectChunks(buffer, layout, rect);
+  const target = getWorker();
+  if (!target) return compressChunksInTasks(chunks);
   try {
-    return await compressInWorker(raw);
+    return (await run(
+      { id: nextId++, op: 'compress-chunks', chunks },
+      target,
+      transferBuffers(chunks),
+    )) as Uint8Array;
   } catch {
-    const fallback = raw.byteLength > 0 ? raw : await extractRectInTasks(buffer, layout, rect);
-    return compressSnapshotInTasks(fallback);
+    const fallback = chunks.some((chunk) => chunk.buffer.byteLength === 0)
+      ? await extractRectChunks(buffer, layout, rect)
+      : chunks;
+    return compressChunksInTasks(fallback);
   }
 }
 
