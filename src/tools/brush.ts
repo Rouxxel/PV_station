@@ -6,7 +6,7 @@
 // binds them, because tool modules must not import the shortcut table (import cycle).
 
 import { parseHex } from '../core/color/convert';
-import type { BrushMode, Rgb8 } from '../core/brush/dabs';
+import type { BrushMode, BrushShape, Rgb8 } from '../core/brush/dabs';
 import { beginStroke, cancelStroke, endStroke, isStroking, strokeTo } from '../state/actions/paint';
 import type { Tool, ToolContext, ToolOption, ToolOptionValues, ToolPointer } from './types';
 
@@ -15,6 +15,17 @@ export const MAX_BRUSH_SIZE = 2500;
 
 /** Tools whose `size` option `[` / `]` step. */
 export const PAINT_TOOL_IDS: readonly string[] = ['brush', 'eraser'];
+
+const SHAPE_CHOICES: readonly { value: BrushShape; label: string }[] = [
+  { value: 'round', label: 'Round' },
+  { value: 'soft-round', label: 'Soft Round' },
+  { value: 'hard-round', label: 'Hard Round' },
+  { value: 'square', label: 'Square' },
+];
+
+export function paintBrushShape(options: ToolOptionValues): BrushShape {
+  return SHAPE_CHOICES.find(({ value }) => value === options.shape)?.value ?? 'round';
+}
 
 /** Size bands (upper bound, step) for `[` / `]`, as in Photoshop: 1 px up to 10, 10 up to 100… */
 const SIZE_STEPS: readonly (readonly [number, number])[] = [
@@ -42,6 +53,7 @@ export function stepBrushSize(size: number, direction: 1 | -1): number {
 /** Options shared by Brush and Eraser (percentages are stored as 0–100). */
 export function paintOptionsSchema(): ToolOption[] {
   return [
+    { type: 'select', key: 'shape', label: 'Shape', choices: SHAPE_CHOICES, default: 'round' },
     {
       type: 'number',
       key: 'size',
@@ -144,6 +156,7 @@ export function createPaintTool({ id, label, key, icon, cursor, mode }: PaintToo
         store: ctx.actions.store,
         brush: {
           size: paintBrushSize(options),
+          shape: paintBrushShape(options),
           hardness: percent(options.hardness, 100),
           opacity: percent(options.opacity, 100),
           flow: percent(options.flow, 100),

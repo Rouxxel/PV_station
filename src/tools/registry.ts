@@ -5,6 +5,7 @@
 import type { ShortcutBinding } from '../app/shortcuts';
 import { commit } from '../state/actions/history';
 import { getAppStore, type AppStore } from '../state/store';
+import { PAINT_TOOL_IDS } from './brush';
 import type {
   Tool,
   ToolActivationContext,
@@ -154,9 +155,13 @@ export function buildRegistry(
     }
     const stored = typeof value === 'number' ? clampNumber(option, value) : value;
     const { toolOptions } = store.getState();
-    store.setState({
-      toolOptions: { ...toolOptions, [id]: { ...storedOptions(store, id), [key]: stored } },
-    });
+    // Both paint tools subscribe to their own options record. Update the shared shape together.
+    const ids = key === 'shape' && PAINT_TOOL_IDS.includes(id) ? PAINT_TOOL_IDS : [id];
+    const nextOptions = { ...toolOptions };
+    for (const toolId of ids) {
+      nextOptions[toolId] = { ...storedOptions(store, toolId), [key]: stored };
+    }
+    store.setState({ toolOptions: nextOptions });
   }
 
   /** The tool a letter selects within `candidates` (tools of one slot sharing the letter). */

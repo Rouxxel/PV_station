@@ -235,6 +235,61 @@ test.describe('Brush and Eraser', () => {
     await expect(bar).toHaveAttribute('data-tool', 'eraser');
   });
 
+  test('shape presets paint distinct footprints and undo as one stroke', async ({ page }) => {
+    const id = await openFixture(page);
+    const bar = page.locator('[data-slot="options"]');
+    const shape = bar.getByRole('combobox', { name: 'Shape' });
+    const hardness = bar.getByRole('spinbutton', { name: 'Hardness' });
+    await page.keyboard.press('b');
+    await setOptions(page, 'brush', { size: 12, hardness: 24 });
+    await expect(shape).toHaveValue('round');
+    await expect(hardness).toHaveValue('24');
+    const before = await layerPixels(page);
+
+    for (const preset of ['Soft Round', 'Hard Round', 'Square']) {
+      await shape.selectOption({ label: preset });
+      await expect(hardness).toBeHidden();
+      await mouseStroke(page, id, [{ x: 10.5, y: 10.5 }]);
+      const pixels = await layerPixels(page);
+      expect(pixel(pixels, 10, 10)[3]).toBe(255);
+      expect(pixel(pixels, 14, 10)[3]).toBe(preset === 'Soft Round' ? 189 : 255);
+      expect(pixel(pixels, 15, 15)[3]).toBe(preset === 'Square' ? 255 : 0);
+      await settled(page);
+      await page.keyboard.press('Control+z');
+      expect(await layerPixels(page)).toEqual(before);
+      expect(await canUndo(page)).toBe(false);
+      await expect(shape.locator('option:checked')).toHaveText(preset);
+    }
+
+    await page.keyboard.press('e');
+    await expect(shape).toHaveValue('square');
+    await expect(bar.getByRole('spinbutton', { name: 'Size' })).toHaveValue('30');
+    await shape.selectOption({ label: 'Round' });
+    await expect(hardness).toHaveValue('100');
+    await page.locator('button[data-tool="brush"]').click();
+    await expect(shape).toHaveValue('round');
+    await expect(hardness).toHaveValue('24');
+  });
+
+  test('the Eraser uses the shared square footprint', async ({ page }) => {
+    const id = await openFixture(page, [150, 20, 50, 255]);
+    const shape = page.getByRole('combobox', { name: 'Shape' });
+    await page.keyboard.press('b');
+    await shape.selectOption({ label: 'Square' });
+    await page.locator('button[data-tool="eraser"]').click();
+    await expect(shape).toHaveValue('square');
+    await setOptions(page, 'eraser', { size: 12 });
+    const before = await layerPixels(page);
+    await mouseStroke(page, id, [{ x: 10.5, y: 10.5 }]);
+    const after = await layerPixels(page);
+    expect(pixel(after, 15, 15)[3]).toBe(0);
+    expect(pixel(after, 16, 15)[3]).toBe(255);
+    await settled(page);
+    await page.keyboard.press('Control+z');
+    expect(await layerPixels(page)).toEqual(before);
+    expect(await canUndo(page)).toBe(false);
+  });
+
   test('pen pressure changes the dab size only when pressure → size is on', async ({ page }) => {
     const id = await openFixture(page);
     await page.keyboard.press('b');
