@@ -52,7 +52,10 @@ import type { ResampleMethod } from '../core/geometry/resample.ts';
 import { docToClipMatrix, type Mat3, type Viewport } from '../core/geometry/viewport.ts';
 import { BrushEngine, type StrokeParams } from './brushEngine.ts';
 import { GpuCompositor, type CompositeCacheInput } from './compositor.ts';
-import { LiveAdjustmentPreviewPass } from './liveAdjustmentPreview.ts';
+import {
+  LiveAdjustmentPreviewPass,
+  type LiveExtendedAdjustmentLayer,
+} from './liveAdjustmentPreview.ts';
 import { createGlContext, type GlCapabilities, type GlContext } from './gl/context.ts';
 import {
   createProgram,
@@ -73,6 +76,7 @@ import {
 import { Resampler } from './resampler.ts';
 import { PRESENT_FRAGMENT_SHADER, PRESENT_VERTEX_SHADER } from './shaders/composite.glsl.ts';
 import { BLEND_MODE_INDEX, FILL_FRAGMENT_SHADER, FILL_SOURCE } from './shaders/fill.glsl.ts';
+import { MAX_LIVE_EXTENDED_SUFFIX } from './shaders/liveAdjustment.glsl.ts';
 
 /** What an overlay pass gets to draw with, onto the default framebuffer after the composite. */
 export interface OverlayPassContext {
@@ -191,6 +195,7 @@ function withAdjustmentPreview(
 interface LiveAdjustmentPlan {
   readonly index: number;
   readonly adjustment: AdjustmentLayer;
+  readonly extendedSuffix: readonly LiveExtendedAdjustmentLayer[];
   /** The one visible simple pixel layer above the adjustment, or null when there is none. */
   readonly pixel: PixelLayer | null;
 }
@@ -199,6 +204,7 @@ interface PreparedLiveAdjustment {
   readonly below: PooledTexture | null;
   readonly adjustment: AdjustmentLayer;
   readonly adjustmentMask: PooledTexture | null;
+  readonly extendedSuffix: readonly LiveExtendedAdjustmentLayer[];
   readonly pixel: PixelLayer | null;
   readonly pixelTexture: PooledTexture | null;
   readonly pixelMask: PooledTexture | null;
@@ -213,10 +219,21 @@ function outsideDocument(layer: PixelLayer, doc: Document): boolean {
   );
 }
 
+function isNormalUnmaskedExtended(layer: AdjustmentLayer): layer is LiveExtendedAdjustmentLayer {
+  switch (layer.adjustment.type) {
+    case 'hsl':
+    case 'curves':
+    case 'levels':
+    case 'exposure':
+      return false;
+    default:
+      return layer.blendMode === 'normal' && !layer.mask?.enabled;
+  }
+}
+
 /**
- * The conservative shape supported by the screen-space live preview: the edited adjustment is
- * a root-level, unclipped participant and the visible suffix above it is at most one simple,
- * unclipped pixel layer. Anything richer falls back to the always-correct document-space walk.
+ * The screen-space path supports one simple trailing pixel layer, or a bounded sequence of
+ * normal, unmasked extended adjustments. Groups and clipping remain on the document-space walk.
  */
 function liveAdjustmentPlan(
   layers: readonly Layer[],
@@ -232,19 +249,32 @@ function liveAdjustmentPlan(
   };
 
   let pixel: PixelLayer | null = null;
+  const extendedSuffix: LiveExtendedAdjustmentLayer[] = [];
   for (let above = index + 1; above < layers.length; above++) {
     const candidate = layers[above]!;
     // Clipping-chain membership is structural even when the clipped member itself is hidden:
     // the member still makes its nearest unclipped base composite through the chain path. Groups
-    // and further adjustment layers need the general compositing walk too.
-    if (candidate.clipped || candidate.kind !== 'pixel') return null;
+    // need the general compositing walk too.
+    if (candidate.clipped || candidate.kind === 'group') return null;
     if (!candidate.visible) continue;
-    if (!Number.isInteger(candidate.offsetX) || !Number.isInteger(candidate.offsetY)) return null;
-    if (candidate.opacity <= 0 || outsideDocument(candidate, doc)) continue;
-    if (pixel) return null;
-    pixel = candidate;
+    if (candidate.kind === 'adjustment') {
+      if (
+        pixel ||
+        !isNormalUnmaskedExtended(adjustment) ||
+        !isNormalUnmaskedExtended(candidate) ||
+        extendedSuffix.length >= MAX_LIVE_EXTENDED_SUFFIX
+      ) {
+        return null;
+      }
+      extendedSuffix.push(candidate);
+    } else {
+      if (!Number.isInteger(candidate.offsetX) || !Number.isInteger(candidate.offsetY)) return null;
+      if (candidate.opacity <= 0 || outsideDocument(candidate, doc)) continue;
+      if (pixel || extendedSuffix.length > 0) return null;
+      pixel = candidate;
+    }
   }
-  return { index, adjustment, pixel };
+  return { index, adjustment, extendedSuffix, pixel };
 }
 
 /** The changed pixels of a finished stroke, in the buffer's own space. */
@@ -487,8 +517,8 @@ export class Renderer {
   /**
    * Resolves the screen-space live adjustment fast path, or returns null so the caller uses the
    * document-space composite. The fast path is deliberately narrow: no stroke/transform session,
-   * no mask view, a root-level adjustment and at most one simple pixel layer above it. It still
-   * uses the same cache key input as the normal walk, so any content change below the edit
+   * no mask view, a root-level adjustment and a supported suffix. It still uses the same
+   * cache key input as the normal walk, so any content change below the edit
    * rebuilds the borrowed prefix instead of sampling stale pixels.
    */
   private prepareLiveAdjustmentPreview(
@@ -508,6 +538,8 @@ export class Renderer {
     }
     const plan = liveAdjustmentPlan(doc.layers, preview, doc);
     if (!plan) return null;
+    // Repeated shader rounding near RGBA8 ties can diverge from UNORM8 render-target writes.
+    if (state.pool.floatFallback && plan.extendedSuffix.length > 0) return null;
 
     const textures = this.requireBuffers();
     const uploadsBefore = textures.uploads;
@@ -548,6 +580,7 @@ export class Renderer {
         below,
         adjustment: plan.adjustment,
         adjustmentMask: requireMask(plan.adjustment),
+        extendedSuffix: plan.extendedSuffix,
         pixel: plan.pixel,
         pixelTexture,
         pixelMask,
@@ -603,6 +636,7 @@ export class Renderer {
         below: livePreview.below,
         adjustment: livePreview.adjustment,
         adjustmentMask: livePreview.adjustmentMask,
+        extendedSuffix: livePreview.extendedSuffix,
         pixel:
           livePreview.pixel && livePreview.pixelTexture
             ? {

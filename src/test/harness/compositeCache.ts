@@ -10,6 +10,8 @@ import {
   defaultHslParams,
   defaultLevelsParams,
 } from '../../core/adjustments/types.ts';
+import { defaultExtendedAdjustment } from '../../core/adjustments/extended.ts';
+import { EXTENDED_ADJUSTMENT_CASES } from '../fixtures/adjustments/extendedCases.ts';
 import { defaultBrushParams, type Dab } from '../../core/brush/dabs.ts';
 import type {
   AdjustmentLayer,
@@ -172,6 +174,7 @@ function strokePreviewStack(): Stack {
       opacity: 0.85,
       mask: { buffer: 'exposure-mask', enabled: true },
     }),
+    adjustment('top-vignette', { type: 'vignette', params: { amount: 82 } }),
     pixelLayer('top', {
       width: WIDTH,
       height: HEIGHT,
@@ -506,19 +509,27 @@ export function strokePreviewByteIdentical(): StrokePreviewIdentityResult {
   }
 }
 
+function committedLiveAdjustment(type: AdjustmentParams['type']): AdjustmentParams {
+  switch (type) {
+    case 'hsl':
+      return hsl(10);
+    case 'curves':
+      return { type, params: defaultCurvesParams() };
+    case 'levels':
+      return { type, params: defaultLevelsParams() };
+    case 'exposure':
+      return { type, params: defaultExposureParams() };
+    default:
+      return defaultExtendedAdjustment(type);
+  }
+}
+
 function livePreviewStack(
   type: AdjustmentParams['type'],
   extraSuffix = false,
   hiddenClipped = false,
 ): Stack {
-  const committed: AdjustmentLayer['adjustment'] =
-    type === 'hsl'
-      ? hsl(10)
-      : type === 'curves'
-        ? { type, params: defaultCurvesParams() }
-        : type === 'levels'
-          ? { type, params: defaultLevelsParams() }
-          : { type, params: defaultExposureParams() };
+  const committed = committedLiveAdjustment(type);
   const layers: Layer[] = [
     pixelLayer('base', { width: WIDTH, height: HEIGHT }),
     pixelLayer('mid', {
@@ -634,6 +645,18 @@ function livePreviewAdjustment(
     }
     case 'exposure':
       return { type, params: { exposure: 0.45 + step * 0.3, offset: 0.008, gamma: 1.12 } };
+    case 'splitTone':
+      return {
+        type,
+        params: {
+          shadowHue: 230,
+          shadowAmount: 50 + step * 40,
+          highlightHue: 63,
+          highlightAmount: 52,
+        },
+      };
+    default:
+      return { type, params: { amount: 40 + step * 48 } };
   }
 }
 
@@ -658,14 +681,13 @@ function renderLivePreviewRun(
   type: AdjustmentParams['type'],
   compositeCache: boolean,
   forceRgba8: boolean,
-  extraSuffix: boolean,
-  hiddenClipped = false,
+  stack: Stack = livePreviewStack(type),
 ): LiveRenderRun {
   const renderer = new Renderer({ passes: [], compositeCache, forceRgba8 });
   const canvas = document.createElement('canvas');
   renderer.attach(canvas);
   try {
-    const { layers, buffers } = livePreviewStack(type, extraSuffix, hiddenClipped);
+    const { layers, buffers } = stack;
     renderer.setDocument(documentOf(WIDTH, HEIGHT, layers), buffers);
     renderer.setViewport(
       createViewport({
@@ -698,7 +720,7 @@ function renderLivePreviewRun(
 }
 
 export interface LiveAdjustmentPreviewIdentityResult {
-  /** Four adjustment types in both intermediate precision modes. */
+  /** All adjustment types in both intermediate precision modes. */
   cases: number;
   mismatches: string[];
   fastFirstDraws: number[];
@@ -720,7 +742,13 @@ export interface LiveAdjustmentPreviewIdentityResult {
  * general compositing walk and remain byte-identical there as well.
  */
 export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdentityResult {
-  const types: readonly AdjustmentParams['type'][] = ['hsl', 'curves', 'levels', 'exposure'];
+  const types: readonly AdjustmentParams['type'][] = [
+    'hsl',
+    'curves',
+    'levels',
+    'exposure',
+    ...Object.values(EXTENDED_ADJUSTMENT_CASES).map(({ adjustment }) => adjustment.type),
+  ];
   const mismatches: string[] = [];
   const fastFirstDraws: number[] = [];
   const fastSecondDraws: number[] = [];
@@ -730,8 +758,8 @@ export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdent
   for (const type of types) {
     for (const forceRgba8 of [false, true]) {
       const label = `${type}${forceRgba8 ? ' rgba8' : ' rgba16f'}`;
-      const fast = renderLivePreviewRun(type, true, forceRgba8, false);
-      const control = renderLivePreviewRun(type, false, forceRgba8, false);
+      const fast = renderLivePreviewRun(type, true, forceRgba8);
+      const control = renderLivePreviewRun(type, false, forceRgba8);
       const firstMismatch = byteMismatch(`${label} first`, fast.first, control.first);
       const secondMismatch = byteMismatch(`${label} second`, fast.second, control.second);
       if (firstMismatch) mismatches.push(firstMismatch);
@@ -744,8 +772,9 @@ export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdent
     }
   }
 
-  const fallbackFast = renderLivePreviewRun('hsl', true, false, true);
-  const fallbackControl = renderLivePreviewRun('hsl', false, false, true);
+  const extraSuffix = livePreviewStack('hsl', true);
+  const fallbackFast = renderLivePreviewRun('hsl', true, false, extraSuffix);
+  const fallbackControl = renderLivePreviewRun('hsl', false, false, extraSuffix);
   const fallbackMismatch = byteMismatch(
     'fallback second',
     fallbackFast.second,
@@ -753,8 +782,9 @@ export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdent
   );
   if (fallbackMismatch) mismatches.push(fallbackMismatch);
 
-  const hiddenClippedFast = renderLivePreviewRun('hsl', true, false, false, true);
-  const hiddenClippedControl = renderLivePreviewRun('hsl', false, false, false, true);
+  const hiddenClipped = livePreviewStack('hsl', false, true);
+  const hiddenClippedFast = renderLivePreviewRun('hsl', true, false, hiddenClipped);
+  const hiddenClippedControl = renderLivePreviewRun('hsl', false, false, hiddenClipped);
   const hiddenClippedMismatch = byteMismatch(
     'hidden clipped suffix second',
     hiddenClippedFast.second,
@@ -774,6 +804,85 @@ export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdent
     hiddenClippedFastSecondDraws: hiddenClippedFast.secondDraws,
     hiddenClippedControlSecondDraws: hiddenClippedControl.secondDraws,
   };
+}
+
+export function extendedSuffixPreviewByteIdentical(): {
+  label: string;
+  mismatches: string[];
+  expectedFastPath: boolean;
+  secondDraws: number;
+  controlSecondDraws: number;
+}[] {
+  const { buffers } = livePreviewStack('contrast');
+  const base = pixelLayer('base', { width: WIDTH, height: HEIGHT });
+  return (['unmasked', 'masked', 'blended'] as const).flatMap((scenario) => {
+    const layers = [
+      base,
+      ...Object.values(EXTENDED_ADJUSTMENT_CASES).map(({ adjustment: value }, index) =>
+        adjustment(index === 0 ? 'adj-live' : value.type, value, {
+          opacity: 0.53 + index * 0.05,
+          mask:
+            scenario === 'masked' && value.type === 'warmth'
+              ? { enabled: true, buffer: 'mid-mask' }
+              : null,
+          blendMode: scenario === 'blended' && value.type === 'fade' ? 'screen' : 'normal',
+        }),
+      ),
+    ];
+    return [false, true].map((forceRgba8) => {
+      const label = `${scenario} ${forceRgba8 ? 'rgba8' : 'rgba16f'}`;
+      const actual = renderLivePreviewRun('contrast', true, forceRgba8, { layers, buffers });
+      const control = renderLivePreviewRun('contrast', false, forceRgba8, { layers, buffers });
+      const mismatches = [
+        byteMismatch(`${label} first`, actual.first, control.first),
+        byteMismatch(`${label} second`, actual.second, control.second),
+      ].filter((value) => value !== null);
+      if (!byteMismatch(label, control.first, control.second)) {
+        mismatches.push(`${label} fixture produced identical frames for different Contrast values`);
+      }
+      return {
+        label,
+        mismatches,
+        expectedFastPath: scenario === 'unmasked' && !forceRgba8,
+        secondDraws: actual.secondDraws,
+        controlSecondDraws: control.secondDraws,
+      };
+    });
+  });
+}
+
+/** Replacing each extended layer's parameters must invalidate retained composite results. */
+export function extendedAdjustmentCacheEdits(): { edited: string[]; failures: string[] } {
+  const cached = new Renderer({ passes: [] });
+  const uncached = new Renderer({ passes: [], compositeCache: false });
+  cached.attach(document.createElement('canvas'));
+  uncached.attach(document.createElement('canvas'));
+  try {
+    const { buffers } = baseStack();
+    const base = pixelLayer('base', { width: WIDTH, height: HEIGHT });
+    const edited: string[] = [];
+    const failures: string[] = [];
+    const render = (renderer: Renderer, layer: AdjustmentLayer): number[] => {
+      renderer.setDocument(documentOf(WIDTH, HEIGHT, [base, layer]), buffers);
+      return Array.from(renderer.readComposite());
+    };
+    for (const { adjustment: maximum } of Object.values(EXTENDED_ADJUSTMENT_CASES)) {
+      const neutral = adjustment('edited', defaultExtendedAdjustment(maximum.type));
+      const initial = render(cached, neutral);
+      const updated = withParams(neutral, maximum);
+      const actual = render(cached, updated);
+      const expected = render(uncached, updated);
+      const mismatch = byteMismatch(maximum.type, actual, expected);
+      if (mismatch) failures.push(mismatch);
+      if (byteMismatch(maximum.type, initial, expected)) edited.push(maximum.type);
+      const restored = byteMismatch(`${maximum.type} restored`, render(cached, neutral), initial);
+      if (restored) failures.push(restored);
+    }
+    return { edited, failures };
+  } finally {
+    cached.dispose();
+    uncached.dispose();
+  }
 }
 
 export interface DragFrame {

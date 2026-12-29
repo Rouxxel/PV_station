@@ -37,11 +37,20 @@ import { commit } from './history';
 import { commitStructure, refuse } from './layers';
 
 /** Names used for new adjustment layers and panel headings. */
-export const ADJUSTMENT_LAYER_NAMES: Readonly<Record<AdjustmentType, string>> = {
+export const ADJUSTMENT_LAYER_NAMES: Readonly<Record<AdjustmentParams['type'], string>> = {
   hsl: 'HSL',
   curves: 'Curves',
   levels: 'Levels',
   exposure: 'Exposure',
+  contrast: 'Contrast',
+  highlights: 'Highlights',
+  shadows: 'Shadows',
+  lux: 'Lux',
+  warmth: 'Warmth',
+  tint: 'Tint',
+  splitTone: 'Split Tone',
+  fade: 'Fade',
+  vignette: 'Vignette',
 };
 
 /** The parameter object of any adjustment layer (without its type tag). */
@@ -184,6 +193,8 @@ function typedAdjustment(
         throw new TypeError('Params do not describe an Exposure adjustment');
       }
       return { type, params: clone(params) };
+    default:
+      throw new TypeError(`Editing ${type} parameters is not supported`);
   }
 }
 
@@ -263,11 +274,7 @@ interface PreviewIdentity {
 }
 
 /** The render-only parameter override of a live adjustment control gesture. */
-export type LiveAdjustmentPreview =
-  | (PreviewIdentity & { readonly type: 'hsl'; readonly params: HslParams })
-  | (PreviewIdentity & { readonly type: 'curves'; readonly params: CurvesParams })
-  | (PreviewIdentity & { readonly type: 'levels'; readonly params: LevelsParams })
-  | (PreviewIdentity & { readonly type: 'exposure'; readonly params: ExposureParams });
+export type LiveAdjustmentPreview = PreviewIdentity & Readonly<AdjustmentParams>;
 
 interface AdjustmentPreviewState {
   readonly preview: LiveAdjustmentPreview | null;

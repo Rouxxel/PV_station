@@ -323,6 +323,20 @@ describe('compositeDocument: adjustment layers', () => {
     return compositeDocument(doc, buffers);
   }
 
+  it('measures Vignette from document pixel centers even for a nonzero-origin crop', () => {
+    const doc = documentOf(4, 3, [
+      pixelLayer('base', { width: 4, height: 3 }),
+      adjustment('vignette', { type: 'vignette', params: { amount: 100 } }),
+    ]);
+    const buffers = buffersOf({ 'base-pixels': solidRgba(4, 3, [128, 255, 0, 123]) });
+    const cropped = compositeDocument(doc, buffers, {
+      rect: { x: 2, y: 1, width: 2, height: 2 },
+    });
+    expect(straight(cropped)).toEqual([
+      128, 255, 0, 123, 80, 159, 0, 123, 93, 186, 0, 123, 0, 0, 0, 123,
+    ]);
+  });
+
   it('applies each of the four adjustment types to the composite below it', () => {
     const hsl = defaultHslParams();
     hsl.master.hue = 120;

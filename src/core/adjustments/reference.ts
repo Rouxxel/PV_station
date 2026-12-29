@@ -16,7 +16,7 @@
 // per-channel LUTs therefore re-quantizes only already-integer values, which is exact.
 
 import { buildCurveLut } from './curves';
-import type { AdjustmentParams } from '../document/types';
+import type { CoreAdjustmentParams } from '../document/types';
 import type {
   CurvesParams,
   ExposureParams,
@@ -276,7 +276,7 @@ export function applyExposure(r: number, g: number, b: number, params: ExposureP
  */
 export function adjustBlock(
   pixels: Uint8ClampedArray | Uint8Array,
-  adjustment: AdjustmentParams,
+  adjustment: CoreAdjustmentParams,
 ): Uint8ClampedArray {
   if (pixels.length % 4 !== 0) {
     throw new RangeError(`Pixel block length ${pixels.length} is not a multiple of 4`);

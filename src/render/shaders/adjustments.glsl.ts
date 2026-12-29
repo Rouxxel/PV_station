@@ -20,6 +20,15 @@ export const ADJUSTMENT_TYPE_INDEX: Readonly<Record<AdjustmentParams['type'], nu
     curves: 1,
     levels: 2,
     exposure: 3,
+    contrast: 4,
+    highlights: 5,
+    shadows: 6,
+    lux: 7,
+    warmth: 8,
+    tint: 9,
+    splitTone: 10,
+    fade: 11,
+    vignette: 12,
   });
 
 /** Uniform names of the six HSL range vec3s, keyed like `HslParams.ranges`. */
@@ -85,6 +94,11 @@ uniform vec2 u_levelsBOut;
 
 // Exposure: vec3(exposure, offset, gamma).
 uniform vec3 u_exposure;
+
+// Extended adjustments: normalized strength, or the two strength-weighted Split Tone tints.
+uniform float u_amount;
+uniform vec3 u_splitToneShadow;
+uniform vec3 u_splitToneHighlight;
 
 out vec4 outColor;
 
@@ -220,13 +234,94 @@ vec3 adjustExposure(vec3 colour) {
   return clamp(vec3(exposureChannel(colour.r), exposureChannel(colour.g), exposureChannel(colour.b)), 0.0, 255.0);
 }
 
-vec3 adjustStraight(vec3 colour) {
+// --- Extended adjustments (straight RGB in 0..1, matching core/adjustments/extended.ts) --------
+
+const float RED_LUMA = 0.2126;
+const float GREEN_LUMA = 0.7152;
+const float BLUE_LUMA = 0.0722;
+
+float luminance(vec3 rgb) {
+  return rgb.g + RED_LUMA * (rgb.r - rgb.g) + BLUE_LUMA * (rgb.b - rgb.g);
+}
+
+vec3 shiftTonalRange(vec3 rgb, float amount, bool highlights) {
+  float luma = luminance(rgb);
+  float weight = highlights ? luma : 1.0 - luma;
+  float target = amount >= 0.0 ? 1.0 : 0.0;
+  return rgb + 0.3 * abs(amount) * weight * weight * (target - luma);
+}
+
+vec3 adjustLux(vec3 rgb, float amount) {
+  float luma = luminance(rgb);
+  float inv = 1.0 - luma;
+  float lumaSquared = luma * luma;
+  float midtones = 16.0 * lumaSquared * inv * inv;
+  float shadowLift = 0.8 * luma * inv * inv * inv;
+  float contrast = 0.25 * (luma - 0.5) * midtones;
+  float highlightRollOff = 0.35 * lumaSquared * lumaSquared * inv;
+  float mappedLuma = clamp(luma + amount * (shadowLift + contrast - highlightRollOff), 0.0, 1.0);
+
+  float high = max(rgb.r, max(rgb.g, rgb.b));
+  float low = min(rgb.r, min(rgb.g, rgb.b));
+  float highOffset = high - luma;
+  float lowOffset = luma - low;
+  float scale = 1.0 + 0.25 * amount * midtones * (1.0 - (high - low));
+  if (highOffset > 0.0) scale = min(scale, (1.0 - mappedLuma) / highOffset);
+  if (lowOffset > 0.0) scale = min(scale, mappedLuma / lowOffset);
+  return mappedLuma + (rgb - luma) * scale;
+}
+
+vec3 adjustSplitTone(vec3 rgb, vec3 shadowTint, vec3 highlightTint) {
+  float luma = luminance(rgb);
+  float inv = 1.0 - luma;
+  return rgb + luma * inv * (inv * shadowTint + luma * highlightTint);
+}
+
+vec3 adjustExtended(
+  vec3 rgb, ivec2 docPixel, ivec2 docSize, int adjustmentType, float amount,
+  vec3 shadowTint, vec3 highlightTint
+) {
+  float positiveAmount = max(0.0, amount);
+  switch (adjustmentType) {
+    case ${ADJUSTMENT_TYPE_INDEX.contrast}:
+      return (rgb - 0.5) * (1.0 + amount) + 0.5;
+    case ${ADJUSTMENT_TYPE_INDEX.highlights}:
+      return shiftTonalRange(rgb, amount, true);
+    case ${ADJUSTMENT_TYPE_INDEX.shadows}:
+      return shiftTonalRange(rgb, amount, false);
+    case ${ADJUSTMENT_TYPE_INDEX.lux}:
+      return adjustLux(rgb, positiveAmount);
+    case ${ADJUSTMENT_TYPE_INDEX.warmth}:
+      return rgb + 0.15 * amount * vec3(1.0, -(RED_LUMA - BLUE_LUMA) / GREEN_LUMA, -1.0);
+    case ${ADJUSTMENT_TYPE_INDEX.tint}:
+      return rgb + 0.15 * amount * vec3(1.0, -(RED_LUMA + BLUE_LUMA) / GREEN_LUMA, 1.0);
+    case ${ADJUSTMENT_TYPE_INDEX.splitTone}:
+      return adjustSplitTone(rgb, shadowTint, highlightTint);
+    case ${ADJUSTMENT_TYPE_INDEX.fade}: {
+      vec3 inv = 1.0 - rgb;
+      return rgb + 0.25 * positiveAmount * inv * inv;
+    }
+    case ${ADJUSTMENT_TYPE_INDEX.vignette}: {
+      // Document pixel centers in both the full-document and screen-space passes.
+      vec2 centered = 2.0 * (vec2(docPixel) + 0.5) / vec2(docSize) - 1.0;
+      float falloff = smoothstep(0.25, 1.0, dot(centered, centered));
+      return rgb * (1.0 - positiveAmount * falloff);
+    }
+    default:
+      return rgb;
+  }
+}
+
+vec3 adjustStraight(vec3 rgb, ivec2 docPixel, ivec2 docSize) {
   switch (u_adjustmentType) {
-    case 0: return adjustHsl(colour);
-    case 1: return adjustCurves(colour);
-    case 2: return adjustLevels(colour);
-    case 3: return adjustExposure(colour);
-    default: return colour;
+    case ${ADJUSTMENT_TYPE_INDEX.hsl}: return adjustHsl(rgb * 255.0) / 255.0;
+    case ${ADJUSTMENT_TYPE_INDEX.curves}: return adjustCurves(rgb * 255.0) / 255.0;
+    case ${ADJUSTMENT_TYPE_INDEX.levels}: return adjustLevels(rgb * 255.0) / 255.0;
+    case ${ADJUSTMENT_TYPE_INDEX.exposure}: return adjustExposure(rgb * 255.0) / 255.0;
+    default:
+      return adjustExtended(
+        rgb, docPixel, docSize, u_adjustmentType, u_amount, u_splitToneShadow, u_splitToneHighlight
+      );
   }
 }
 
@@ -241,10 +336,10 @@ void main() {
     return;
   }
 
-  // Un-premultiply, adjust in straight 0..255 space, then reapply the backdrop alpha. The
+  // Un-premultiply, adjust in straight colour space, then reapply the backdrop alpha. The
   // adjusted colour is the source of B(cb, ca); alpha itself never changes.
   vec3 cb = clamp(backdrop.rgb / ab, 0.0, 1.0);
-  vec3 ca = clamp(adjustStraight(cb * 255.0) / 255.0, 0.0, 1.0);
+  vec3 ca = clamp(adjustStraight(cb, docPixel, textureSize(u_backdrop, 0)), 0.0, 1.0);
   vec3 blended = vec3(blendChannel(cb.r, ca.r), blendChannel(cb.g, ca.g), blendChannel(cb.b, ca.b));
   vec3 adjustedPremultiplied = ab * blended;
   outColor = vec4(mix(backdrop.rgb, adjustedPremultiplied, k), ab);

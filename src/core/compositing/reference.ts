@@ -42,6 +42,7 @@
 
 import { applyExposure, applyHsl, applyLevels, type Rgb } from '../adjustments/reference';
 import { buildCurveLut } from '../adjustments/curves';
+import { prepareExtendedAdjustment, type MutableRgb } from '../adjustments/extended';
 import { BLEND_FUNCTIONS } from '../blend/blendModes';
 import type {
   AdjustmentLayer,
@@ -406,7 +407,7 @@ function compositeClippedPixelLayer(
   }
 }
 
-type AdjustmentKernel = (r: number, g: number, b: number) => Rgb;
+type AdjustmentKernel = (r: number, g: number, b: number, x: number, y: number) => Rgb;
 
 /**
  * Per-pixel adjustment function in straight 0..255 space. Curves is hoisted through the same
@@ -442,6 +443,14 @@ function adjustmentKernel(adjustment: AdjustmentParams): AdjustmentKernel {
       const params = adjustment.params;
       return (r, g, b) => applyExposure(r, g, b, params);
     }
+    default: {
+      const apply = prepareExtendedAdjustment(adjustment);
+      const out: MutableRgb = [0, 0, 0];
+      return (r, g, b, x, y) => {
+        apply(r, g, b, x, y, out);
+        return out;
+      };
+    }
   }
 }
 
@@ -465,6 +474,7 @@ function compositeAdjustmentLayer(
   const blend = BLEND_FUNCTIONS[layer.blendMode];
 
   for (let y = rect.y; y < rect.y + rect.height; y++) {
+    const ny = (y + 0.5) / canvas.height;
     for (let x = rect.x; x < rect.x + rect.width; x++) {
       const k = opacity * maskValueAt(mask, canvas, x, y);
       if (k === 0) continue;
@@ -473,7 +483,7 @@ function compositeAdjustmentLayer(
       if (ab <= 0) continue;
 
       const cb: Rgb = [out[dst]! / ab, out[dst + 1]! / ab, out[dst + 2]! / ab];
-      const adjusted = adjust(cb[0] * 255, cb[1] * 255, cb[2] * 255);
+      const adjusted = adjust(cb[0] * 255, cb[1] * 255, cb[2] * 255, (x + 0.5) / canvas.width, ny);
       for (let c = 0; c < 3; c++) {
         const ca = adjusted[c]! / 255;
         const adjustedPremultiplied = ab * blend(cb[c]!, ca);

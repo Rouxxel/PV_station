@@ -1,9 +1,20 @@
 // Uniform packing shared by the document-space adjustment pass and the live-preview fast path.
 
+import { tintVector } from '../core/adjustments/extended.ts';
 import type { LevelsChannel } from '../core/adjustments/types.ts';
 import type { AdjustmentLayer } from '../core/document/types.ts';
 import type { Program } from './gl/program.ts';
 import { ADJUSTMENT_TYPE_INDEX, HSL_RANGE_UNIFORM } from './shaders/adjustments.glsl.ts';
+
+export function normalizedAmount(amount: number): number {
+  return Math.min(1, Math.max(-1, amount / 100));
+}
+
+export function strengthWeightedTint(hue: number, amount: number): [number, number, number] {
+  const [r, g, b] = tintVector(hue);
+  const strength = Math.max(0, normalizedAmount(amount));
+  return [r * strength, g * strength, b * strength];
+}
 
 /** Sets the numeric uniforms of one adjustment layer (Curves textures are bound by the draw). */
 export function setAdjustmentUniforms(
@@ -54,5 +65,16 @@ export function setAdjustmentUniforms(
     case 'curves':
       // Curves parameters are exact byte LUT textures, not numeric uniforms.
       break;
+    case 'splitTone': {
+      const { highlightHue, highlightAmount, shadowHue, shadowAmount } = adjustment.params;
+      const setTint = (uniform: string, hue: number, amount: number): void => {
+        gl.uniform3f(program.uniform(uniform), ...strengthWeightedTint(hue, amount));
+      };
+      setTint('u_splitToneShadow', shadowHue, shadowAmount);
+      setTint('u_splitToneHighlight', highlightHue, highlightAmount);
+      break;
+    }
+    default:
+      gl.uniform1f(program.uniform('u_amount'), normalizedAmount(adjustment.params.amount));
   }
 }

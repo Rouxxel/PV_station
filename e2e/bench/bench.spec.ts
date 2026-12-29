@@ -3,6 +3,7 @@ import {
   BENCH_HEIGHT,
   BENCH_WIDTH,
   benchmarkDocumentSpec,
+  extendedAdjustmentDocumentSpec,
   FRAME_TIME_THRESHOLD_MS,
   formatMiB,
   formatMetricTable,
@@ -23,6 +24,7 @@ import {
 import type { Document, Layer } from '../../src/core/document/types.ts';
 
 // The page imports the app's own modules from the dev server (same instances the app uses).
+type AdjustmentsModule = typeof import('../../src/state/actions/adjustments.ts');
 type DocumentsModule = typeof import('../../src/state/actions/documents.ts');
 type FileMenuModule = typeof import('../../src/app/menu/items/file-io.ts');
 type FillModule = typeof import('../../src/state/actions/fill.ts');
@@ -309,7 +311,7 @@ async function closeActiveDocument(page: Page): Promise<void> {
   });
 }
 
-/** Builds and opens the exact PRD §4 layer structure in the running app. */
+/** Builds and opens a deterministic 4K document variant in the running app. */
 async function openBenchmarkDocument(page: Page, spec: BenchDocumentSpec): Promise<string> {
   const id = await page.evaluate(async (documentSpec) => {
     const documents = (await import(
@@ -843,6 +845,88 @@ async function measureInstrumentFloor(page: Page): Promise<{ p95: number; sample
   for (let i = 1; i < unique.length; i++) intervals.push(unique[i]! - unique[i - 1]!);
   return { p95: percentile95(intervals), samples: intervals.length };
 }
+
+async function measureExtendedAdjustmentDrag(
+  page: Page,
+  docId: string,
+  type: 'vignette' | 'contrast',
+): Promise<{ p95: number; samples: number; driverP95: number; longestDriverInterval: number }> {
+  const capture = await page.evaluate(
+    async ({ docId, type, steps }) => {
+      const { adjustmentPreviewStore } = (await import(
+        '/src/state/actions/adjustments.ts' as string
+      )) as AdjustmentsModule;
+      const bench = window.__pvBench!;
+      const nextFrame = (): Promise<number> =>
+        new Promise((resolve) => requestAnimationFrame(resolve));
+      const driverIntervals: number[] = [];
+      bench.frames.length = 0;
+
+      // The extended controls are a separate feature. Inject render-only parameters through
+      // the production canvas subscription, once per available frame, as a drag would.
+      let previousFrame = await nextFrame();
+      try {
+        for (let i = 0; i < steps; i++) {
+          const cycle = i % 48;
+          const amount = 20 + (cycle < 24 ? cycle : 48 - cycle) * 2;
+          adjustmentPreviewStore.setState({
+            preview: { docId, layerId: `adj-${type}`, type, params: { amount } },
+          });
+          const frame = await nextFrame();
+          driverIntervals.push(frame - previousFrame);
+          previousFrame = frame;
+        }
+        return { frames: [...bench.frames], driverIntervals };
+      } finally {
+        adjustmentPreviewStore.setState({ preview: null });
+        await nextFrame();
+        await nextFrame();
+      }
+    },
+    { docId, type, steps: GESTURE_STEPS },
+  );
+  const rendered = renderedFrameIntervals(capture.frames);
+  return {
+    p95: percentile95(rendered),
+    samples: rendered.length,
+    driverP95: percentile95(capture.driverIntervals),
+    longestDriverInterval: Math.max(...capture.driverIntervals),
+  };
+}
+
+test('F-13 nine extended adjustments on a 4K document', async ({ page }) => {
+  await isolateOrigin(page);
+  await installFrameProbe(page);
+  await page.goto('/');
+  await expect(page.getByRole('menubar')).toBeVisible();
+  await page.bringToFront();
+  const docId = await openBenchmarkDocument(page, extendedAdjustmentDocumentSpec());
+  const gpu = await gpuRendererName(page);
+  const before = await measureInstrumentFloor(page);
+  // Editing the top Vignette reuses all eight preceding adjustments from the prefix cache
+  // after the first draw. Editing bottom Contrast evaluates all nine effects per screen pixel.
+  const vignette = await measureExtendedAdjustmentDrag(page, docId, 'vignette');
+  const between = await measureInstrumentFloor(page);
+  const contrast = await measureExtendedAdjustmentDrag(page, docId, 'contrast');
+  const after = await measureInstrumentFloor(page);
+  console.log(
+    `[bench] F-13 ${gpu} | idle p95 before ${formatMs(before.p95)} / between ${formatMs(between.p95)} / after ${formatMs(after.p95)}`,
+  );
+  for (const [label, data] of [
+    ['top Vignette, cached prefix', vignette],
+    ['bottom Contrast, nine screen-space effects', contrast],
+  ] as const) {
+    console.log(
+      `[bench] ${label}: p95 ${formatMs(data.p95)} (${data.samples} intervals), driver p95 ${formatMs(data.driverP95)}, longest ${formatMs(data.longestDriverInterval)}`,
+    );
+    expect(data.samples).toBeGreaterThanOrEqual(30);
+    expect(data.longestDriverInterval, `${label} drag must stay unthrottled`).toBeLessThan(500);
+  }
+  const floorP95 = Math.max(before.p95, between.p95, after.p95);
+  expect(floorP95, 'idle rAF must remain at display cadence').toBeLessThan(25);
+  expect(frameTimePasses(vignette.p95, floorP95), 'top-layer live drag frame budget').toBe(true);
+  expect(frameTimePasses(contrast.p95, floorP95), 'all-nine live drag frame budget').toBe(true);
+});
 
 test('PRD §4 performance benchmark', async ({ page }) => {
   test.setTimeout(20 * 60_000);
