@@ -1,6 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import type { Layer } from '../../src/core/document/types';
 
+declare const process: { env: Record<string, string | undefined> };
+
 // Group operations and the layer-tree UI. The pixel-identity checks use the CPU reference
 // compositor directly: a default Pass Through group must be byte-identical to the flat stack.
 
@@ -14,6 +16,7 @@ interface TestWindow {
   __groupsTest: Modules & {
     answers: (string | null)[];
     requests: { kind: string; defaultPath?: string; filters: unknown }[];
+    dragLayoutReads: number;
   };
 }
 
@@ -44,7 +47,12 @@ test.beforeEach(async ({ page }) => {
         native: await load('/src/io/native.ts'),
         store: await load('/src/state/store.ts'),
       };
-      const hooks: TestWindow['__groupsTest'] = { ...modules, answers: [], requests: [] };
+      const hooks: TestWindow['__groupsTest'] = {
+        ...modules,
+        answers: [],
+        requests: [],
+        dragLayoutReads: 0,
+      };
       (window as unknown as TestWindow).__groupsTest = hooks;
       modules.native.resetVirtualFileSystem();
       modules.native.setDialogResponder((request) => {
@@ -217,6 +225,121 @@ function firstGroup(info: ActiveInfo): ShapeLayer {
   if (!group) throw new Error('expected a root group');
   return group;
 }
+
+for (const theme of ['carbon', 'lab'] as const) {
+  test(`a center drop creates one undoable Pass Through group in ${theme}`, async ({
+    page,
+  }, testInfo) => {
+    if (theme === 'lab') {
+      await page.getByRole('menubar').getByRole('menuitem', { name: 'View', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'Theme' }).hover();
+      await page.getByRole('menuitemcheckbox', { name: 'Lab' }).click();
+    }
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    const before = await compositeActive(page);
+    const target = row(page, 'middle');
+    const box = (await target.boundingBox())!;
+    await startDrag(page, 'top', box.y + box.height / 2);
+    await expect(target).toHaveAttribute('data-drop-group', '');
+    await expect(target).toHaveCSS('outline-style', 'dashed');
+    await expect(panel(page).locator('[data-drop-inside], .layers-panel__insert')).toHaveCount(0);
+    await expect(readout(page)).toHaveText('RELEASE TO GROUP');
+    if (process.env['F11_SAVE_SCREENSHOTS'] === '1') {
+      await panel(page).screenshot({ path: testInfo.outputPath(`drag-to-group-${theme}.png`) });
+    }
+
+    await page.mouse.up();
+    await expect(names(page)).toHaveText(['Group 1', 'Top', 'Middle', 'Lower', 'Base']);
+    const grouped = await activeInfo(page);
+    const group = firstGroup(grouped);
+    expect(group.children?.map((layer) => layer.id)).toEqual(['middle', 'top']);
+    expect(group.blendMode).toBe('pass-through');
+    expect(grouped.selected).toEqual([group.id]);
+    expect(grouped.undo).toEqual(['Group Layers']);
+    expect(await compositeActive(page)).toEqual(before);
+
+    await page.keyboard.press('Control+z');
+    await expect(names(page)).toHaveText(['Top', 'Middle', 'Lower', 'Base']);
+    const undone = await activeInfo(page);
+    expect(undone.undo).toEqual([]);
+    expect(undone.selected).toEqual(['top']);
+    await page.keyboard.press('Control+Shift+z');
+    await expect(names(page)).toHaveText(['Group 1', 'Top', 'Middle', 'Lower', 'Base']);
+  });
+}
+
+test('drag hit testing tracks autoscroll without reading row layout on pointer moves', async ({
+  page,
+}) => {
+  const list = panel(page).getByRole('listbox', { name: 'Layer list' });
+  await list.evaluate((element) => {
+    (element as HTMLElement).style.maxHeight = '60px';
+  });
+  const listBox = (await list.boundingBox())!;
+  const source = (await rowName(page, 'top').boundingBox())!;
+  const x = source.x + 10;
+  await page.mouse.move(x, source.y + source.height / 2);
+  await page.mouse.down();
+  // Setup may measure the list once. Moving a pressed pointer should use that snapshot.
+  await list.evaluate((element) => {
+    const probe = (window as unknown as TestWindow).__groupsTest;
+    for (const node of [element, ...element.querySelectorAll('.layer-row')]) {
+      const getRect = node.getBoundingClientRect.bind(node);
+      node.getBoundingClientRect = () => {
+        probe.dragLayoutReads++;
+        return getRect();
+      };
+      for (const key of ['offsetTop', 'offsetHeight', 'clientTop']) {
+        const prototype = key === 'clientTop' ? Element.prototype : HTMLElement.prototype;
+        const get = Object.getOwnPropertyDescriptor(prototype, key)!.get!;
+        Object.defineProperty(node, key, {
+          get() {
+            probe.dragLayoutReads++;
+            return get.call(node);
+          },
+        });
+      }
+    }
+  });
+  for (let step = 0; step < 13; step++) {
+    await page.mouse.move(x + (step % 2), listBox.y + listBox.height - 2);
+  }
+  await expect.poll(() => list.evaluate((element) => element.scrollTop)).toBeGreaterThan(32);
+  const target = row(page, 'lower');
+  const targetBox = (await target.boundingBox())!;
+  await page.mouse.move(x, targetBox.y + targetBox.height / 2);
+  await expect(target).toHaveAttribute('data-drop-group', '');
+  const reads = await page.evaluate(
+    () => (window as unknown as TestWindow).__groupsTest.dragLayoutReads,
+  );
+  expect(reads).toBe(0);
+  await page.mouse.up();
+  await expect(names(page)).toHaveText(['Middle', 'Group 1', 'Top', 'Lower', 'Base']);
+});
+
+test('locked targets and multi-row drags retain the reorder affordance', async ({ page }) => {
+  const target = row(page, 'lower');
+  await target.hover();
+  await target.getByRole('button', { name: 'Lock layer' }).click();
+  const box = (await target.boundingBox())!;
+  await startDrag(page, 'top', box.y + box.height / 2);
+  await expect(target).not.toHaveAttribute('data-drop-group', '');
+  await expect(panel(page).locator('.layers-panel__insert')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await expect(panel(page).locator('.layers-panel__insert')).toHaveCount(0);
+  await expect(names(page)).toHaveText(['Top', 'Middle', 'Lower', 'Base']);
+
+  await target.hover();
+  await target.getByRole('button', { name: 'Unlock layer' }).click();
+  await rowName(page, 'middle').click({ modifiers: ['Control'] });
+  await startDrag(page, 'top', box.y + box.height - 2);
+  await expect(target).not.toHaveAttribute('data-drop-group', '');
+  await expect(panel(page).locator('.layers-panel__insert')).toBeVisible();
+  await page.mouse.up();
+  await expect(names(page)).toHaveText(['Lower', 'Top', 'Middle', 'Base']);
+  expect((await activeInfo(page)).undo).toEqual(['Lock Layer', 'Unlock Layer', 'Move Layers']);
+});
 
 test('Ctrl+G groups and Ctrl+Shift+G ungroups with byte-identical Pass Through pixels', async ({
   page,
@@ -404,7 +527,10 @@ test('grouping beyond nesting depth 10 is refused with a panel notice', async ({
         mask: null,
         clipped: false,
         blendMode: 'pass-through',
-        children: [make(level + 1)],
+        children:
+          level === 10
+            ? [make(11), { ...make(11), id: 'deep-source', name: 'Deep Source' }]
+            : [make(level + 1)],
         collapsed: false,
       };
     };
@@ -435,6 +561,16 @@ test('grouping beyond nesting depth 10 is refused with a panel notice', async ({
   const info = await activeInfo(page);
   expect(info.undo).toEqual([]);
   expect(info.layers.map((layer) => layer.id)).toEqual(['g1']);
+
+  const target = row(page, 'deep-pixel');
+  await target.scrollIntoViewIfNeeded();
+  const box = (await target.boundingBox())!;
+  await startDrag(page, 'deep-source', box.y + box.height / 2);
+  await expect(target).not.toHaveAttribute('data-drop-group', '');
+  await expect(panel(page).locator('.layers-panel__insert')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  expect((await activeInfo(page)).undo).toEqual([]);
 });
 
 test('groups, collapse state and buffers round-trip through a .pvs file unchanged', async ({

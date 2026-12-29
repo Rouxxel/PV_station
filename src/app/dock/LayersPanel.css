@@ -317,6 +317,11 @@
   outline-offset: calc(-1 * var(--line));
 }
 
+.layer-row[data-drop-group] {
+  outline: 2px dashed var(--accent-signal);
+  outline-offset: -2px;
+}
+
 /* Drop target: a 2px orange insertion line centred on the seam. */
 .layers-panel__insert {
   position: absolute;

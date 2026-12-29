@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { AdjustmentType } from '../../core/adjustments/types';
-import { parentOf, removeLayer } from '../../core/document/tree';
+import { removeLayer } from '../../core/document/tree';
 import type { Document, GroupBlendMode, Layer, LayerId } from '../../core/document/types';
 import {
   addLayer,
@@ -22,6 +22,7 @@ import {
   previewBlendMode,
   previewOpacity,
   rangeSelect,
+  refuse,
   renameLayer,
   reorderLayer,
   selectLayer,
@@ -34,9 +35,15 @@ import {
   topSelectedLayers,
   type DropPosition,
   type LayerNotice,
+  type LayerRowInfo,
 } from '../../state/actions/layers';
 import { ADJUSTMENT_LAYER_NAMES, addAdjustmentLayer } from '../../state/actions/adjustments';
-import { groupLayers, ungroupLayers } from '../../state/actions/groups';
+import {
+  groupLayerPair,
+  groupLayers,
+  layerPairDropTargets,
+  ungroupLayers,
+} from '../../state/actions/groups';
 import { isMacPlatform } from '../shortcuts';
 import { getAppStore, useAppStore, type AppState } from '../../state/store';
 import { useTooltip } from '../toolbar/tooltip';
@@ -447,11 +454,26 @@ function wouldEmpty(doc: Document): boolean {
   return targets.reduce((next, layer) => removeLayer(next, layer.id), doc).layers.length === 0;
 }
 
+interface DragRow extends LayerRowInfo {
+  /** Offsets inside the scrollable list content. */
+  top: number;
+  bottom: number;
+}
+
+interface DragLayout {
+  rows: DragRow[];
+  top: number;
+  bottom: number;
+  scrollTop: number;
+}
+
 interface DragState {
-  ids: LayerId[];
-  target: { id: LayerId; position: DropPosition } | null;
-  /** Insertion line offset inside the list content, CSS px. */
-  lineTop: number;
+  doc: Document;
+  ids: ReadonlySet<LayerId>;
+  blocked: ReadonlySet<LayerId>;
+  groupTargets: ReadonlySet<LayerId>;
+  target: { id: LayerId; position: DropPosition | 'group' } | null;
+  lineTop: number | null;
 }
 
 interface PendingPress {
@@ -459,8 +481,55 @@ interface PendingPress {
   id: LayerId;
   x: number;
   y: number;
+  clientY: number;
+  layout: DragLayout;
   /** Plain press on a row of a multi-selection: select it alone only if no drag follows. */
   selectOnRelease: boolean;
+}
+
+function readDragLayout(list: HTMLDivElement, rows: readonly LayerRowInfo[]): DragLayout {
+  const rect = list.getBoundingClientRect();
+  const elements = list.querySelectorAll<HTMLElement>('[data-layer-id]');
+  return {
+    top: rect.top + list.clientTop,
+    bottom: rect.bottom,
+    scrollTop: list.scrollTop,
+    rows: rows.map((row, index) => {
+      const element = elements[index]!;
+      const top = element.offsetTop;
+      return { ...row, top, bottom: top + element.offsetHeight };
+    }),
+  };
+}
+
+function startDrag(doc: Document, rows: readonly DragRow[]): DragState {
+  const ids = new Set(topSelectedLayers(doc).map((layer) => layer.id));
+  const blocked = new Set<LayerId>();
+  let movedDepth = Infinity;
+  for (const { layer, depth } of rows) {
+    if (depth <= movedDepth) movedDepth = Infinity;
+    if (ids.has(layer.id)) movedDepth = depth;
+    if (movedDepth !== Infinity) blocked.add(layer.id);
+  }
+  return {
+    doc,
+    ids,
+    blocked,
+    groupTargets:
+      ids.size === 1 ? layerPairDropTargets(doc.layers, ids.values().next().value!) : new Set(),
+    target: null,
+    lineTop: null,
+  };
+}
+
+function dragDocumentUnchanged(state: DragState): boolean {
+  const latest = activeDocument(getAppStore().getState());
+  return (
+    latest?.id === state.doc.id &&
+    latest.layers === state.doc.layers &&
+    latest.selectedLayerIds === state.doc.selectedLayerIds &&
+    latest.activeLayerId === state.doc.activeLayerId
+  );
 }
 
 function detentMs(): number {
@@ -515,7 +584,7 @@ export function LayersPanel() {
     for (const element of list.querySelectorAll<HTMLElement>('[data-layer-id]')) {
       const before = from.get(element.dataset.layerId!);
       if (before === undefined) continue;
-      const delta = before - element.getBoundingClientRect().top;
+      const delta = before - element.offsetTop;
       if (delta === 0 || typeof element.animate !== 'function') continue;
       element.animate([{ transform: `translateY(${delta}px)` }, { transform: 'none' }], {
         duration,
@@ -600,66 +669,46 @@ export function LayersPanel() {
     }
   };
 
-  // ---------------------------------------------------------------- drag reorder
+  // ---------------------------------------------------------------- drag and drop
 
   const updateDrag = (next: DragState | null) => {
     dragRef.current = next;
     setDrag(next);
   };
 
-  /**
-   * Drop target under the pointer. Pixel rows split in half; on a group row the central band
-   * means "inside the group", while the outer quarters remain ordinary above/below insertions.
-   */
-  const dropTarget = (clientY: number, ids: readonly LayerId[]): DragState['target'] => {
-    const list = listRef.current;
-    const current = getAppStore().getState();
-    const latest = activeDocument(current);
-    if (!list || !latest) return null;
-    const elements = [...list.querySelectorAll<HTMLElement>('[data-layer-id]')];
-    if (elements.length === 0) return null;
-    let element = elements.find((candidate) => {
-      const rect = candidate.getBoundingClientRect();
-      return clientY >= rect.top && clientY < rect.bottom;
-    });
-    let position: DropPosition;
-    if (element) {
-      const rect = element.getBoundingClientRect();
-      const ratio = (clientY - rect.top) / rect.height;
-      if (element.dataset.kind === 'group') {
-        position = ratio < 0.25 ? 'above' : ratio > 0.75 ? 'below' : 'inside';
-      } else {
-        position = ratio < 0.5 ? 'above' : 'below';
+  // Compare in content coordinates so scroll changes don't require remeasuring the rows.
+  const updateDropTarget = ({ clientY, layout }: PendingPress, state: DragState) => {
+    const y = clientY - layout.top + layout.scrollTop;
+    const rows = layout.rows;
+    let index = rows.findIndex((row) => y < row.bottom);
+    if (index === -1) index = rows.length - 1;
+    const { layer, depth, top, bottom } = rows[index]!;
+    const id = layer.id;
+    let target: DragState['target'] = null;
+    let lineTop: number | null = null;
+    if (!state.blocked.has(id)) {
+      const ratio = (y - top) / (bottom - top);
+      let position: NonNullable<DragState['target']>['position'] = ratio < 0.5 ? 'above' : 'below';
+      if (ratio >= 0.25 && ratio <= 0.75) {
+        if (layer.kind === 'group') position = 'inside';
+        else if (state.groupTargets.has(id)) position = 'group';
       }
-    } else if (clientY < elements[0]!.getBoundingClientRect().top) {
-      element = elements[0]!;
-      position = 'above';
-    } else {
-      element = elements.at(-1)!;
-      position = 'below';
+      target = { id, position };
+      if (position === 'above') lineTop = top;
+      if (position === 'below') {
+        // Place the line beneath the last visible descendant of an expanded group.
+        while (index + 1 < rows.length && rows[index + 1]!.depth > depth) index += 1;
+        lineTop = rows[index]!.bottom;
+      }
     }
-    const id = element.dataset.layerId!;
-    // Not onto a moved layer, nor inside a moved group.
-    let walk: LayerId | null = id;
-    while (walk !== null) {
-      if (ids.includes(walk)) return null;
-      walk = parentOf(latest.layers, walk)?.id ?? null;
+    if (
+      state === dragRef.current &&
+      target?.id === state.target?.id &&
+      target?.position === state.target?.position
+    ) {
+      return;
     }
-    return { id, position };
-  };
-
-  /** Insertion line offset: the top of the target row, or the bottom of its last visible child. */
-  const lineOffset = (target: NonNullable<DragState['target']>): number => {
-    const list = listRef.current!;
-    const elements = [...list.querySelectorAll<HTMLElement>('[data-layer-id]')];
-    const index = elements.findIndex((element) => element.dataset.layerId === target.id);
-    const element = elements[index]!;
-    if (target.position === 'above') return element.offsetTop;
-    let last = index;
-    const depth = rows[index]?.depth ?? 0;
-    while (last + 1 < rows.length && rows[last + 1]!.depth > depth) last += 1;
-    const end = elements[last]!;
-    return end.offsetTop + end.offsetHeight;
+    updateDrag({ ...state, target, lineTop });
   };
 
   const endDrag = (drop: boolean) => {
@@ -673,17 +722,14 @@ export function LayersPanel() {
       if (drop && press?.selectOnRelease) selectLayer(press.id);
       return;
     }
-    if (!drop || !state.target) return;
-    const list = listRef.current;
-    if (list) {
-      flipFrom.current = new Map(
-        [...list.querySelectorAll<HTMLElement>('[data-layer-id]')].map((element) => [
-          element.dataset.layerId!,
-          element.getBoundingClientRect().top,
-        ]),
-      );
-    }
-    if (!reorderLayer(state.target.id, state.target.position)) flipFrom.current = null;
+    if (!drop || !press || !state.target || !dragDocumentUnchanged(state)) return;
+    flipFrom.current = new Map(press.layout.rows.map(({ layer, top }) => [layer.id, top]));
+    const { id, position } = state.target;
+    const moved =
+      position === 'group'
+        ? groupLayerPair(state.ids.values().next().value!, id)
+        : reorderLayer(id, position);
+    if (!moved) flipFrom.current = null;
   };
 
   const onPointerMove = (event: PointerEvent) => {
@@ -693,37 +739,34 @@ export function LayersPanel() {
     if (!state) {
       if (Math.hypot(event.clientX - press.x, event.clientY - press.y) < DRAG_THRESHOLD) return;
       const latest = activeDocument(getAppStore().getState());
-      if (!latest || !latest.selectedLayerIds.includes(press.id)) {
+      if (!latest || latest.layers !== doc.layers || !latest.selectedLayerIds.includes(press.id)) {
         endDrag(false);
         return;
       }
       if (selectionHasLocked(latest)) {
-        setNotice('LAYER LOCKED');
-        window.setTimeout(() => setNotice(null), NOTICE_MS);
-        pending.current = null;
-        detach.current?.();
+        endDrag(false);
+        refuse('LAYER LOCKED');
         return;
       }
-      state = { ids: topSelectedLayers(latest).map((layer) => layer.id), target: null, lineTop: 0 };
+      state = startDrag(latest, press.layout.rows);
+    } else if (!dragDocumentUnchanged(state)) {
+      endDrag(false);
+      return;
     }
+    press.clientY = event.clientY;
+    updateDropTarget(press, state);
     const list = listRef.current;
     if (list) {
-      const rect = list.getBoundingClientRect();
-      if (event.clientY < rect.top + AUTOSCROLL_EDGE) list.scrollTop -= 4;
-      else if (event.clientY > rect.bottom - AUTOSCROLL_EDGE) list.scrollTop += 4;
+      if (event.clientY < press.layout.top + AUTOSCROLL_EDGE) list.scrollBy(0, -4);
+      else if (event.clientY > press.layout.bottom - AUTOSCROLL_EDGE) list.scrollBy(0, 4);
     }
-    const target = dropTarget(event.clientY, state.ids);
-    updateDrag({
-      ...state,
-      target,
-      lineTop: target && target.position !== 'inside' ? lineOffset(target) : 0,
-    });
   };
 
   const onListPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || editing) return;
     const element = event.target as HTMLElement;
     if (element.closest('button, input')) return;
+    const list = event.currentTarget;
     const row = element.closest<HTMLElement>('[data-layer-id]');
     if (!row) return;
     const id = row.dataset.layerId!;
@@ -733,6 +776,8 @@ export function LayersPanel() {
       id,
       x: event.clientX,
       y: event.clientY,
+      clientY: event.clientY,
+      layout: readDragLayout(list, rows),
       selectOnRelease:
         plain && doc.selectedLayerIds.length > 1 && doc.selectedLayerIds.includes(id),
     };
@@ -748,11 +793,23 @@ export function LayersPanel() {
         endDrag(false);
       }
     };
+    const scroll = () => {
+      const press = pending.current;
+      if (!press) return;
+      press.layout.scrollTop = list.scrollTop;
+      const state = dragRef.current;
+      if (state) updateDropTarget(press, state);
+    };
+    const resize = () => endDrag(false);
+    list.addEventListener('scroll', scroll);
+    window.addEventListener('resize', resize);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', up);
     window.addEventListener('keydown', key, true);
     detach.current = () => {
+      list.removeEventListener('scroll', scroll);
+      window.removeEventListener('resize', resize);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
@@ -798,8 +855,9 @@ export function LayersPanel() {
               active={layer.id === doc.activeLayerId}
               selected={selectedIds.has(layer.id)}
               editing={layer.id === editingId}
-              dragging={drag?.ids.includes(layer.id) ?? false}
+              dragging={drag?.ids.has(layer.id) ?? false}
               dropInside={drag?.target?.position === 'inside' && drag.target.id === layer.id}
+              dropGroup={drag?.target?.position === 'group' && drag.target.id === layer.id}
               docWidth={doc.width}
               docHeight={doc.height}
               docId={doc.id}
@@ -810,7 +868,7 @@ export function LayersPanel() {
               onFinishRename={finishRename}
             />
           ))}
-          {drag?.target && drag.target.position !== 'inside' ? (
+          {drag && drag.lineTop !== null ? (
             <div
               className="layers-panel__insert"
               aria-hidden="true"
@@ -860,7 +918,9 @@ export function LayersPanel() {
           <TrashIcon />
         </button>
         <span className="layers-panel__readout" role="status" data-notice={notice ? '' : undefined}>
-          {notice ?? `${layerCountLabel(selectedCount)} SELECTED`}
+          {drag?.target?.position === 'group'
+            ? 'RELEASE TO GROUP'
+            : (notice ?? `${layerCountLabel(selectedCount)} SELECTED`)}
         </span>
       </div>
       {tooltip}
