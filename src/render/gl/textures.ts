@@ -44,6 +44,8 @@ export interface TexturePoolOptions {
   forceRgba8?: boolean;
 }
 
+const HALF_UPLOAD_BYTES = 2 * 1024 * 1024;
+
 interface FormatSpec {
   internalFormat: number;
   format: number;
@@ -57,6 +59,7 @@ export class TexturePool {
 
   private readonly free = new Map<string, PooledTexture[]>();
   private readonly inUse = new Set<PooledTexture>();
+  private halfUploadBuffer: Uint16Array | undefined;
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
@@ -111,6 +114,7 @@ export class TexturePool {
       this.destroy(texture);
     }
     this.inUse.clear();
+    this.halfUploadBuffer = undefined;
   }
 
   /**
@@ -131,11 +135,11 @@ export class TexturePool {
   ): PooledTexture {
     assertLength(straightRgba, width * height * 4);
     const texture = this.acquire(format, width, height);
-    const data =
-      texture.format === 'rgba16f'
-        ? premultiplyToHalf(straightRgba)
-        : premultiplyToBytes(straightRgba);
-    this.write(texture, data);
+    if (texture.format === 'rgba16f') {
+      this.writeHalf(texture, straightRgba);
+    } else {
+      this.write(texture, premultiplyToBytes(straightRgba));
+    }
     return texture;
   }
 
@@ -216,9 +220,32 @@ export class TexturePool {
     return { texture, framebuffer, requestedFormat, format, width, height };
   }
 
-  private write(texture: PooledTexture, data: ArrayBufferView): void {
+  private writeHalf(texture: PooledTexture, straight: Uint8Array | Uint8ClampedArray): void {
     const { gl } = this;
-    const spec = formatSpec(gl, texture.format);
+    const { width, height } = texture;
+    const stride = width * 4;
+    const rows = Math.max(
+      1,
+      Math.floor(HALF_UPLOAD_BYTES / (stride * Uint16Array.BYTES_PER_ELEMENT)),
+    );
+    const length = Math.min(rows, height) * stride;
+    // Pack and submit whole rows while the converted data is still hot in cache. WebGL
+    // consumes the client bytes during each call, so the same bounded buffer serves every band.
+    const data =
+      this.halfUploadBuffer && this.halfUploadBuffer.length >= length
+        ? this.halfUploadBuffer
+        : (this.halfUploadBuffer = new Uint16Array(length));
+    const spec = this.bindForUpload(texture);
+    for (let y = 0; y < height; y += rows) {
+      const count = Math.min(rows, height - y);
+      packHalfPixels(straight, data, y * stride, count * stride);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, width, count, spec.format, spec.type, data);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private bindForUpload(texture: PooledTexture): FormatSpec {
+    const { gl } = this;
     gl.bindTexture(gl.TEXTURE_2D, texture.texture);
     // Rows are tightly packed (odd widths, 1-byte masks); never let WebGL touch the values.
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -226,6 +253,12 @@ export class TexturePool {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    return formatSpec(gl, texture.format);
+  }
+
+  private write(texture: PooledTexture, data: ArrayBufferView): void {
+    const { gl } = this;
+    const spec = this.bindForUpload(texture);
     gl.texSubImage2D(
       gl.TEXTURE_2D,
       0,
@@ -307,6 +340,10 @@ function resolveRect(texture: PooledTexture, rect?: Rect): Rect {
 
 let byteTable: Uint8Array | undefined;
 let halfTable: Uint16Array | undefined;
+let opaqueHalfPairs: Uint32Array | undefined;
+
+const littleEndian = new Uint32Array(new Uint16Array([1, 0]).buffer)[0] === 1;
+const OPAQUE_ROW = 255 * 256;
 
 /** `round(c * a / 255)` indexed by `a * 256 + c`. */
 function premultiplyByteTable(): Uint8Array {
@@ -347,9 +384,73 @@ export function premultiplyToBytes(straight: ArrayLike<number>): Uint8Array {
   return out;
 }
 
-export function premultiplyToHalf(straight: ArrayLike<number>): Uint16Array {
+/** Two full-alpha half-float channels in the order they are written on little-endian hosts. */
+function opaqueHalfPairTable(table: Uint16Array): Uint32Array {
+  if (!opaqueHalfPairs) {
+    opaqueHalfPairs = new Uint32Array(256 * 256);
+    for (let second = 0; second < 256; second++) {
+      const high = table[OPAQUE_ROW + second]! << 16;
+      for (let first = 0; first < 256; first++) {
+        opaqueHalfPairs[(second << 8) | first] = high | table[OPAQUE_ROW + first]!;
+      }
+    }
+  }
+  return opaqueHalfPairs;
+}
+
+function packHalfPixels(
+  straight: Uint8Array | Uint8ClampedArray,
+  out: Uint16Array,
+  start: number,
+  length: number,
+): void {
   const table = premultiplyHalfTable();
+  const byteOffset = straight.byteOffset + start;
+  if (littleEndian && byteOffset % 4 === 0) {
+    // One packed RGBA read and two half-float pair writes per pixel. A fully opaque
+    // pixel can use one combined lookup for its red and green channels.
+    const source = new Uint32Array(straight.buffer, byteOffset, length / 4);
+    const pairs = new Uint32Array(out.buffer, out.byteOffset, length / 2);
+    const opaque = opaqueHalfPairTable(table);
+    const count = length / 4;
+    for (let i = 0, j = 0; i < count; i++, j += 2) {
+      const pixel = source[i]!;
+      const upper = pixel >>> 16;
+      if (upper >= 0xff00) {
+        pairs[j] = opaque[pixel & 0xffff]!;
+        pairs[j + 1] = opaque[upper]!;
+      } else {
+        const a = upper >>> 8;
+        const row = a << 8;
+        const r = pixel & 255;
+        const g = (pixel >>> 8) & 255;
+        const b = upper & 255;
+        pairs[j] = table[row | r]! | (table[row | g]! << 16);
+        pairs[j + 1] = table[row | b]! | (table[OPAQUE_ROW + a]! << 16);
+      }
+    }
+    return;
+  }
+  for (let i = 0, input = start; i < length; i += 4, input += 4) {
+    const a = straight[input + 3]!;
+    const row = a * 256;
+    out[i] = table[row + straight[input]!]!;
+    out[i + 1] = table[row + straight[input + 1]!]!;
+    out[i + 2] = table[row + straight[input + 2]!]!;
+    out[i + 3] = table[OPAQUE_ROW + a]!;
+  }
+}
+
+export function premultiplyToHalf(straight: ArrayLike<number>): Uint16Array {
   const out = new Uint16Array(straight.length);
+  if (
+    (straight instanceof Uint8Array || straight instanceof Uint8ClampedArray) &&
+    straight.length % 4 === 0
+  ) {
+    packHalfPixels(straight, out, 0, straight.length);
+    return out;
+  }
+  const table = premultiplyHalfTable();
   for (let i = 0; i < straight.length; i += 4) {
     const a = straight[i + 3] ?? 0;
     const row = a * 256;
