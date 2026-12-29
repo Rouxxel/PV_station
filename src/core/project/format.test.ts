@@ -1,5 +1,7 @@
 import { strFromU8, strToU8, unzipSync, zipSync, type Zippable } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+import { pngCodec } from '../../io/pngCodecAdapter';
 
 import {
   defaultCurvesParams,
@@ -243,6 +245,31 @@ async function savedFixture(): Promise<Uint8Array> {
 }
 
 describe('serializeProject / deserializeProject', () => {
+  it('round-trips editable text, its placement and the exact stored RGBA pixels', async () => {
+    const { doc, buffers } = fixture();
+    const title = pixel('title', 2, 2, {
+      offsetX: -1,
+      offsetY: 1.5,
+      text: {
+        text: 'Caf? ??\n<new line>',
+        fontFamily: 'Space Grotesk',
+        fontSize: 24.5,
+        color: [12, 34, 56, 235],
+        alignment: 'center',
+        background: { color: [250, 240, 230, 128], padding: 3.5 },
+      },
+    });
+    const pixels = new Uint8ClampedArray([1, 2, 3, 0, 3, 4, 5, 128, 6, 7, 8, 255, 9, 0, 1, 64]);
+    doc.layers.push(title);
+    doc.activeLayerId = title.id;
+    doc.selectedLayerIds = [title.id];
+    buffers.set(title.buffer, pixels);
+
+    const archive = await serializeProject(doc, buffers, pngCodec, { app: 'test' });
+    const loaded = await deserializeProject(archive, pngCodec);
+    expect(loaded.doc).toStrictEqual(doc);
+    expect(loaded.buffers).toStrictEqual(buffers);
+  });
   it('round-trips the document and buffers exactly', async () => {
     const { doc, buffers } = fixture();
     const archive = await serializeProject(doc, buffers, fakeCodec, { app: 'PV Station 0.1.0' });
@@ -401,6 +428,27 @@ describe('deserializeProject errors', () => {
       'BAD_MANIFEST',
       /not valid JSON/,
     );
+  });
+
+  it('rejects an archive with invalid editable text before decoding pixel data', async () => {
+    const archive = editManifest(await savedFixture(), (manifest) => {
+      const document = manifest.document as { layers: Record<string, unknown>[] };
+      document.layers[0]!.text = {
+        text: 'Title',
+        fontFamily: 'Space Grotesk',
+        fontSize: 0,
+        color: [0, 0, 0, 255],
+        alignment: 'left',
+      };
+    });
+    const decode = vi.fn(fakeCodec.decode);
+    const codec: PngCodec = { ...fakeCodec, decode };
+    await expectFormatError(
+      deserializeProject(archive, codec),
+      'BAD_MANIFEST',
+      'document.layers[0].text.fontSize',
+    );
+    expect(decode).not.toHaveBeenCalled();
   });
 
   it('rejects a newer format version', async () => {

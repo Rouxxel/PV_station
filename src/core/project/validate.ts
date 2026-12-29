@@ -23,6 +23,8 @@ import type {
   Guide,
   Layer,
   LayerMask,
+  TextColor,
+  TextLayerData,
 } from '../document/types';
 
 export const PROJECT_FORMAT = 'pvs';
@@ -315,11 +317,54 @@ function mask(fields: Fields, path: string): LayerMask | null {
   };
 }
 
+function textColor(fields: Fields, key: string, path: string): TextColor {
+  const channels = array(fields, key, path);
+  const colorPath = `${path}.${key}`;
+  if (channels.length !== 4) fail(colorPath, 'must contain four RGBA channels');
+
+  function channel(index: number): number {
+    const value = channels[index];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 255) {
+      fail(`${colorPath}[${index}]`, 'must be an integer in 0..255');
+    }
+    return value;
+  }
+
+  return [channel(0), channel(1), channel(2), channel(3)];
+}
+
+function textLayerData(value: unknown, path: string): TextLayerData {
+  const fields = record(value, path);
+  const fontFamily = string(fields, 'fontFamily', path);
+  if (fontFamily.trim().length === 0) fail(`${path}.fontFamily`, 'must not be blank');
+
+  const data: TextLayerData = {
+    text: string(fields, 'text', path),
+    fontFamily,
+    fontSize: number(fields, 'fontSize', path, 1, MAX_DOCUMENT_SIZE),
+    color: textColor(fields, 'color', path),
+    alignment: oneOf(fields, 'alignment', path, { left: true, center: true, right: true }),
+  };
+
+  const background = field(fields, 'background');
+  if (background !== undefined) {
+    const backgroundPath = `${path}.background`;
+    const box = record(background, backgroundPath);
+    data.background = {
+      color: textColor(box, 'color', backgroundPath),
+      padding: number(box, 'padding', backgroundPath, 0, MAX_DOCUMENT_SIZE),
+    };
+  }
+  return data;
+}
+
 function layer(value: unknown, path: string, depth: number): Layer {
   if (depth > MAX_STRUCTURAL_DEPTH)
     fail(path, `is nested deeper than ${MAX_STRUCTURAL_DEPTH} levels`);
   const fields = record(value, path);
   const kind = oneOf(fields, 'kind', path, { pixel: true, adjustment: true, group: true });
+  const text = field(fields, 'text');
+  if (kind !== 'pixel' && text !== undefined) fail(`${path}.text`, 'requires a pixel layer');
   const base = {
     id: id(fields, 'id', path),
     name: string(fields, 'name', path),
@@ -340,6 +385,7 @@ function layer(value: unknown, path: string, depth: number): Layer {
         height: integer(fields, 'height', path, 1),
         offsetX: number(fields, 'offsetX', path),
         offsetY: number(fields, 'offsetY', path),
+        ...(text === undefined ? {} : { text: textLayerData(text, `${path}.text`) }),
       };
     case 'adjustment':
       return {
