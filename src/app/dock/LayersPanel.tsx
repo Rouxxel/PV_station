@@ -9,7 +9,6 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type { AdjustmentType } from '../../core/adjustments/types';
 import { removeLayer } from '../../core/document/tree';
 import type { Document, GroupBlendMode, Layer, LayerId } from '../../core/document/types';
 import {
@@ -37,7 +36,11 @@ import {
   type LayerNotice,
   type LayerRowInfo,
 } from '../../state/actions/layers';
-import { ADJUSTMENT_LAYER_NAMES, addAdjustmentLayer } from '../../state/actions/adjustments';
+import {
+  ADJUSTMENT_LAYER_NAMES,
+  ADJUSTMENT_TYPES,
+  addAdjustmentLayer,
+} from '../../state/actions/adjustments';
 import {
   groupLayerPair,
   groupLayers,
@@ -317,11 +320,10 @@ function AdjustmentIcon() {
   );
 }
 
-const ADJUSTMENT_TYPES: readonly AdjustmentType[] = ['hsl', 'curves', 'levels', 'exposure'];
 const ADJUSTMENT_MENU_WIDTH = 132;
 
 /**
- * Footer button opening the same four adjustment-layer choices as
+ * Footer button opening the same adjustment-layer choices as
  * Layer > New Adjustment Layer. The popup is a true menu: arrows move, Enter/Space chooses,
  * Escape closes, and a click outside dismisses it.
  */
@@ -346,7 +348,7 @@ function AdjustmentMenu() {
     setOpen(true);
   };
 
-  const choose = (type: AdjustmentType) => {
+  const choose = (type: (typeof ADJUSTMENT_TYPES)[number]) => {
     addAdjustmentLayer(type);
     close();
   };
@@ -424,7 +426,11 @@ function AdjustmentMenu() {
               role="menu"
               aria-label="New adjustment layer"
               data-testid="new-adjustment-menu"
-              style={{ left: position.left, top: position.top }}
+              style={{
+                left: position.left,
+                top: position.top,
+                maxHeight: Math.max(0, position.top - 6),
+              }}
               onKeyDown={onMenuKeyDown}
             >
               {ADJUSTMENT_TYPES.map((type) => (

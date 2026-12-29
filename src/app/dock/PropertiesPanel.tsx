@@ -9,6 +9,7 @@ import {
 } from '../../state/store';
 import { CurvesControls } from './adjustments/CurvesControls';
 import { ExposureControls } from './adjustments/ExposureControls';
+import { ExtendedControls } from './adjustments/ExtendedControls';
 import { HslControls } from './adjustments/HslControls';
 import { LevelsControls } from './adjustments/LevelsControls';
 import './PropertiesPanel.css';
@@ -51,7 +52,14 @@ function adjustmentBody(
         />
       );
     default:
-      return null;
+      return (
+        <ExtendedControls
+          key={layer.id}
+          layerId={layer.id}
+          adjustment={adjustment}
+          disabled={disabled}
+        />
+      );
   }
 }
 

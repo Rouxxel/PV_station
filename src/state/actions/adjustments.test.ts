@@ -239,6 +239,24 @@ describe('adjustment parameter commands', () => {
     expect(adjustmentPreviewStore.getState().preview).toBeNull();
   });
 
+  it.each([
+    ['lux', { amount: -1 }],
+    ['contrast', { amount: Number.NaN }],
+    ['splitTone', { shadowHue: 361, shadowAmount: 0, highlightHue: 45, highlightAmount: 0 }],
+    ['splitTone', { amount: 10 }],
+  ] as const)('rejects invalid %s params in both preview and commit', (type, params) => {
+    const store = setup();
+    addAdjustmentLayer(type, store);
+    markClean(store);
+    const layer = activeAdjustment(store);
+    const before = current(store);
+    expect(() => previewAdjustmentParams(layer.id, params, store)).toThrow(TypeError);
+    expect(() => setAdjustmentParams(layer.id, params, store)).toThrow(TypeError);
+    expect(adjustmentPreviewStore.getState().preview).toBeNull();
+    expect(current(store)).toBe(before);
+    expect(current(store).history.undoLabels()).toEqual(['New Adjustment Layer']);
+  });
+
   it('refuses locked layers and rejects params of the wrong adjustment type', () => {
     const store = setup();
     addAdjustmentLayer('hsl', store);

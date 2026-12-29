@@ -8,12 +8,12 @@
 // intermediate pointer position.
 
 import { createStore } from 'zustand/vanilla';
+import { defaultExtendedAdjustment, readExtendedAdjustment } from '../../core/adjustments/extended';
 import {
   defaultCurvesParams,
   defaultExposureParams,
   defaultHslParams,
   defaultLevelsParams,
-  type AdjustmentType,
   type CurvePoint,
   type CurvesParams,
   type ExposureParams,
@@ -36,7 +36,9 @@ import { getAppStore, type AppStore } from '../store';
 import { commit } from './history';
 import { commitStructure, refuse } from './layers';
 
-/** Names used for new adjustment layers and panel headings. */
+type AdjustmentType = AdjustmentParams['type'];
+
+/** Names used for new adjustment layers and panel headings, in menu order. */
 export const ADJUSTMENT_LAYER_NAMES: Readonly<Record<AdjustmentParams['type'], string>> = {
   hsl: 'HSL',
   curves: 'Curves',
@@ -52,6 +54,8 @@ export const ADJUSTMENT_LAYER_NAMES: Readonly<Record<AdjustmentParams['type'], s
   fade: 'Fade',
   vignette: 'Vignette',
 };
+
+export const ADJUSTMENT_TYPES = Object.keys(ADJUSTMENT_LAYER_NAMES) as readonly AdjustmentType[];
 
 /** The parameter object of any adjustment layer (without its type tag). */
 export type AdjustmentParameterValues = AdjustmentParams['params'];
@@ -194,7 +198,16 @@ function typedAdjustment(
       }
       return { type, params: clone(params) };
     default:
-      throw new TypeError(`Editing ${type} parameters is not supported`);
+      return readExtendedAdjustment(type, (key, min, max) => {
+        const value: unknown =
+          params && Object.hasOwn(params, key)
+            ? (params as unknown as Record<string, unknown>)[key]
+            : undefined;
+        if (!inRange(value, min, max)) {
+          throw new TypeError(`Invalid ${type} adjustment ${key}: expected ${min}..${max}`);
+        }
+        return value;
+      });
   }
 }
 
@@ -208,6 +221,8 @@ function defaultAdjustment(type: AdjustmentType): AdjustmentParams {
       return { type, params: defaultLevelsParams() };
     case 'exposure':
       return { type, params: defaultExposureParams() };
+    default:
+      return defaultExtendedAdjustment(type);
   }
 }
 
