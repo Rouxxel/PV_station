@@ -3,12 +3,21 @@
 // the per-draw Curves LUT uploads.
 
 import { buildCurveLut } from '../core/adjustments/curves.ts';
+import type { ExtendedAdjustment } from '../core/adjustments/extended.ts';
 import type { AdjustmentLayer, PixelLayer } from '../core/document/types.ts';
 import type { Mat3 } from '../core/geometry/viewport.ts';
-import { setAdjustmentUniforms } from './adjustmentUniforms.ts';
+import {
+  normalizedAmount,
+  setAdjustmentUniforms,
+  strengthWeightedTint,
+} from './adjustmentUniforms.ts';
 import { createProgram, type Program } from './gl/program.ts';
 import type { PooledTexture, TexturePool } from './gl/textures.ts';
-import { LIVE_ADJUSTMENT_FRAGMENT_SHADER } from './shaders/liveAdjustment.glsl.ts';
+import { ADJUSTMENT_TYPE_INDEX } from './shaders/adjustments.glsl.ts';
+import {
+  LIVE_ADJUSTMENT_FRAGMENT_SHADER,
+  MAX_LIVE_EXTENDED_SUFFIX,
+} from './shaders/liveAdjustment.glsl.ts';
 import { PRESENT_VERTEX_SHADER, BLEND_MODE_INDEX } from './shaders/composite.glsl.ts';
 
 const BELOW_UNIT = 0;
@@ -27,6 +36,8 @@ export interface LiveAdjustmentPixelInput {
   readonly mask: PooledTexture | null;
 }
 
+export type LiveExtendedAdjustmentLayer = AdjustmentLayer & { adjustment: ExtendedAdjustment };
+
 export interface LiveAdjustmentPreviewInput {
   readonly docWidth: number;
   readonly docHeight: number;
@@ -41,6 +52,7 @@ export interface LiveAdjustmentPreviewInput {
   readonly below: PooledTexture | null;
   readonly adjustment: AdjustmentLayer;
   readonly adjustmentMask: PooledTexture | null;
+  readonly extendedSuffix: readonly LiveExtendedAdjustmentLayer[];
   readonly pixel: LiveAdjustmentPixelInput | null;
 }
 
@@ -66,6 +78,9 @@ export class LiveAdjustmentPreviewPass {
   private readonly quad: WebGLVertexArrayObject;
   private readonly whiteMask: PooledTexture;
   private readonly identityCurveLut: PooledTexture;
+  private readonly suffixParams = new Float32Array(MAX_LIVE_EXTENDED_SUFFIX * 3);
+  private readonly suffixShadow = new Float32Array(MAX_LIVE_EXTENDED_SUFFIX * 3);
+  private readonly suffixHighlight = new Float32Array(MAX_LIVE_EXTENDED_SUFFIX * 3);
 
   constructor(
     private readonly gl: WebGL2RenderingContext,
@@ -123,6 +138,7 @@ export class LiveAdjustmentPreviewPass {
         BLEND_MODE_INDEX[input.adjustment.blendMode],
       );
       setAdjustmentUniforms(gl, this.program, input.adjustment);
+      this.setExtendedSuffixUniforms(input.extendedSuffix);
 
       const pixel = input.pixel;
       bindTexture(gl, PIXEL_UNIT, pixel?.texture ?? this.whiteMask);
@@ -179,6 +195,32 @@ export class LiveAdjustmentPreviewPass {
     this.gl.deleteVertexArray(this.quad);
     this.pool.release(this.whiteMask);
     this.pool.release(this.identityCurveLut);
+  }
+
+  private setExtendedSuffixUniforms(layers: readonly LiveExtendedAdjustmentLayer[]): void {
+    const { gl, program } = this;
+    gl.uniform1i(program.uniform('u_extendedCount'), layers.length);
+    if (layers.length === 0) return;
+
+    for (const [index, layer] of layers.entries()) {
+      const adjustment = layer.adjustment;
+      const offset = index * 3;
+      this.suffixParams[offset] = ADJUSTMENT_TYPE_INDEX[adjustment.type];
+      this.suffixParams[offset + 1] = layer.opacity;
+      this.suffixParams[offset + 2] =
+        adjustment.type === 'splitTone' ? 0 : normalizedAmount(adjustment.params.amount);
+
+      if (adjustment.type === 'splitTone') {
+        const { shadowHue, shadowAmount, highlightHue, highlightAmount } = adjustment.params;
+        this.suffixShadow.set(strengthWeightedTint(shadowHue, shadowAmount), offset);
+        this.suffixHighlight.set(strengthWeightedTint(highlightHue, highlightAmount), offset);
+      }
+    }
+
+    const length = layers.length * 3;
+    gl.uniform3fv(program.uniform('u_extendedParams[0]'), this.suffixParams, 0, length);
+    gl.uniform3fv(program.uniform('u_extendedShadow[0]'), this.suffixShadow, 0, length);
+    gl.uniform3fv(program.uniform('u_extendedHighlight[0]'), this.suffixHighlight, 0, length);
   }
 
   private uploadCurveLuts(layer: AdjustmentLayer): CurveLutTextures {

@@ -3,15 +3,18 @@
 // During a control drag the canvas is the only consumer of the edited composite. The normal
 // pipeline still composites at document resolution so readbacks and the committed frame are
 // exact, but that means several 4K intermediate passes per pointer frame. This shader instead
-// evaluates the same pixel-local adjustment + one following simple pixel layer at the document
+// evaluates the same pixel-local adjustment and supported suffix at the document
 // texel that the nearest-neighbour present pass would sample for each screen fragment. Because
 // every operation is pixel-local and the vertex stage/v_doc evaluation are the present pass's
 // own, the canvas result is the same while memory traffic scales with screen pixels rather
-// than document pixels. The intermediate quantization step is reproduced explicitly so fusing
-// the two document-space passes does not change their half-float rounding boundary.
+// than document pixels. The shader reproduces each pass's intermediate quantization before
+// evaluating the following layer, preserving the render target's rounding boundaries.
 
 import { ADJUSTMENT_FRAGMENT_SHADER } from './adjustments.glsl.ts';
 import { COMPOSITE_FRAGMENT_SHADER } from './composite.glsl.ts';
+
+/** A nine-effect stack can preview its first adjustment and up to eight extended successors. */
+export const MAX_LIVE_EXTENDED_SUFFIX = 8;
 
 /** Blend helpers shared by the compositor, with the mode passed instead of a pass-global uniform. */
 function blendDefinitionsGlsl(): string {
@@ -55,8 +58,8 @@ function adjustmentDefinitionsGlsl(): string {
 
 /**
  * Present-shader fragment companion: evaluates the cached composite below one adjustment, the
- * adjustment itself, and optionally one unclipped pixel layer above it for the exact document
- * texel selected by `v_doc`, then applies the same checkerboard composite as the normal present
+ * adjustment itself, and a supported suffix for the exact document texel selected by `v_doc`.
+ * It then applies the same checkerboard composite as the normal present
  * pass. Texture inputs remain document-sized; only rasterization is screen-sized.
  */
 export const LIVE_ADJUSTMENT_FRAGMENT_SHADER = `#version 300 es
@@ -71,6 +74,12 @@ uniform bool u_hasAdjustmentMask;
 uniform float u_adjustmentOpacity;
 uniform int u_adjustmentMode;       // BLEND_MODE_INDEX
 uniform int u_adjustmentType;       // ADJUSTMENT_TYPE_INDEX
+
+// Optional normal, unmasked extended layers above the edited adjustment.
+uniform int u_extendedCount;
+uniform vec3 u_extendedParams[${MAX_LIVE_EXTENDED_SUFFIX}]; // type, opacity, amount
+uniform vec3 u_extendedShadow[${MAX_LIVE_EXTENDED_SUFFIX}];
+uniform vec3 u_extendedHighlight[${MAX_LIVE_EXTENDED_SUFFIX}];
 
 uniform sampler2D u_pixel;          // premultiplied following pixel layer, layer-sized
 uniform sampler2D u_pixelMask;      // r8, document-sized (1x1 white when absent)
@@ -120,6 +129,21 @@ vec4 applyAdjustment(vec4 backdrop, ivec2 docPixel) {
   return vec4(mix(backdrop.rgb, ab * blended, k), ab);
 }
 
+vec4 applyExtendedSuffix(vec4 backdrop, ivec2 docPixel) {
+  float alpha = backdrop.a;
+  if (alpha <= 0.0) return backdrop;
+  for (int i = 0; i < u_extendedCount; i++) {
+    vec3 params = u_extendedParams[i];
+    vec3 cb = clamp(backdrop.rgb / alpha, 0.0, 1.0);
+    vec3 ca = adjustExtended(
+      cb, docPixel, u_docPixels, int(params.x), params.z, u_extendedShadow[i], u_extendedHighlight[i]
+    );
+    vec3 adjusted = alpha * clamp(ca, 0.0, 1.0);
+    backdrop = quantizeIntermediate(vec4(mix(backdrop.rgb, adjusted, params.y), alpha));
+  }
+  return backdrop;
+}
+
 vec4 applyPixelLayer(vec4 backdrop, ivec2 docPixel) {
   ivec2 layerPixel = docPixel - u_pixelOffset;
   if (any(lessThan(layerPixel, ivec2(0))) || any(greaterThanEqual(layerPixel, u_pixelSize))) {
@@ -146,6 +170,7 @@ void main() {
   ivec2 docPixel = clamp(ivec2(floor(v_doc)), ivec2(0), u_docPixels - 1);
   vec4 backdrop = u_hasBelow ? texelFetch(u_below, docPixel, 0) : vec4(0.0);
   vec4 colour = quantizeIntermediate(applyAdjustment(backdrop, docPixel));
+  if (u_extendedCount > 0) colour = applyExtendedSuffix(colour, docPixel);
   if (u_hasPixel) colour = quantizeIntermediate(applyPixelLayer(colour, docPixel));
 
   vec2 fromTopLeft = vec2(gl_FragCoord.x, u_canvasHeight - gl_FragCoord.y);

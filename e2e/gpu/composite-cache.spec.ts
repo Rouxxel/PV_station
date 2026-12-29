@@ -102,6 +102,24 @@ test('the live adjustment fast path is byte-identical and draws one canvas pass 
   expect(result.hiddenClippedFastSecondDraws).toBe(result.hiddenClippedControlSecondDraws);
 });
 
+test('nine extended preview effects preserve document-space bytes and reject unsupported suffixes', async ({
+  page,
+}) => {
+  const results = await page.evaluate(() =>
+    (window.__harness?.['compositeCache'] as CacheHarness).extendedSuffixPreviewByteIdentical(),
+  );
+  expect(results).toHaveLength(6);
+  for (const result of results) {
+    expect(result.mismatches, result.label).toEqual([]);
+    expect(result.controlSecondDraws, result.label).toBe(11);
+    if (result.expectedFastPath) {
+      expect(result.secondDraws, result.label).toBe(1);
+    } else {
+      expect(result.secondDraws, result.label).toBeGreaterThan(1);
+    }
+  }
+});
+
 test('extended adjustment edits refresh cached pixels and restore the original composite', async ({
   page,
 }) => {

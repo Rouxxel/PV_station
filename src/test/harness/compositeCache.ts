@@ -681,14 +681,13 @@ function renderLivePreviewRun(
   type: AdjustmentParams['type'],
   compositeCache: boolean,
   forceRgba8: boolean,
-  extraSuffix: boolean,
-  hiddenClipped = false,
+  stack: Stack = livePreviewStack(type),
 ): LiveRenderRun {
   const renderer = new Renderer({ passes: [], compositeCache, forceRgba8 });
   const canvas = document.createElement('canvas');
   renderer.attach(canvas);
   try {
-    const { layers, buffers } = livePreviewStack(type, extraSuffix, hiddenClipped);
+    const { layers, buffers } = stack;
     renderer.setDocument(documentOf(WIDTH, HEIGHT, layers), buffers);
     renderer.setViewport(
       createViewport({
@@ -759,8 +758,8 @@ export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdent
   for (const type of types) {
     for (const forceRgba8 of [false, true]) {
       const label = `${type}${forceRgba8 ? ' rgba8' : ' rgba16f'}`;
-      const fast = renderLivePreviewRun(type, true, forceRgba8, false);
-      const control = renderLivePreviewRun(type, false, forceRgba8, false);
+      const fast = renderLivePreviewRun(type, true, forceRgba8);
+      const control = renderLivePreviewRun(type, false, forceRgba8);
       const firstMismatch = byteMismatch(`${label} first`, fast.first, control.first);
       const secondMismatch = byteMismatch(`${label} second`, fast.second, control.second);
       if (firstMismatch) mismatches.push(firstMismatch);
@@ -773,8 +772,9 @@ export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdent
     }
   }
 
-  const fallbackFast = renderLivePreviewRun('hsl', true, false, true);
-  const fallbackControl = renderLivePreviewRun('hsl', false, false, true);
+  const extraSuffix = livePreviewStack('hsl', true);
+  const fallbackFast = renderLivePreviewRun('hsl', true, false, extraSuffix);
+  const fallbackControl = renderLivePreviewRun('hsl', false, false, extraSuffix);
   const fallbackMismatch = byteMismatch(
     'fallback second',
     fallbackFast.second,
@@ -782,8 +782,9 @@ export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdent
   );
   if (fallbackMismatch) mismatches.push(fallbackMismatch);
 
-  const hiddenClippedFast = renderLivePreviewRun('hsl', true, false, false, true);
-  const hiddenClippedControl = renderLivePreviewRun('hsl', false, false, false, true);
+  const hiddenClipped = livePreviewStack('hsl', false, true);
+  const hiddenClippedFast = renderLivePreviewRun('hsl', true, false, hiddenClipped);
+  const hiddenClippedControl = renderLivePreviewRun('hsl', false, false, hiddenClipped);
   const hiddenClippedMismatch = byteMismatch(
     'hidden clipped suffix second',
     hiddenClippedFast.second,
@@ -803,6 +804,51 @@ export function liveAdjustmentPreviewByteIdentical(): LiveAdjustmentPreviewIdent
     hiddenClippedFastSecondDraws: hiddenClippedFast.secondDraws,
     hiddenClippedControlSecondDraws: hiddenClippedControl.secondDraws,
   };
+}
+
+export function extendedSuffixPreviewByteIdentical(): {
+  label: string;
+  mismatches: string[];
+  expectedFastPath: boolean;
+  secondDraws: number;
+  controlSecondDraws: number;
+}[] {
+  const { buffers } = livePreviewStack('contrast');
+  const base = pixelLayer('base', { width: WIDTH, height: HEIGHT });
+  return (['unmasked', 'masked', 'blended'] as const).flatMap((scenario) => {
+    const layers = [
+      base,
+      ...Object.values(EXTENDED_ADJUSTMENT_CASES).map(({ adjustment: value }, index) =>
+        adjustment(index === 0 ? 'adj-live' : value.type, value, {
+          opacity: 0.53 + index * 0.05,
+          mask:
+            scenario === 'masked' && value.type === 'warmth'
+              ? { enabled: true, buffer: 'mid-mask' }
+              : null,
+          blendMode: scenario === 'blended' && value.type === 'fade' ? 'screen' : 'normal',
+        }),
+      ),
+    ];
+    return [false, true].map((forceRgba8) => {
+      const label = `${scenario} ${forceRgba8 ? 'rgba8' : 'rgba16f'}`;
+      const actual = renderLivePreviewRun('contrast', true, forceRgba8, { layers, buffers });
+      const control = renderLivePreviewRun('contrast', false, forceRgba8, { layers, buffers });
+      const mismatches = [
+        byteMismatch(`${label} first`, actual.first, control.first),
+        byteMismatch(`${label} second`, actual.second, control.second),
+      ].filter((value) => value !== null);
+      if (!byteMismatch(label, control.first, control.second)) {
+        mismatches.push(`${label} fixture produced identical frames for different Contrast values`);
+      }
+      return {
+        label,
+        mismatches,
+        expectedFastPath: scenario === 'unmasked' && !forceRgba8,
+        secondDraws: actual.secondDraws,
+        controlSecondDraws: control.secondDraws,
+      };
+    });
+  });
 }
 
 /** Replacing each extended layer's parameters must invalidate retained composite results. */

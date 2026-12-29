@@ -904,7 +904,7 @@ test('F-13 nine extended adjustments on a 4K document', async ({ page }) => {
   const gpu = await gpuRendererName(page);
   const before = await measureInstrumentFloor(page);
   // Editing the top Vignette reuses all eight preceding adjustments from the prefix cache
-  // after the first draw. Bottom Contrast forces all nine adjustment passes on every frame.
+  // after the first draw. Editing bottom Contrast evaluates all nine effects per screen pixel.
   const vignette = await measureExtendedAdjustmentDrag(page, docId, 'vignette');
   const between = await measureInstrumentFloor(page);
   const contrast = await measureExtendedAdjustmentDrag(page, docId, 'contrast');
@@ -914,20 +914,18 @@ test('F-13 nine extended adjustments on a 4K document', async ({ page }) => {
   );
   for (const [label, data] of [
     ['top Vignette, cached prefix', vignette],
-    ['bottom Contrast, nine passes', contrast],
+    ['bottom Contrast, nine screen-space effects', contrast],
   ] as const) {
     console.log(
       `[bench] ${label}: p95 ${formatMs(data.p95)} (${data.samples} intervals), driver p95 ${formatMs(data.driverP95)}, longest ${formatMs(data.longestDriverInterval)}`,
     );
     expect(data.samples).toBeGreaterThanOrEqual(30);
+    expect(data.longestDriverInterval, `${label} drag must stay unthrottled`).toBeLessThan(500);
   }
   const floorP95 = Math.max(before.p95, between.p95, after.p95);
   expect(floorP95, 'idle rAF must remain at display cadence').toBeLessThan(25);
-  expect(
-    vignette.longestDriverInterval,
-    'the Vignette drag must stay unthrottled even if idle rAF was at display cadence',
-  ).toBeLessThan(500);
   expect(frameTimePasses(vignette.p95, floorP95), 'top-layer live drag frame budget').toBe(true);
+  expect(frameTimePasses(contrast.p95, floorP95), 'all-nine live drag frame budget').toBe(true);
 });
 
 test('PRD §4 performance benchmark', async ({ page }) => {

@@ -244,11 +244,11 @@ float luminance(vec3 rgb) {
   return rgb.g + RED_LUMA * (rgb.r - rgb.g) + BLUE_LUMA * (rgb.b - rgb.g);
 }
 
-vec3 shiftTonalRange(vec3 rgb, bool highlights) {
+vec3 shiftTonalRange(vec3 rgb, float amount, bool highlights) {
   float luma = luminance(rgb);
   float weight = highlights ? luma : 1.0 - luma;
-  float target = u_amount >= 0.0 ? 1.0 : 0.0;
-  return rgb + 0.3 * abs(u_amount) * weight * weight * (target - luma);
+  float target = amount >= 0.0 ? 1.0 : 0.0;
+  return rgb + 0.3 * abs(amount) * weight * weight * (target - luma);
 }
 
 vec3 adjustLux(vec3 rgb, float amount) {
@@ -271,29 +271,32 @@ vec3 adjustLux(vec3 rgb, float amount) {
   return mappedLuma + (rgb - luma) * scale;
 }
 
-vec3 adjustSplitTone(vec3 rgb) {
+vec3 adjustSplitTone(vec3 rgb, vec3 shadowTint, vec3 highlightTint) {
   float luma = luminance(rgb);
   float inv = 1.0 - luma;
-  return rgb + luma * inv * (inv * u_splitToneShadow + luma * u_splitToneHighlight);
+  return rgb + luma * inv * (inv * shadowTint + luma * highlightTint);
 }
 
-vec3 adjustExtended(vec3 rgb, ivec2 docPixel, ivec2 docSize) {
-  float positiveAmount = max(0.0, u_amount);
-  switch (u_adjustmentType) {
+vec3 adjustExtended(
+  vec3 rgb, ivec2 docPixel, ivec2 docSize, int adjustmentType, float amount,
+  vec3 shadowTint, vec3 highlightTint
+) {
+  float positiveAmount = max(0.0, amount);
+  switch (adjustmentType) {
     case ${ADJUSTMENT_TYPE_INDEX.contrast}:
-      return (rgb - 0.5) * (1.0 + u_amount) + 0.5;
+      return (rgb - 0.5) * (1.0 + amount) + 0.5;
     case ${ADJUSTMENT_TYPE_INDEX.highlights}:
-      return shiftTonalRange(rgb, true);
+      return shiftTonalRange(rgb, amount, true);
     case ${ADJUSTMENT_TYPE_INDEX.shadows}:
-      return shiftTonalRange(rgb, false);
+      return shiftTonalRange(rgb, amount, false);
     case ${ADJUSTMENT_TYPE_INDEX.lux}:
       return adjustLux(rgb, positiveAmount);
     case ${ADJUSTMENT_TYPE_INDEX.warmth}:
-      return rgb + 0.15 * u_amount * vec3(1.0, -(RED_LUMA - BLUE_LUMA) / GREEN_LUMA, -1.0);
+      return rgb + 0.15 * amount * vec3(1.0, -(RED_LUMA - BLUE_LUMA) / GREEN_LUMA, -1.0);
     case ${ADJUSTMENT_TYPE_INDEX.tint}:
-      return rgb + 0.15 * u_amount * vec3(1.0, -(RED_LUMA + BLUE_LUMA) / GREEN_LUMA, 1.0);
+      return rgb + 0.15 * amount * vec3(1.0, -(RED_LUMA + BLUE_LUMA) / GREEN_LUMA, 1.0);
     case ${ADJUSTMENT_TYPE_INDEX.splitTone}:
-      return adjustSplitTone(rgb);
+      return adjustSplitTone(rgb, shadowTint, highlightTint);
     case ${ADJUSTMENT_TYPE_INDEX.fade}: {
       vec3 inv = 1.0 - rgb;
       return rgb + 0.25 * positiveAmount * inv * inv;
@@ -315,7 +318,10 @@ vec3 adjustStraight(vec3 rgb, ivec2 docPixel, ivec2 docSize) {
     case ${ADJUSTMENT_TYPE_INDEX.curves}: return adjustCurves(rgb * 255.0) / 255.0;
     case ${ADJUSTMENT_TYPE_INDEX.levels}: return adjustLevels(rgb * 255.0) / 255.0;
     case ${ADJUSTMENT_TYPE_INDEX.exposure}: return adjustExposure(rgb * 255.0) / 255.0;
-    default: return adjustExtended(rgb, docPixel, docSize);
+    default:
+      return adjustExtended(
+        rgb, docPixel, docSize, u_adjustmentType, u_amount, u_splitToneShadow, u_splitToneHighlight
+      );
   }
 }
 
