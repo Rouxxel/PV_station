@@ -197,6 +197,17 @@ describe('dirtyRect', () => {
 });
 
 describe('dabCoverage', () => {
+  it('uses the preset hardness and antialiases inside the square boundary', () => {
+    const dab: Dab = { x: 10, y: 10.5, size: 10, flowAlpha: 1 };
+    expect(dabCoverage(dab, 1, 13, 10, 'soft-round')).toBeCloseTo(0.648);
+    expect(dabCoverage(dab, 0, 13, 10, 'hard-round')).toBe(1);
+    expect(dabCoverage(dab, 0, 14, 10, 'hard-round')).toBeCloseTo(0.5);
+    expect(dabCoverage(dab, 1, 13, 14, 'hard-round')).toBe(0);
+    expect(dabCoverage(dab, 0, 13, 14, 'square')).toBe(1);
+    expect(dabCoverage(dab, 0, 14, 14, 'square')).toBeCloseTo(0.5);
+    expect(dabCoverage(dab, 0, 15, 14, 'square')).toBe(0);
+  });
+
   const dab: Dab = { x: 10, y: 10, size: 10, flowAlpha: 1 };
 
   it('is full inside hardness x r and zero from r outwards', () => {

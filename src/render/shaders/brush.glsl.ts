@@ -42,13 +42,15 @@ precision highp float;
 in vec2 v_center;
 in float v_radius;
 in float v_flow;
-uniform float u_hardness;
+uniform vec2 u_tip; // hardness, square flag
 out vec4 outColor;
 
 void main() {
   // gl_FragCoord.xy is the pixel centre (x + 0.5, y + 0.5).
-  float inner = max(0.0, min(u_hardness * v_radius, v_radius - 1.0));
-  float t = clamp((distance(gl_FragCoord.xy, v_center) - inner) / (v_radius - inner), 0.0, 1.0);
+  vec2 delta = gl_FragCoord.xy - v_center;
+  float dist = u_tip.y == 1.0 ? max(abs(delta.x), abs(delta.y)) : length(delta);
+  float inner = max(0.0, min(u_tip.x * v_radius, v_radius - 1.0));
+  float t = clamp((dist - inner) / (v_radius - inner), 0.0, 1.0);
   float coverage = 1.0 - t * t * (3.0 - 2.0 * t);
   float a = v_flow * coverage;
   outColor = vec4(a, 0.0, 0.0, a);

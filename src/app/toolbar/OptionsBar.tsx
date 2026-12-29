@@ -1,6 +1,7 @@
 import { useId } from 'react';
 import { useStore } from 'zustand';
 import { getAppStore, type AppStore } from '../../state/store';
+import { PAINT_TOOL_IDS, paintBrushShape } from '../../tools/brush';
 import type {
   ColourToolOption,
   SelectToolOption,
@@ -131,9 +132,13 @@ function ToolOptions({ tool, source, store }: { tool: Tool; source: ToolSource; 
   // Subscribing to this tool's stored record re-renders the bar on every option change.
   useStore(store, (state) => state.toolOptions[tool.id]);
   const values = source.options(tool.id, store);
+  const options =
+    PAINT_TOOL_IDS.includes(tool.id) && paintBrushShape(values) !== 'round'
+      ? tool.optionsSchema.filter((option) => option.key !== 'hardness')
+      : tool.optionsSchema;
   return (
     <>
-      {tool.optionsSchema.map((option) => (
+      {options.map((option) => (
         <OptionControl
           key={`${tool.id}.${option.key}`}
           option={option}

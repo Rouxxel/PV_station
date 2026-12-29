@@ -3,6 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 type DocumentsModule = typeof import('../../src/state/actions/documents.ts');
 type ViewportStateModule = typeof import('../../src/app/canvas/viewportState.ts');
 type UiModule = typeof import('../../src/state/actions/ui.ts');
+type RegistryModule = typeof import('../../src/tools/registry.ts');
 
 test.use({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2, reducedMotion: 'reduce' });
 
@@ -55,6 +56,7 @@ test('paint cursors track position, zoom and size while temporary tools keep the
   await expect(outline).toHaveCSS('pointer-events', 'none');
   await expect(outline).toHaveCSS('width', '120px');
   await expect(outline).toBeVisible();
+  await expect(outline).toHaveCSS('border-radius', '50%');
   const box = (await outline.boundingBox())!;
   expect(box.x + box.width / 2).toBeCloseTo(x + 208);
   expect(box.y + box.height / 2).toBeCloseTo(y + 168);
@@ -83,7 +85,17 @@ test('paint cursors track position, zoom and size while temporary tools keep the
   await page.keyboard.up('ControlOrMeta');
   await expect(outline).toBeVisible();
 
+  // Changing the other paint tool's shape updates the stationary Brush outline too.
+  await page.evaluate(async () => {
+    const registry = (await import('/src/tools/registry.ts' as string)) as RegistryModule;
+    registry.setToolOption('eraser', 'shape', 'square');
+  });
+  await expect(outline).toHaveAttribute('data-brush-shape', 'square');
+  await expect(outline).toHaveCSS('border-radius', '0px');
+  await expect(outline).toHaveCSS('width', '80px');
+
   await page.keyboard.press('e');
+  await expect(outline).toHaveAttribute('data-brush-shape', 'square');
   await expect(canvas(page)).toHaveCSS('cursor', /(?:eraser\.svg|%23eraser).*crosshair$/);
   await expect(outline).toHaveAttribute('data-cursor-preview', 'eraser');
   await expect(outline).toHaveCSS('width', '60px');

@@ -22,6 +22,7 @@
 // milliseconds at 4K.
 
 import {
+  brushHardness,
   clipRect,
   dabRect,
   maskGrey,
@@ -180,7 +181,11 @@ export class BrushEngine {
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR);
       this.dabProgram.use();
       gl.uniform2f(this.dabProgram.uniform('u_targetSize'), width, height);
-      gl.uniform1f(this.dabProgram.uniform('u_hardness'), stroke.params.hardness);
+      gl.uniform2f(
+        this.dabProgram.uniform('u_tip'),
+        brushHardness(stroke.params.hardness, stroke.params.shape),
+        stroke.params.shape === 'square' ? 1 : 0,
+      );
       gl.bindVertexArray(this.vao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.dabBuffer);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);

@@ -48,7 +48,7 @@ export type StrokeBrush = Pick<
   BrushParams,
   'size' | 'hardness' | 'opacity' | 'flow' | 'pressureSize' | 'pressureOpacity'
 > &
-  Partial<Pick<BrushParams, 'spacing'>>;
+  Partial<Pick<BrushParams, 'spacing' | 'shape'>>;
 
 export interface BeginStrokeParams {
   /** The view's stroke session API (`ToolContext.renderer`); members may be missing. */
@@ -194,6 +194,7 @@ export function beginStroke(params: BeginStrokeParams): boolean {
   const selection = quickMask ? null : activeSelection(entry.doc);
   const started = renderer.beginStroke(target.bufferId, {
     hardness: brush.hardness,
+    shape: brush.shape ?? 'round',
     opacity: brush.opacity,
     mode,
     color,

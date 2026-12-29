@@ -20,6 +20,9 @@ import type { Rect } from '../document/types';
 
 export type BrushMode = 'paint' | 'erase';
 
+/** Round keeps the separately adjustable hardness. The other tips use preset hardness. */
+export type BrushShape = 'round' | 'soft-round' | 'hard-round' | 'square';
+
 /** Straight sRGB colour, 0..255 per channel. */
 export type Rgb8 = readonly [number, number, number];
 
@@ -28,6 +31,8 @@ export interface BrushParams {
   size: number;
   /** 0 = soft (falloff from the centre), 1 = hard (1 px anti-aliased edge). */
   hardness: number;
+  /** Dab shape preset, defaulting to the adjustable round tip. */
+  shape?: BrushShape;
   /** Cap of the whole stroke, 0..1. */
   opacity: number;
   /** Per-dab build-up, 0..1. */
@@ -52,7 +57,7 @@ export interface BrushParams {
 /** The brush parameters a stroke on a target needs (GPU session and CPU reference alike). */
 export type StrokeApplyParams = Pick<
   BrushParams,
-  'hardness' | 'opacity' | 'mode' | 'color' | 'grey' | 'clip'
+  'hardness' | 'shape' | 'opacity' | 'mode' | 'color' | 'grey' | 'clip'
 >;
 
 /** One pointer sample; `pressure` is 0..1 (mouse input counts as 1). */
@@ -183,6 +188,12 @@ export function dabRadius(size: number): number {
   return Math.max(MIN_DAB_RADIUS, size / 2);
 }
 
+/** Hardness used to render the given preset. */
+export function brushHardness(hardness: number, shape: BrushShape = 'round'): number {
+  if (shape === 'round') return hardness;
+  return shape === 'soft-round' ? 0.5 : 1;
+}
+
 /** Radius inside which a dab covers fully: `hardness · r`, keeping at least 1 px of falloff. */
 export function innerRadius(radius: number, hardness: number): number {
   return Math.max(0, Math.min(clamp01(hardness) * radius, radius - 1));
@@ -192,10 +203,18 @@ export function innerRadius(radius: number, hardness: number): number {
  * Coverage (0..1) of pixel (px, py) by a dab, sampled at the pixel centre: 1 inside
  * `innerRadius`, smoothstep down to 0 at `dabRadius`. The GPU shader uses the same formula.
  */
-export function dabCoverage(dab: Dab, hardness: number, px: number, py: number): number {
+export function dabCoverage(
+  dab: Dab,
+  hardness: number,
+  px: number,
+  py: number,
+  shape: BrushShape = 'round',
+): number {
   const radius = dabRadius(dab.size);
-  const inner = innerRadius(radius, hardness);
-  const distance = Math.hypot(px + 0.5 - dab.x, py + 0.5 - dab.y);
+  const inner = innerRadius(radius, brushHardness(hardness, shape));
+  const dx = px + 0.5 - dab.x;
+  const dy = py + 0.5 - dab.y;
+  const distance = shape === 'square' ? Math.max(Math.abs(dx), Math.abs(dy)) : Math.hypot(dx, dy);
   return 1 - smoothstep(inner, radius, distance);
 }
 
@@ -258,6 +277,7 @@ export function referenceStrokeMask(
   height: number,
   dabs: readonly Dab[],
   hardness: number,
+  shape: BrushShape = 'round',
 ): Float64Array {
   // Holds Π(1 − flowAlpha · coverage) until the final inversion.
   const remaining = new Float64Array(width * height).fill(1);
@@ -267,7 +287,8 @@ export function referenceStrokeMask(
     for (let y = rect.y; y < rect.y + rect.height; y++) {
       for (let x = rect.x; x < rect.x + rect.width; x++) {
         const i = y * width + x;
-        remaining[i] = (remaining[i] ?? 1) * (1 - dab.flowAlpha * dabCoverage(dab, hardness, x, y));
+        remaining[i] =
+          (remaining[i] ?? 1) * (1 - dab.flowAlpha * dabCoverage(dab, hardness, x, y, shape));
       }
     }
   }
@@ -287,7 +308,7 @@ export function referenceStroke(
   if (data.length !== width * height * channels) {
     throw new RangeError(`Expected ${width * height * channels} values, got ${data.length}.`);
   }
-  const mask = referenceStrokeMask(width, height, dabs, params.hardness);
+  const mask = referenceStrokeMask(width, height, dabs, params.hardness, params.shape);
   const clip = params.clip ?? null;
   if (clip && clip.length !== width * height) {
     throw new RangeError(`Expected a ${width * height}-value clip, got ${clip.length}.`);

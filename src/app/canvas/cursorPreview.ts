@@ -1,7 +1,7 @@
 import { dabRadius } from '../../core/brush/dabs';
 import { screenToDoc } from '../../core/geometry/viewport';
 import type { AppStore } from '../../state/store';
-import { paintBrushSize } from '../../tools/brush';
+import { paintBrushShape, paintBrushSize } from '../../tools/brush';
 import { sampleToolColor } from '../../tools/eyedropper';
 import { normalizePressure } from '../../tools/input';
 import { getToolOptions } from '../../tools/registry';
@@ -120,8 +120,8 @@ export class CursorPreview {
         this.diameter = diameter;
         style.width = style.height = `${diameter}px`;
       }
-      // Paint footprints are round today; shape can vary independently of position and diameter.
-      this.element.dataset.brushShape = 'circle';
+      const shape = paintBrushShape(options) === 'square' ? 'square' : 'circle';
+      if (this.element.dataset.brushShape !== shape) this.element.dataset.brushShape = shape;
       style.transform = `translate(${x}px, ${y}px)`;
     }
     this.element.hidden = false;
