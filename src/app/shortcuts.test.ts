@@ -192,12 +192,26 @@ describe('menu model', () => {
     expect(view.nodes[0]).toMatchObject({ type: 'submenu', label: 'Theme' });
   });
 
-  it('disables every Filter and AI item with the later-phase reason', () => {
-    const items = collectMenuEntries()
-      .filter(isMenuItem)
-      .filter((i) => i.menu === 'Filter' || i.menu === 'AI');
-    expect(items.length).toBeGreaterThan(0);
-    for (const item of items) expect(item.disabledReason).toBe('COMING IN A LATER PHASE');
+  it('registers Sharpen and Grain with dynamic eligibility and keeps later-phase items disabled', () => {
+    const items = collectMenuEntries().filter(isMenuItem);
+    const placeholders = items.filter((item) => item.menu === 'AI' || item.id === 'filter.blur');
+    expect(placeholders.map((item) => item.id)).toEqual(
+      expect.arrayContaining([
+        'filter.blur',
+        'ai.remove-background',
+        'ai.upscale',
+        'ai.generative-fill',
+        'ai.relight',
+      ]),
+    );
+    for (const item of placeholders) expect(item.disabledReason).toBe('COMING IN A LATER PHASE');
+
+    const filterItems = items.filter((item) => item.menu === 'Filter' && item.id !== 'filter.blur');
+    expect(filterItems.map((item) => item.id)).toEqual(['filter.sharpen', 'filter.grain']);
+    for (const item of filterItems) {
+      expect(item.disabledReason).toBeUndefined();
+      expect(item.enabled).toBeTypeOf('function');
+    }
   });
 
   it('rejects duplicate item ids and groups submenus', () => {

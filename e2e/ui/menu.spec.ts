@@ -178,9 +178,13 @@ test('Window toggles flip the panel visibility flags', async ({ page }) => {
 });
 
 for (const menu of ['Filter', 'AI']) {
-  test(`${menu} items are disabled until a later phase`, async ({ page }) => {
+  test(`${menu} placeholder items are disabled until a later phase`, async ({ page }) => {
     await topMenu(page, menu).click();
-    const rows = page.getByRole('menu', { name: menu }).getByRole('menuitem');
+    const list = page.getByRole('menu', { name: menu });
+    const rows =
+      menu === 'Filter'
+        ? list.getByRole('menuitem', { name: /^Blur/ })
+        : list.getByRole('menuitem');
     expect(await rows.count()).toBeGreaterThan(0);
     for (const row of await rows.all()) {
       await expect(row).toHaveAttribute('aria-disabled', 'true');

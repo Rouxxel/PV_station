@@ -1184,3 +1184,103 @@ test('autosave stays within the main-thread task budget on the PRD 4K document',
   expect(result.inputs.every((input) => input.duringSave && input.delay < 50)).toBe(true);
   expect(result.longTasks).toEqual([]);
 });
+
+async function measureFilterApply(page: Page, docId: string, kind: 'sharpen' | 'grain') {
+  const label = kind === 'sharpen' ? 'Sharpen' : 'Grain';
+  await page.getByRole('menubar').getByRole('menuitem', { name: 'Filter', exact: true }).click();
+  await page.getByRole('menuitem', { name: label + '…' }).click();
+  const dialog = page.getByRole('dialog', { name: label });
+  const apply = dialog.getByRole('button', { name: 'Apply' });
+  const result = await apply.evaluate(
+    async (button, { docId, label }) => {
+      const { getAppStore } = (await import('/src/state/store.ts' as string)) as StoreModule;
+      const store = getAppStore();
+      const bench = window.__pvBench!;
+      const nextFrame = () => new Promise<number>((resolve) => requestAnimationFrame(resolve));
+      await nextFrame();
+      bench.frames.length = 0;
+      let lastFrame = await nextFrame();
+      let maxFrameGap = 0;
+      let commitEnd = 0;
+      const stop = store.subscribe((state) => {
+        if (state.documents[docId]?.history.undoLabel === label && commitEnd === 0) {
+          commitEnd = performance.now();
+        }
+      });
+      const start = performance.now();
+      try {
+        if (!(button instanceof HTMLButtonElement)) throw new Error('Missing Apply button');
+        button.click();
+        for (;;) {
+          const frame = await nextFrame();
+          maxFrameGap = Math.max(maxFrameGap, frame - lastFrame);
+          lastFrame = frame;
+          const rendered = commitEnd
+            ? bench.frames.find(({ canvasEnd }) => canvasEnd >= commitEnd)
+            : undefined;
+          if (rendered) {
+            // If this callback ran after the draw in the same frame, the next timestamp also
+            // captures any frame skipped by texture upload and canvas submission.
+            const afterDraw = await nextFrame();
+            return {
+              appliedMs: commitEnd - start,
+              renderedMs: rendered.canvasEnd - start,
+              maxFrameGap: Math.max(maxFrameGap, afterDraw - frame),
+            };
+          }
+          if (performance.now() - start > 5000) throw new Error('The filtered layer was not drawn');
+        }
+      } finally {
+        stop();
+      }
+    },
+    { docId, label },
+  );
+  await expect(dialog).toHaveCount(0);
+  return result;
+}
+
+test('F-15 Apply to rendered result and frame gaps on one 4K pixel layer', async ({ page }) => {
+  await isolateOrigin(page);
+  await installFrameProbe(page);
+  await page.goto('/');
+  await expect(page.getByRole('menubar')).toBeVisible();
+  await page.bringToFront();
+  const base = benchmarkDocumentSpec();
+  const docId = await openBenchmarkDocument(page, {
+    ...base,
+    layers: [base.layers[0]!],
+    sliderLayerId: base.paintLayerId,
+  });
+  const gpu = await gpuRendererName(page);
+  const floor = await measureInstrumentFloor(page);
+  console.log('[bench] F-15 ' + gpu + ' | idle frame p95 ' + formatMs(floor.p95));
+  expect(floor.p95, 'instrument requires unthrottled requestAnimationFrame').toBeLessThan(25);
+
+  for (const kind of ['sharpen', 'grain'] as const) {
+    for (let run = 1; run <= 3; run++) {
+      const result = await measureFilterApply(page, docId, kind);
+      console.log(
+        '[bench] ' +
+          kind +
+          ' ' +
+          run +
+          ': Apply to commit ' +
+          formatMs(result.appliedMs) +
+          ', first canvas draw ' +
+          formatMs(result.renderedMs) +
+          ', longest frame gap ' +
+          formatMs(result.maxFrameGap),
+      );
+      expect(result.renderedMs).toBeLessThan(1000);
+      expect(result.maxFrameGap).toBeLessThan(100);
+      await page.evaluate(async () => {
+        const { undo } = (await import('/src/state/actions/history.ts' as string)) as HistoryModule;
+        undo();
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+      });
+    }
+  }
+});
