@@ -18,7 +18,7 @@ import {
   type LevelsChannel,
   type LevelsParams,
 } from './types';
-import type { AdjustmentParams } from '../document/types';
+import type { CoreAdjustmentParams } from '../document/types';
 
 // 17 evenly spaced integer sample values in 0..255 → 17³ = 4913 grid combinations.
 const GRID = Array.from({ length: 17 }, (_, i) => Math.round((i * 255) / 16));
@@ -89,10 +89,10 @@ describe('defaults are exact identity transforms', () => {
   });
 
   it.each([
-    [{ type: 'hsl', params: defaultHslParams() } as AdjustmentParams, 'hsl'],
-    [{ type: 'levels', params: defaultLevelsParams() } as AdjustmentParams, 'levels'],
-    [{ type: 'curves', params: defaultCurvesParams() } as AdjustmentParams, 'curves'],
-    [{ type: 'exposure', params: defaultExposureParams() } as AdjustmentParams, 'exposure'],
+    [{ type: 'hsl', params: defaultHslParams() } as CoreAdjustmentParams, 'hsl'],
+    [{ type: 'levels', params: defaultLevelsParams() } as CoreAdjustmentParams, 'levels'],
+    [{ type: 'curves', params: defaultCurvesParams() } as CoreAdjustmentParams, 'curves'],
+    [{ type: 'exposure', params: defaultExposureParams() } as CoreAdjustmentParams, 'exposure'],
   ])('adjustBlock with default %s params reproduces the input bytes exactly', (adjustment) => {
     const block = gridBlock();
     const out = adjustBlock(block, adjustment);

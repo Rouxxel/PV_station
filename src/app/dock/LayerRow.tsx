@@ -267,6 +267,8 @@ function adjustmentPath(layer: AdjustmentLayer): string {
       return 'M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11zM8 2.5v11M2.5 8h11';
     case 'exposure':
       return 'M2.5 5.5h4M4.5 3.5v4M9.5 10.5h4M2.5 13.5l11-11';
+    default:
+      return 'M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11zM8 2.5v11';
   }
 }
 

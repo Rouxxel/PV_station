@@ -1,12 +1,17 @@
 // Adjustment-layer GPU-vs-CPU probes for e2e/gpu/adjustments.spec.ts. Fixtures are built in
 // the page and every function takes/returns plain data so Playwright can cross the evaluate boundary.
 
+import {
+  defaultExtendedAdjustment,
+  type ExtendedAdjustmentType,
+} from '../../core/adjustments/extended.ts';
 import { compositeDocument } from '../../core/compositing/reference.ts';
 import type {
   AdjustmentLayer,
   AdjustmentParams,
   Document,
   Layer,
+  Rect,
 } from '../../core/document/types.ts';
 import {
   defaultCurvesParams,
@@ -15,7 +20,8 @@ import {
   defaultLevelsParams,
 } from '../../core/adjustments/types.ts';
 import { Renderer } from '../../render/renderer.ts';
-import { buffersOf, documentOf, pixelLayer } from '../fixtures/compositing/builders.ts';
+import { EXTENDED_ADJUSTMENT_CASES } from '../fixtures/adjustments/extendedCases.ts';
+import { buffersOf, documentOf, groupLayer, pixelLayer } from '../fixtures/compositing/builders.ts';
 
 const WIDTH = 16;
 const HEIGHT = 12;
@@ -104,6 +110,8 @@ function baseBuffers(): Buffers {
     'base-pixels': noise(WIDTH, HEIGHT, 0xad01),
     'top-pixels': binaryAlphaNoise(WIDTH, HEIGHT, 0xad02),
     'gradient-mask': gradientMask(WIDTH, HEIGHT),
+    'zero-mask': new Uint8Array(WIDTH * HEIGHT),
+    'full-mask': new Uint8Array(WIDTH * HEIGHT).fill(255),
   });
 }
 
@@ -319,6 +327,43 @@ FIXTURES['stacked-adjustments'] = () => {
   return { doc: documentOf(WIDTH, HEIGHT, layers), buffers: baseBuffers() };
 };
 
+for (const { adjustment: maximum } of Object.values(EXTENDED_ADJUSTMENT_CASES)) {
+  FIXTURES[`${maximum.type}-maximum`] = () => fixture(maximum.type, maximum);
+}
+FIXTURES['mixed-extended-stack'] = () => {
+  const { contrast, highlights, ...remaining } = EXTENDED_ADJUSTMENT_CASES;
+  const layers = [
+    ...baseLayers(),
+    adjustment('mixed-hsl', hslTypical()),
+    pixelLayer('isolation-base', {
+      buffer: 'base-pixels',
+      width: WIDTH,
+      height: HEIGHT,
+      opacity: 0.6,
+    }),
+    adjustment('clip-contrast', contrast.adjustment, { clipped: true, opacity: 0.72 }),
+    {
+      ...groupLayer('isolated', [
+        pixelLayer('isolation-pixels', { buffer: 'top-pixels', width: WIDTH, height: HEIGHT }),
+        adjustment('group-highlights', highlights.adjustment, {
+          blendMode: 'screen',
+          opacity: 0.33,
+        }),
+      ]),
+      blendMode: 'normal' as const,
+      opacity: 0.55,
+    },
+    ...Object.values(remaining).map(({ adjustment: value }) =>
+      adjustment(`mixed-${value.type}`, value, {
+        opacity: 0.6,
+        mask: { buffer: 'gradient-mask', enabled: true },
+      }),
+    ),
+    adjustment('mixed-exposure', exposureTypical(), { opacity: 0.18 }),
+  ];
+  return { doc: documentOf(WIDTH, HEIGHT, layers), buffers: baseBuffers() };
+};
+
 export function fixtureNames(): string[] {
   return Object.keys(FIXTURES);
 }
@@ -345,19 +390,74 @@ export interface FixtureComparison {
 }
 
 /** Composites fixture `name` on the GPU and with the CPU reference. */
-export function compareFixture(name: string): FixtureComparison {
+export function compareFixture(name: string, rect?: Rect): FixtureComparison {
   const build = FIXTURES[name];
   if (!build) throw new Error(`Unknown fixture ${name}`);
-  const { doc, buffers } = build();
+  return compare(build(), rect);
+}
+
+function compare({ doc, buffers }: Fixture, rect?: Rect): FixtureComparison {
   const r = renderer();
   r.setDocument(doc, buffers);
-  const gpu = r.readComposite();
-  const cpu = compositeDocument(doc, buffers).toStraightRgba8();
+  const gpu = r.readComposite(rect);
+  const cpu = compositeDocument(doc, buffers, { rect }).toStraightRgba8();
   return {
-    width: doc.width,
-    height: doc.height,
+    width: rect?.width ?? doc.width,
+    height: rect?.height ?? doc.height,
     gpu: Array.from(gpu),
     cpu: Array.from(cpu),
     floatFallback: r.floatFallback,
   };
+}
+
+/** All mask/opacity extremes per type, plus intermediate blending and control endpoints. */
+export function compareExtendedFixtures(
+  type: ExtendedAdjustmentType,
+): { label: string; result: FixtureComparison }[] {
+  const maximum = EXTENDED_ADJUSTMENT_CASES[type].adjustment;
+  const cases: [string, Fixture][] = [
+    ['default', fixture(type, defaultExtendedAdjustment(type))],
+    ['maximum', fixture(type, maximum)],
+    [
+      'partial mask with blend mode',
+      fixture(type, maximum, {
+        blendMode: 'difference',
+        opacity: 0.55,
+        mask: { enabled: true, buffer: 'gradient-mask' },
+      }),
+    ],
+  ];
+  if (
+    maximum.type === 'contrast' ||
+    maximum.type === 'shadows' ||
+    maximum.type === 'highlights' ||
+    maximum.type === 'tint' ||
+    maximum.type === 'warmth'
+  ) {
+    cases.push([
+      'negative extreme',
+      fixture(type, { type: maximum.type, params: { amount: -100 } }),
+    ]);
+  }
+  if (maximum.type === 'splitTone') {
+    cases.push([
+      'fractional hues',
+      fixture(type, {
+        type: 'splitTone',
+        params: { shadowHue: 311.5, shadowAmount: 45, highlightHue: 189.25, highlightAmount: 72 },
+      }),
+    ]);
+  }
+  for (const opacity of [0, 1]) {
+    for (const buffer of ['zero-mask', 'full-mask']) {
+      cases.push([
+        `opacity ${opacity}, ${buffer}`,
+        fixture(type, maximum, {
+          opacity,
+          mask: { buffer, enabled: true },
+        }),
+      ]);
+    }
+  }
+  return cases.map(([label, value]) => ({ label, result: compare(value) }));
 }

@@ -3,6 +3,7 @@ import {
   defaultHslParams,
   defaultLevelsParams,
 } from '../../src/core/adjustments/types.ts';
+import type { ExtendedAdjustment } from '../../src/core/adjustments/extended.ts';
 import type { AdjustmentType } from '../../src/core/adjustments/types.ts';
 import type { AdjustmentParams, BlendMode, GroupBlendMode } from '../../src/core/document/types.ts';
 
@@ -42,7 +43,7 @@ export interface BenchDocumentSpec {
   width: number;
   height: number;
   layers: BenchLayerSpec[];
-  /** Root HSL layer used for the live-slider measurement. */
+  /** Root adjustment layer selected for the live-slider measurement. */
   sliderLayerId: string;
   /** Bottom pixel layer used for painting, so strokes re-composite the whole stack. */
   paintLayerId: string;
@@ -113,6 +114,38 @@ export function benchmarkDocumentSpec(): BenchDocumentSpec {
       pixel('p09-difference', 'difference'),
       adjustment('adj-hsl-root', 'hsl'),
       pixel('p10-exclusion', 'exclusion', { opacity: 0.75 }),
+    ],
+  };
+}
+
+/** One 4K pixel layer under nine visible, non-identity extended adjustments. */
+export function extendedAdjustmentDocumentSpec(): BenchDocumentSpec {
+  const adjustments: ExtendedAdjustment[] = [
+    { type: 'contrast', params: { amount: 28 } },
+    { type: 'highlights', params: { amount: -34 } },
+    { type: 'shadows', params: { amount: 32 } },
+    { type: 'lux', params: { amount: 40 } },
+    { type: 'warmth', params: { amount: 24 } },
+    { type: 'tint', params: { amount: -18 } },
+    {
+      type: 'splitTone',
+      params: { shadowHue: 218, shadowAmount: 42, highlightHue: 55, highlightAmount: 32 },
+    },
+    { type: 'fade', params: { amount: 23 } },
+    { type: 'vignette', params: { amount: 46 } },
+  ];
+  return {
+    width: BENCH_WIDTH,
+    height: BENCH_HEIGHT,
+    sliderLayerId: 'adj-vignette',
+    paintLayerId: 'extended-base',
+    layers: [
+      pixel('extended-base', 'normal'),
+      ...adjustments.map((value): BenchAdjustmentLayerSpec => ({
+        kind: 'adjustment',
+        id: `adj-${value.type}`,
+        adjustment: value,
+      })),
     ],
   };
 }

@@ -1,3 +1,4 @@
+import type { ExtendedAdjustment } from '../adjustments/extended';
 import type { CurvesParams, ExposureParams, HslParams, LevelsParams } from '../adjustments/types';
 
 export type LayerId = string; // nanoid-style, unique per document
@@ -48,11 +49,13 @@ export interface PixelLayer extends LayerBase {
   offsetY: number;
 }
 
-export type AdjustmentParams =
+export type CoreAdjustmentParams =
   | { type: 'hsl'; params: HslParams }
   | { type: 'curves'; params: CurvesParams }
   | { type: 'levels'; params: LevelsParams }
   | { type: 'exposure'; params: ExposureParams };
+
+export type AdjustmentParams = CoreAdjustmentParams | ExtendedAdjustment;
 
 export interface AdjustmentLayer extends LayerBase {
   kind: 'adjustment';

@@ -122,7 +122,7 @@ function applyLux(r: number, g: number, b: number, amount: number, out: MutableR
 }
 
 /** Unit HSV hue (S=V=1), centered around its luma so tint offsets carry no luma. */
-function tintVector(hue: number): Rgb {
+export function tintVector(hue: number): Rgb {
   const sector = (((hue % 360) + 360) % 360) / 60;
   const secondary = 1 - Math.abs((sector % 2) - 1);
   const r = sector < 1 || sector >= 5 ? 1 : sector < 2 || sector >= 4 ? secondary : 0;

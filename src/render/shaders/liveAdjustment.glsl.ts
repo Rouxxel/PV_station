@@ -111,7 +111,7 @@ vec4 applyAdjustment(vec4 backdrop, ivec2 docPixel) {
   if (ab <= 0.0 || k <= 0.0) return backdrop;
 
   vec3 cb = clamp(backdrop.rgb / ab, 0.0, 1.0);
-  vec3 ca = clamp(adjustStraight(cb * 255.0) / 255.0, 0.0, 1.0);
+  vec3 ca = clamp(adjustStraight(cb, docPixel, u_docPixels), 0.0, 1.0);
   vec3 blended = vec3(
     blendChannelForMode(u_adjustmentMode, cb.r, ca.r),
     blendChannelForMode(u_adjustmentMode, cb.g, ca.g),

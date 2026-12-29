@@ -1,5 +1,6 @@
 // Uniform packing shared by the document-space adjustment pass and the live-preview fast path.
 
+import { tintVector } from '../core/adjustments/extended.ts';
 import type { LevelsChannel } from '../core/adjustments/types.ts';
 import type { AdjustmentLayer } from '../core/document/types.ts';
 import type { Program } from './gl/program.ts';
@@ -54,5 +55,21 @@ export function setAdjustmentUniforms(
     case 'curves':
       // Curves parameters are exact byte LUT textures, not numeric uniforms.
       break;
+    case 'splitTone': {
+      const { highlightHue, highlightAmount, shadowHue, shadowAmount } = adjustment.params;
+      const setTint = (uniform: string, hue: number, amount: number): void => {
+        const [r, g, b] = tintVector(hue);
+        const strength = Math.min(1, Math.max(0, amount / 100));
+        gl.uniform3f(program.uniform(uniform), r * strength, g * strength, b * strength);
+      };
+      setTint('u_splitToneShadow', shadowHue, shadowAmount);
+      setTint('u_splitToneHighlight', highlightHue, highlightAmount);
+      break;
+    }
+    default:
+      gl.uniform1f(
+        program.uniform('u_amount'),
+        Math.min(1, Math.max(-1, adjustment.params.amount / 100)),
+      );
   }
 }

@@ -50,6 +50,8 @@ function adjustmentBody(
           revision={revision}
         />
       );
+    default:
+      return null;
   }
 }
 

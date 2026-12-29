@@ -89,17 +89,27 @@ test('the live adjustment fast path is byte-identical and draws one canvas pass 
   const result = await page.evaluate(() =>
     (window.__harness?.['compositeCache'] as CacheHarness).liveAdjustmentPreviewByteIdentical(),
   );
-  expect(result.cases).toBe(8);
+  expect(result.cases).toBe(26);
   expect(result.mismatches).toEqual([]);
   // Four layers means two prefix passes plus the fused canvas pass on the first fast-path frame;
   // after that the cached prefix makes each pointer frame exactly one canvas pass. The unfused
   // control composites all four layers at document size and then presents them.
-  expect(result.fastFirstDraws).toEqual(Array(8).fill(3));
-  expect(result.fastSecondDraws).toEqual(Array(8).fill(1));
-  expect(result.controlFirstDraws).toEqual(Array(8).fill(5));
-  expect(result.controlSecondDraws).toEqual(Array(8).fill(5));
+  expect(result.fastFirstDraws).toEqual(Array(26).fill(3));
+  expect(result.fastSecondDraws).toEqual(Array(26).fill(1));
+  expect(result.controlFirstDraws).toEqual(Array(26).fill(5));
+  expect(result.controlSecondDraws).toEqual(Array(26).fill(5));
   expect(result.fallbackFastSecondDraws).toBe(result.fallbackControlSecondDraws);
   expect(result.hiddenClippedFastSecondDraws).toBe(result.hiddenClippedControlSecondDraws);
+});
+
+test('extended adjustment edits refresh cached pixels and restore the original composite', async ({
+  page,
+}) => {
+  const result = await page.evaluate(() =>
+    (window.__harness?.['compositeCache'] as CacheHarness).extendedAdjustmentCacheEdits(),
+  );
+  expect(result.edited).toHaveLength(9);
+  expect(result.failures).toEqual([]);
 });
 
 test('the cached drag ends in the same pixels as the uncached drag', async ({ page }) => {

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { EXTENDED_ADJUSTMENT_CASES } from '../../src/test/fixtures/adjustments/extendedCases.ts';
 
 type AdjustmentsHarness = typeof import('../../src/test/harness/adjustments.ts');
 
@@ -24,6 +25,7 @@ const CASES = [
   ...TYPES.flatMap((type) => VARIANTS.map((variant) => `${type}-${variant}`)),
   'exposure-extreme-negative',
   'stacked-adjustments',
+  'mixed-extended-stack',
 ];
 
 /**
@@ -74,3 +76,36 @@ for (const name of CASES) {
     expect(mismatches(result.gpu, result.cpu, result.width, TOLERANCE)).toEqual([]);
   });
 }
+
+for (const {
+  adjustment: { type },
+} of Object.values(EXTENDED_ADJUSTMENT_CASES)) {
+  test(`GPU ${type} matches the CPU reference at mask and opacity extremes`, async ({ page }) => {
+    const cases = await page.evaluate(
+      (kind) =>
+        (window.__harness?.['adjustments'] as AdjustmentsHarness).compareExtendedFixtures(kind),
+      type,
+    );
+    for (const { label, result } of cases) {
+      expect(mismatches(result.gpu, result.cpu, result.width, TOLERANCE), label).toEqual([]);
+      expect(
+        result.gpu.filter((_, index) => index % 4 === 3),
+        label,
+      ).toEqual(result.cpu.filter((_, index) => index % 4 === 3));
+    }
+  });
+}
+
+test('Vignette matches the cropped CPU reference at a nonzero document origin', async ({
+  page,
+}) => {
+  const result = await page.evaluate(() =>
+    (window.__harness?.['adjustments'] as AdjustmentsHarness).compareFixture('vignette-maximum', {
+      x: 10,
+      y: 2,
+      width: 5,
+      height: 7,
+    }),
+  );
+  expect(mismatches(result.gpu, result.cpu, result.width, TOLERANCE)).toEqual([]);
+});
