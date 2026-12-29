@@ -80,7 +80,8 @@
 
 .layer-row__eye,
 .layer-row__chevron,
-.layer-row__lock {
+.layer-row__lock,
+.layer-row__action {
   display: flex;
   flex: 0 0 20px;
   align-items: center;
@@ -101,15 +102,37 @@
 
 .layer-row__eye:hover,
 .layer-row__chevron:hover,
-.layer-row__lock:hover {
+.layer-row__lock:hover,
+.layer-row__action:hover {
   border-color: var(--hairline-strong);
   color: var(--text-1);
 }
 
 .layer-row__eye:active,
 .layer-row__chevron:active,
-.layer-row__lock:active {
+.layer-row__lock:active,
+.layer-row__action:active {
   background: var(--surface-recessed);
+}
+
+/* Keep the slots in the tab order and their stacking context stable across opacity changes. */
+.layer-row__actions {
+  display: flex;
+  margin-left: auto;
+  isolation: isolate;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.layer-row:hover .layer-row__actions,
+.layer-row:focus-within .layer-row__actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.layer-row__action:focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: -1px;
 }
 
 /* The lock glyph shows only when locked; hovering the row reveals the dim toggle target. */
