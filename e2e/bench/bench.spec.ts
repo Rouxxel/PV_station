@@ -1019,3 +1019,84 @@ test('PRD §4 performance benchmark', async ({ page }) => {
     failures.map((row) => `${row.metric}: ${row.result} (threshold ${row.threshold})`),
   ).toEqual([]);
 });
+
+test('autosave stays within the main-thread task budget on the PRD 4K document', async ({
+  page,
+}) => {
+  await installFrameProbe(page);
+  await page.goto('/');
+  await expect(page.getByRole('menubar')).toBeVisible();
+  const docId = await openBenchmarkDocument(page, benchmarkDocumentSpec());
+  const result = await page.evaluate(async (id) => {
+    const { newDocument, markDirty } = (await import(
+      '/src/state/actions/documents.ts' as string
+    )) as DocumentsModule;
+    const { autosaveNow, readRecoveryIndex } = (await import(
+      '/src/io/autosave.ts' as string
+    )) as typeof import('../../src/io/autosave');
+    // Render initialization is outside the measurement. Save the layered document
+    // in the background while the user works in another tab, as in the freeze repro.
+    newDocument({ name: 'Foreground editor', width: 16, height: 16, background: 'white' });
+    markDirty(id);
+    const afterPaint = () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    await afterPaint();
+
+    const tasks: PerformanceEntry[] = [];
+    const observer = new PerformanceObserver((list) => tasks.push(...list.getEntries()));
+    observer.observe({ entryTypes: ['longtask'] });
+    const start = performance.now();
+    let saving = true;
+    const autosave = autosaveNow().finally(() => {
+      saving = false;
+    });
+    const inputs: { name: string; delay: number; duringSave: boolean }[] = [];
+    const nextTask = (name: string, action?: () => void) =>
+      new Promise<void>((resolve) => {
+        const scheduled = performance.now();
+        setTimeout(() => {
+          inputs.push({ name, delay: performance.now() - scheduled, duringSave: saving });
+          action?.();
+          resolve();
+        }, 0);
+      });
+    const edit = document.querySelector<HTMLElement>('[data-menu-index="1"]');
+    const brush = document.querySelector<HTMLElement>('button[data-tool="brush"]');
+    if (!edit || !brush) throw new Error('Autosave benchmark controls are missing');
+    try {
+      await nextTask('idle');
+      await nextTask('Edit menu', () => edit.click());
+      await afterPaint();
+      const openedEdit = edit.getAttribute('aria-expanded') === 'true';
+      await nextTask('Brush tool', () => brush.click());
+      await afterPaint();
+      const selectedBrush = brush.getAttribute('aria-pressed') === 'true';
+      await autosave;
+      const end = performance.now();
+
+      // Delivery of a long-task entry can follow completion of the observed task.
+      await afterPaint();
+      tasks.push(...observer.takeRecords());
+      return {
+        elapsed: end - start,
+        inputs,
+        longTasks: tasks
+          .filter((task) => task.startTime < end && task.startTime + task.duration > start)
+          .map((task) => ({ start: task.startTime - start, duration: task.duration })),
+        openedEdit,
+        selectedBrush,
+        recovered: (await readRecoveryIndex()).some((entry) => entry.docId === id),
+      };
+    } finally {
+      observer.disconnect();
+    }
+  }, docId);
+  console.log(`[bench] autosave main-thread budget: ${JSON.stringify(result)}`);
+  expect(result.recovered).toBe(true);
+  expect(result.openedEdit).toBe(true);
+  expect(result.selectedBrush).toBe(true);
+  expect(result.inputs.every((input) => input.duringSave && input.delay < 50)).toBe(true);
+  expect(result.longTasks).toEqual([]);
+});

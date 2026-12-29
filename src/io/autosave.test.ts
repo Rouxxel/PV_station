@@ -10,8 +10,10 @@ import {
 import { createAppStore, type AppStore } from '../state/store';
 import {
   AUTOSAVE_INTERVAL_MS,
+  autosaveNow,
   checkRecovery,
   discardRecoveryItem,
+  findRecoveryItems,
   flushAutosave,
   readRecoveryIndex,
   RECOVERY_DIALOG_ID,
@@ -158,6 +160,43 @@ describe('autosave', () => {
     const third = await readRecoveryIndex();
     expect(third[0]?.savedAt).not.toBe(first[0]?.savedAt);
     expect(await readFile(copyPath(edited))).not.toEqual(firstBytes);
+  });
+
+  it('writes the pixels captured at the tick while subsequent edits continue', async () => {
+    const id = newDocument({ width: 2, height: 2, background: 'white' }, store);
+    const original = paint(store, id, 1);
+    start();
+
+    const copying = autosaveNow();
+    const newer = paint(store, id, 2);
+    await Promise.all([copying, autosaveNow()]);
+    const [first] = await findRecoveryItems();
+    if (!first || first.damaged) throw new Error('expected the queued recovery snapshot');
+    expect(first.project.buffers.get(layerOf(store, id).buffer)).toEqual(original);
+
+    await autosaveNow();
+    const [second] = await findRecoveryItems();
+    if (!second || second.damaged) throw new Error('expected the next recovery snapshot');
+    expect(second.project.buffers.get(layerOf(store, id).buffer)).toEqual(newer);
+  });
+
+  it('drops a pending recovery copy when the document is saved and immediately edited again', async () => {
+    const id = newDocument({ width: 2, height: 2, background: 'white' }, store);
+    paint(store, id, 1);
+    start();
+
+    const copying = autosaveNow();
+    await Promise.resolve(); // The queued write has started serializing.
+    markSaved(id, store.getState().documents[id]!.doc, '/docs/Saved.pvs', 'Saved', store);
+    const newer = paint(store, id, 2);
+    await copying;
+    expect(await exists(copyPath(id))).toBe(false);
+    expect(await readRecoveryIndex()).toEqual([]);
+
+    await autosaveNow();
+    const [item] = await findRecoveryItems();
+    if (!item || item.damaged) throw new Error('expected the next recovery snapshot');
+    expect(item.project.buffers.get(layerOf(store, id).buffer)).toEqual(newer);
   });
 
   it('deletes the recovery copy and index entry when the document is saved', async () => {

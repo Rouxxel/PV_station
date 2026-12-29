@@ -6,13 +6,14 @@
 
 import { collectBuffers } from '../core/document/tree';
 import type { BufferId, Document } from '../core/document/types';
-import { deserializeProject, serializeProject, type LoadedProject } from '../core/project/format';
+import { deserializeProject, type LoadedProject, type PixelData } from '../core/project/format';
 import { markDirty, openLoadedDocument, setFilePath } from '../state/actions/documents';
 import { openDialog } from '../state/actions/ui';
 import { getAppStore, type AppState, type AppStore } from '../state/store';
 import { PROJECT_APP } from './fileActions';
 import { appDataDir, listDir, NativeError, readFile, removeFile, writeFileAtomic } from './native';
 import { pngCodec } from './pngCodecAdapter';
+import { serializeRecoveryProject } from './projectSerialization';
 
 export const AUTOSAVE_INTERVAL_MS = 120_000;
 export const RECOVERY_FOLDER = 'recovery';
@@ -140,20 +141,27 @@ export async function flushAutosave(): Promise<void> {
 interface Snapshot {
   doc: Document;
   filePath: string | null;
-  buffers: (Uint8ClampedArray | Uint8Array | undefined)[];
+  buffers: ReadonlyMap<BufferId, PixelData>;
 }
 
 function bufferRefs(state: AppState, doc: Document): Snapshot['buffers'] {
-  return collectBuffers(doc.layers).map((id) => state.bufferStore.get(id));
+  // Store edits replace pixel arrays. Retain the references paired with this document version.
+  const buffers = new Map<BufferId, PixelData>();
+  for (const id of collectBuffers(doc.layers)) {
+    const pixels = state.bufferStore.get(id);
+    if (pixels) buffers.set(id, pixels);
+  }
+  return buffers;
 }
 
 function sameSnapshot(a: Snapshot, b: Snapshot): boolean {
-  return (
-    a.doc === b.doc &&
-    a.filePath === b.filePath &&
-    a.buffers.length === b.buffers.length &&
-    a.buffers.every((buffer, i) => buffer === b.buffers[i])
-  );
+  if (a.doc !== b.doc || a.filePath !== b.filePath || a.buffers.size !== b.buffers.size) {
+    return false;
+  }
+  for (const [id, pixels] of a.buffers) {
+    if (b.buffers.get(id) !== pixels) return false;
+  }
+  return true;
 }
 
 export interface AutosaveOptions {
@@ -167,32 +175,30 @@ interface AutosaveContext {
   store: AppStore;
   now: () => Date;
   snapshots: Map<string, Snapshot>;
+  /** One pending snapshot per document, invalidated on save or close. */
+  pending: Map<string, Snapshot>;
   /** Documents that may have a recovery copy on disk. */
   tracked: Set<string>;
 }
 
 async function writeCopy(context: AutosaveContext, docId: string, snapshot: Snapshot) {
-  const { store, now, snapshots, tracked } = context;
-  const buffers = new Map<BufferId, Uint8ClampedArray | Uint8Array>();
-  for (const id of collectBuffers(snapshot.doc.layers)) {
-    const pixels = store.getState().bufferStore.get(id);
-    if (pixels) buffers.set(id, pixels);
-  }
+  const { store, now, snapshots, pending, tracked } = context;
+  if (pending.get(docId) !== snapshot) return;
   let bytes: Uint8Array;
   try {
-    bytes = await serializeProject(snapshot.doc, buffers, pngCodec, { app: PROJECT_APP });
+    bytes = await serializeRecoveryProject(snapshot.doc, snapshot.buffers, PROJECT_APP);
   } catch (error) {
     console.warn(`Autosave: "${snapshot.doc.name}" could not be serialized`, error);
     return;
   }
   // Saved, closed or no longer dirty while serializing: the copy is not wanted any more.
   const entry = store.getState().documents[docId];
-  if (!entry || !entry.dirty) return;
+  if (!entry?.dirty || pending.get(docId) !== snapshot) return;
   // Recorded before writing, so a save or close during the write still deletes the copy after.
   snapshots.set(docId, snapshot);
   tracked.add(docId);
   try {
-    await writeFileAtomic(await copyPath(docId), bytes);
+    await writeFileAtomic(await copyPath(docId), bytes, { allowTransfer: true });
     const record: RecoveryEntry = {
       docId,
       name: snapshot.doc.name,
@@ -212,7 +218,7 @@ function autosaveTick(context: AutosaveContext): Promise<void> {
   const tasks: Promise<void>[] = [];
   for (const docId of state.documentOrder) {
     const entry = state.documents[docId];
-    if (!entry || !entry.dirty || !isSafeDocId(docId)) continue;
+    if (!entry?.dirty || !isSafeDocId(docId) || context.pending.has(docId)) continue;
     const snapshot: Snapshot = {
       doc: entry.doc,
       filePath: entry.filePath,
@@ -220,7 +226,16 @@ function autosaveTick(context: AutosaveContext): Promise<void> {
     };
     const previous = context.snapshots.get(docId);
     if (previous && sameSnapshot(previous, snapshot)) continue;
-    tasks.push(enqueue(() => writeCopy(context, docId, snapshot)).catch(() => undefined));
+    context.pending.set(docId, snapshot);
+    tasks.push(
+      enqueue(async () => {
+        try {
+          await writeCopy(context, docId, snapshot);
+        } finally {
+          if (context.pending.get(docId) === snapshot) context.pending.delete(docId);
+        }
+      }).catch(() => undefined),
+    );
   }
   return Promise.all(tasks).then(() => undefined);
 }
@@ -243,19 +258,20 @@ export function startAutosave(options: AutosaveOptions = {}): () => void {
     store: options.store ?? getAppStore(),
     now: options.now ?? (() => new Date()),
     snapshots: new Map(),
+    pending: new Map(),
     tracked: new Set(),
   };
   activeContext = context;
 
   const discard = (docId: string) => {
     context.snapshots.delete(docId);
-    context.tracked.delete(docId);
-    void enqueue(() => deleteCopy(docId)).catch(() => undefined);
+    context.pending.delete(docId);
+    if (context.tracked.delete(docId)) void enqueue(() => deleteCopy(docId)).catch(() => undefined);
   };
   const unsubscribe = context.store.subscribe((state, previous) => {
     if (state.documents === previous.documents) return;
     for (const [docId, before] of Object.entries(previous.documents)) {
-      if (!context.tracked.has(docId)) continue;
+      if (!context.tracked.has(docId) && !context.pending.has(docId)) continue;
       const after = state.documents[docId];
       if (!after) discard(docId);
       else if (before.dirty && !after.dirty && after.filePath !== null) discard(docId);

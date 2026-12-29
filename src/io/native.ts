@@ -111,7 +111,7 @@ function virtualRead(path: string): Uint8Array {
   return bytes.slice();
 }
 
-function virtualWrite(path: string, bytes: Uint8Array): void {
+function virtualWrite(path: string, bytes: Uint8Array, allowTransfer: boolean): void {
   const key = checkPath(path);
   const prefix = `${key}/`;
   // Writing over a folder fails natively too.
@@ -119,7 +119,12 @@ function virtualWrite(path: string, bytes: Uint8Array): void {
     throw new NativeError('permission-denied');
   }
   // A single Map.set is the atomic replace: readers see the old or the new bytes, never a mix.
-  virtualFiles.set(key, bytes.slice());
+  const buffer = bytes.buffer;
+  const contents =
+    allowTransfer && buffer instanceof ArrayBuffer
+      ? structuredClone(bytes, { transfer: [buffer] })
+      : bytes.slice();
+  virtualFiles.set(key, contents);
 }
 
 function virtualRemove(path: string): void {
@@ -165,9 +170,16 @@ export async function readFile(path: string): Promise<Uint8Array> {
   return call(async () => new Uint8Array(await invoke<ArrayBuffer>('read_file', { path })));
 }
 
-/** Writes a file atomically: the previous content survives a failed or interrupted write. */
-export async function writeFileAtomic(path: string, bytes: Uint8Array): Promise<void> {
-  if (!isNative()) return call(async () => virtualWrite(path, bytes));
+/**
+ * Writes a file atomically: the previous content survives a failed or interrupted write.
+ * Set allowTransfer only when the caller can relinquish ownership of the backing buffer.
+ */
+export async function writeFileAtomic(
+  path: string,
+  bytes: Uint8Array,
+  { allowTransfer = false }: { allowTransfer?: boolean } = {},
+): Promise<void> {
+  if (!isNative()) return call(async () => virtualWrite(path, bytes, allowTransfer));
   await call(() =>
     invoke<null>('write_file_atomic', bytes, {
       headers: { 'x-path': encodeURIComponent(path) },
