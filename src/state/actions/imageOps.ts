@@ -9,7 +9,7 @@
 // undo and redo (image ops never add or remove layers).
 
 import {
-  hasEditableText,
+  hasRetainedPixelSources,
   type CanvasSizeOptions,
   type CropOptions,
   type FlipCanvasAxis,
@@ -25,7 +25,7 @@ import {
   type ImageOpRequest,
   type ImageOpResponse,
 } from '../../core/document/imageOpRequest';
-import { collectBuffers } from '../../core/document/tree';
+import { flatten } from '../../core/document/tree';
 import {
   copyForWorker,
   copyWorkerBuffers,
@@ -157,11 +157,16 @@ async function executeImageOp(
     (operation.kind === 'resize-image' &&
       operation.options.resample &&
       (operation.options.width !== doc.width || operation.options.height !== doc.height));
-  if (transformsLayers && hasEditableText(doc)) return false;
+  if (transformsLayers && hasRetainedPixelSources(doc)) return false;
   const buffers = new Map<BufferId, Pixels>();
-  for (const id of collectBuffers(doc.layers)) {
+  // Image operations can read the displayed pixels and masks. The original photo stays in storage.
+  const capture = (id: BufferId) => {
     const pixels = state.bufferStore.get(id);
     if (pixels) buffers.set(id, pixels);
+  };
+  for (const layer of flatten(doc.layers)) {
+    if (layer.kind === 'pixel') capture(layer.buffer);
+    if (layer.mask) capture(layer.mask.buffer);
   }
 
   const inputBytes = [...buffers.values()].reduce((total, pixels) => total + pixels.byteLength, 0);

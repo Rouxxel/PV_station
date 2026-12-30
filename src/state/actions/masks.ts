@@ -12,6 +12,7 @@
 //   layer loses its mask (delete, apply, undo of add): no reset bookkeeping is needed.
 // - Locked layers refuse every mask edit except Enable/Disable (like painting refuses them).
 
+import { retainsPixelSource } from '../../core/document/imageOps';
 import { createStore } from 'zustand/vanilla';
 import { useStore } from 'zustand';
 import { createId, findLayer, updateLayer } from '../../core/document/ops';
@@ -189,7 +190,7 @@ export function canEditMask(doc: Document | undefined | null): boolean {
 /** Apply: an unlocked active pixel layer with a mask. */
 export function canApplyMask(doc: Document | undefined | null): boolean {
   const layer = activeMaskLayer(doc);
-  return layer?.kind === 'pixel' && !layer.locked && !layer.text;
+  return layer?.kind === 'pixel' && !layer.locked && !retainsPixelSource(layer);
 }
 
 // ------------------------------------------------------------------ commands

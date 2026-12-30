@@ -30,6 +30,7 @@
 //   layers refuse silently.
 // - `nudge(dx, dy)` is a whole gesture in one call: arrow keys move by 1 px, Shift+arrow by 10.
 
+import { retainsPixelSource } from '../../core/document/imageOps';
 import { findLayer, updateLayer } from '../../core/document/ops';
 import type { Document, LayerId, PixelLayer, Rect, Selection } from '../../core/document/types';
 import type { Command } from '../../core/history/history';
@@ -111,7 +112,8 @@ export function isFloating(): boolean {
 export function moveMode(doc: Document): 'layer' | 'pixels' | null {
   const layer = movableLayer(doc);
   if (!layer) return null;
-  return activeSelection(doc) ? 'pixels' : 'layer';
+  if (!activeSelection(doc)) return 'layer';
+  return retainsPixelSource(layer) ? null : 'pixels';
 }
 
 function movableLayer(doc: Document): PixelLayer | null {
@@ -186,8 +188,8 @@ async function settleFloat(f: Float): Promise<boolean> {
   const entry = state.documents[f.documentId];
   if (!entry || state.bufferStore.get(f.bufferId) !== f.shown) return false;
   const layer = findLayer(entry.doc.layers, f.layerId);
-  const editableText = layer?.kind === 'pixel' && layer.text;
-  if (editableText || state.activeDocumentId !== f.documentId || (f.dx === 0 && f.dy === 0)) {
+  const retainsSource = layer?.kind === 'pixel' && retainsPixelSource(layer);
+  if (retainsSource || state.activeDocumentId !== f.documentId || (f.dx === 0 && f.dy === 0)) {
     restoreFloat(f);
     return false;
   }
@@ -323,7 +325,7 @@ export function beginMove(store: AppStore = getAppStore()): boolean {
     };
     return true;
   }
-  if (target.text) return false;
+  if (retainsPixelSource(target)) return false;
   const before = store.getState().bufferStore.get(target.buffer);
   if (!before || before.length !== target.width * target.height * 4) return false;
   const f: Float = {

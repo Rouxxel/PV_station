@@ -27,6 +27,7 @@
 // - Ending: `onEnd` (given to `beginTransform`) runs after commit or cancel, e.g. to return to
 //   the previous tool; `restoreTool: false` skips it (the tool itself is being switched away).
 
+import { retainsPixelSource } from '../../core/document/imageOps';
 import { findLayer } from '../../core/document/ops';
 import type {
   BufferId,
@@ -178,6 +179,11 @@ export function isTransforming(): boolean {
   return session !== null;
 }
 
+// An operation such as framing must leave provisional Place pixels alone while they are lifted.
+export function hasTransformWork(): boolean {
+  return session !== null || opening !== null;
+}
+
 /** The unit W/H show in (the open session's, else the last one used). */
 export function transformSizeUnit(): SizeUnit {
   return session?.unit ?? lastUnit;
@@ -206,7 +212,7 @@ export function canTransform(state: AppState): boolean {
   const doc = id === null ? undefined : state.documents[id]?.doc;
   if (!doc) return false;
   const layer = transformableLayer(doc);
-  return layer !== null && !layer.text;
+  return layer !== null && !retainsPixelSource(layer);
 }
 
 /**
@@ -230,7 +236,7 @@ export async function beginTransform(
   if (layer.kind !== 'pixel') return refuse('NOT A PIXEL LAYER');
   if (layer.locked) return refuse('LAYER LOCKED');
   if (!layer.visible) return refuse('LAYER HIDDEN');
-  if (layer.text) return false;
+  if (retainsPixelSource(layer)) return false;
   const before = state.bufferStore.get(layer.buffer);
   if (!before || before.length !== layer.width * layer.height * 4) return false;
   const selection = activeSelection(doc);
@@ -595,7 +601,7 @@ function shouldOffloadTransform(
   );
 }
 
-async function transformInWorker(
+export async function transformInWorker(
   request: TransformRequest,
   signal: AbortSignal,
 ): Promise<Exclude<TransformResponse, { kind: 'error' }>> {
