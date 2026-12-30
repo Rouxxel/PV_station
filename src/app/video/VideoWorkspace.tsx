@@ -2,6 +2,7 @@ import { useRef } from 'react';
 import { enableTimeline } from '../../state/actions/documents';
 import { useAppStore } from '../../state/store';
 import { Button } from '../ui/Button';
+import { MediaBin } from './MediaBin';
 
 const panels = [
   { id: 'media', label: 'Media' },
@@ -35,6 +36,9 @@ export function VideoWorkspace() {
             </h2>
           </header>
           <div className="video-workspace__body">
+            {id === 'media' && doc && timeline && (
+              <MediaBin key={doc.id} sources={timeline.sources} />
+            )}
             {id === 'timeline' && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-2)' }}>
                 <span>
