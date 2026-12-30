@@ -1,5 +1,6 @@
 import type { ExtendedAdjustment } from '../adjustments/extended';
 import type { CurvesParams, ExposureParams, HslParams, LevelsParams } from '../adjustments/types';
+import type { Timeline } from '../video/timeline';
 
 export type LayerId = string; // nanoid-style, unique per document
 export type BufferId = string;
@@ -142,6 +143,8 @@ export interface Document {
   ppi: number; // metadata only, default 72
   /** Root of the layer tree, index 0 = bottom. */
   layers: Layer[];
+  /** Present when video editing is enabled for the document. */
+  readonly timeline?: Timeline;
   activeLayerId: LayerId | null;
   /** Multi-select in the Layers panel (includes activeLayerId). */
   selectedLayerIds: LayerId[];
