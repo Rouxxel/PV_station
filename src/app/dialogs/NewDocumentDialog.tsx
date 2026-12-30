@@ -1,4 +1,4 @@
-// File > New: name, size, PPI and background for a new document.
+// File > New: custom photo documents and video canvas presets.
 
 import { useId, useState, type KeyboardEvent } from 'react';
 import {
@@ -8,12 +8,20 @@ import {
   MIN_DOCUMENT_SIZE,
 } from '../../core/document/ops';
 import {
+  DEFAULT_VIDEO_PRESET,
+  VIDEO_FRAME_RATE,
+  VIDEO_PRESETS,
+  type VideoPreset,
+} from '../../core/video/presets';
+import {
   newDocument,
+  newVideoDocument,
   nextUntitledName,
   type DocumentBackground,
 } from '../../state/actions/documents';
 import { Button } from '../ui/Button';
 import { NumericField, parseValue } from '../ui/NumericField';
+import { setWorkspaceMode, workspaceLabels, type WorkspaceMode } from '../video/WorkspaceSwitch';
 import type { DialogComponentProps, DialogDefinition } from './DialogHost';
 
 export const NEW_DOCUMENT_DIALOG_ID = 'new-document';
@@ -101,11 +109,15 @@ function SizeField({ label, value, invalid, errorId, onChange }: SizeFieldProps)
 function NewDocumentDialog({ titleId, close }: DialogComponentProps) {
   const [placeholder] = useState(() => nextUntitledName());
   const [name, setName] = useState(placeholder);
+  const [startIn, setStartIn] = useState<WorkspaceMode>('photo');
+  const [preset, setPreset] = useState<VideoPreset>(DEFAULT_VIDEO_PRESET);
   const [widthText, setWidthText] = useState(String(DEFAULT_WIDTH));
   const [heightText, setHeightText] = useState(String(DEFAULT_HEIGHT));
   const [ppi, setPpi] = useState(DEFAULT_PPI);
   const [background, setBackground] = useState<DocumentBackground>('white');
   const nameId = useId();
+  const startInId = useId();
+  const presetId = useId();
   const errorId = useId();
   const warningId = useId();
 
@@ -116,12 +128,20 @@ function NewDocumentDialog({ titleId, close }: DialogComponentProps) {
     width === null ? `INVALID WIDTH // ${range}` : null,
     height === null ? `INVALID HEIGHT // ${range}` : null,
   ].filter((error): error is string => error !== null);
-  const valid = width !== null && height !== null;
-  const large = valid && Math.max(width, height) > LARGE_DOCUMENT_SIDE;
+  const validPhotoSize = width !== null && height !== null;
+  const large =
+    startIn === 'photo' && validPhotoSize && Math.max(width, height) > LARGE_DOCUMENT_SIDE;
 
   const create = () => {
-    if (width === null || height === null) return;
     const trimmed = name.trim();
+    if (startIn === 'video') {
+      close();
+      newVideoDocument(preset, trimmed === '' ? undefined : trimmed);
+      setWorkspaceMode('video');
+      return;
+    }
+
+    if (width === null || height === null) return;
     close();
     newDocument({
       width,
@@ -130,6 +150,7 @@ function NewDocumentDialog({ titleId, close }: DialogComponentProps) {
       background,
       ...(trimmed === '' ? {} : { name: trimmed }),
     });
+    setWorkspaceMode('photo');
   };
 
   return (
@@ -159,69 +180,113 @@ function NewDocumentDialog({ titleId, close }: DialogComponentProps) {
               />
             </span>
           </div>
-          <SizeField
-            label="Width"
-            value={widthText}
-            invalid={width === null}
-            errorId={errorId}
-            onChange={setWidthText}
-          />
-          <SizeField
-            label="Height"
-            value={heightText}
-            invalid={height === null}
-            errorId={errorId}
-            onChange={setHeightText}
-          />
-          {errors.length > 0 ? (
-            <div className="dialog-form__note" id={errorId} role="alert">
-              {errors.map((error) => (
-                <p key={error} className="dialog__message dialog__message--error">
-                  {error}
-                </p>
-              ))}
-            </div>
-          ) : null}
-          {large ? (
-            <p
-              className="dialog-form__note dialog__message dialog__message--warning"
-              id={warningId}
-              role="status"
-            >
-              LARGE DOCUMENT, MAY BE SLOW
-            </p>
-          ) : null}
-          <span className="dialog-form__label">PPI</span>
-          <div className="dialog-form__control">
-            <NumericField
-              label="PPI"
-              hideLabel
-              value={ppi}
-              min={1}
-              max={MAX_PPI}
-              defaultValue={DEFAULT_PPI}
-              width={80}
-              onChange={setPpi}
-            />
-          </div>
-          <span className="dialog-form__label" id={`${nameId}-bg`}>
-            Background
+          <span className="dialog-form__label" id={startInId}>
+            Start in
           </span>
           <div
             className="dialog-form__control dialog-segmented"
             role="group"
-            aria-labelledby={`${nameId}-bg`}
+            aria-labelledby={startInId}
           >
-            {BACKGROUNDS.map((option) => (
-              <Button
-                key={option.value}
-                latched={background === option.value}
-                onClick={() => setBackground(option.value)}
-              >
-                {option.label}
+            {(['photo', 'video'] as const).map((option) => (
+              <Button key={option} latched={startIn === option} onClick={() => setStartIn(option)}>
+                {workspaceLabels[option]}
               </Button>
             ))}
           </div>
+          {startIn === 'photo' ? (
+            <>
+              <SizeField
+                label="Width"
+                value={widthText}
+                invalid={width === null}
+                errorId={errorId}
+                onChange={setWidthText}
+              />
+              <SizeField
+                label="Height"
+                value={heightText}
+                invalid={height === null}
+                errorId={errorId}
+                onChange={setHeightText}
+              />
+              {errors.length > 0 ? (
+                <div className="dialog-form__note" id={errorId} role="alert">
+                  {errors.map((error) => (
+                    <p key={error} className="dialog__message dialog__message--error">
+                      {error}
+                    </p>
+                  ))}
+                </div>
+              ) : null}
+              {large ? (
+                <p
+                  className="dialog-form__note dialog__message dialog__message--warning"
+                  id={warningId}
+                  role="status"
+                >
+                  LARGE DOCUMENT, MAY BE SLOW
+                </p>
+              ) : null}
+              <span className="dialog-form__label">PPI</span>
+              <div className="dialog-form__control">
+                <NumericField
+                  label="PPI"
+                  hideLabel
+                  value={ppi}
+                  min={1}
+                  max={MAX_PPI}
+                  defaultValue={DEFAULT_PPI}
+                  width={80}
+                  onChange={setPpi}
+                />
+              </div>
+              <span className="dialog-form__label" id={`${nameId}-bg`}>
+                Background
+              </span>
+              <div
+                className="dialog-form__control dialog-segmented"
+                role="group"
+                aria-labelledby={`${nameId}-bg`}
+              >
+                {BACKGROUNDS.map((option) => (
+                  <Button
+                    key={option.value}
+                    latched={background === option.value}
+                    onClick={() => setBackground(option.value)}
+                  >
+                    {option.label}
+                  </Button>
+                ))}
+              </div>
+            </>
+          ) : (
+            <>
+              <span className="dialog-form__label" id={presetId}>
+                Preset
+              </span>
+              <div
+                className="dialog-form__control"
+                role="group"
+                aria-labelledby={presetId}
+                style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}
+              >
+                {VIDEO_PRESETS.map((option) => (
+                  <Button
+                    key={option.width + 'x' + option.height}
+                    latched={preset === option}
+                    onClick={() => setPreset(option)}
+                  >
+                    {option.width} × {option.height} ({option.aspectRatio})
+                  </Button>
+                ))}
+              </div>
+              <span className="dialog-form__label">Frame rate</span>
+              <span className="dialog-form__control dialog-form__label">
+                {VIDEO_FRAME_RATE} fps
+              </span>
+            </>
+          )}
         </div>
       </div>
       <footer className="dialog__footer">
@@ -229,7 +294,7 @@ function NewDocumentDialog({ titleId, close }: DialogComponentProps) {
           <Button onClick={() => close()}>Cancel</Button>
           <Button
             variant="primary"
-            disabled={!valid}
+            disabled={startIn === 'photo' && !validPhotoSize}
             aria-describedby={large ? warningId : undefined}
             data-dialog-primary=""
             onClick={create}
