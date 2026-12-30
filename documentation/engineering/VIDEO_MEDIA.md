@@ -1,6 +1,20 @@
 # Windows video media backend spike
 
-Carry native Windows Media Foundation forward for Windows decode. Hold the production backend selection for export. Native Sink Writer MP4 finalization stalled on the reference machine, and the exact FFmpeg build that completed both exports has unresolved redistribution requirements. If native software export remains blocked, measure a specific release-eligible FFmpeg build across the same matrix before pinning it. Windows hardware encode and packaged offline media workflows remain open.
+PV Station uses Windows Media Foundation for local decode and H.264/AAC MP4 encoding. The implementation uses D3D11 for accelerated video decode when the source reader returns a DXGI surface. It retries the original source from the start with software decode after an accelerated failure. The H.264 and AAC encoders use the operating system's software transforms in both cases.
+
+## Backend integration
+
+M10-03 retested finalization on the same reference machine with synthesized three-second H.264/AAC inputs. With a new URL-only output file and no explicit `NotifyEndOfSegment`, the native sink finalized 1080p and 4K exports in 0.81 s and 2.12 s. Two additional 1080p runs varied those changes separately. Both the URL-only output with notification and the explicit byte stream without notification finalized successfully, so the original stall's cause is still undetermined.
+
+Independent FFmpeg/FFprobe readback decoded all 90 frames from both software outputs. Both were 30 fps H.264 Constrained Baseline with 3.000 s of video and 3.029 s of stereo AAC-LC at 48 kHz. A D3D11 device manager produced an NV12 DXGI surface through the native source reader. That accelerated 1080p decode fed the same software writer, finalized in 0.88 s, and produced the same stream formats, counts and durations. FFmpeg/FFprobe were local oracles for these probes. The application and CI fixture use Windows components.
+
+The native commands open the operating system file pickers. Media processing uses local file-backed byte streams and stages export beside the selected destination. The app publishes the new file after the helper exits successfully. Cancellation terminates and reaps the helper before removing staging, including if an OS codec is stuck. Missing Media Foundation components return an error from the helper because the app resolves those optional DLLs at task startup.
+
+Windows pull request CI builds the NSIS installer and invokes its extracted app executable with outbound traffic blocked for the executable. The app generates its own H.264/AAC fixture, runs a software export, forces the hardware path to fail, and checks the retried software output against the software reference. It compares decoded video timestamps and dimensions and audio timing and format, then cancels a held native writer and checks that staging is removable and the prior destination remains intact.
+
+Decode accepts H.264 MP4 and PCM16 WAV. The transcode entry point preserves supported source dimensions and timing and targets a caller-specified H.264 bitrate and 192 kb/s AAC. Hardware encoding, editing and frame composition, rotation on export, color conformance, and full Windows N installation testing remain outside this validation.
+
+## Original spike
 
 ## Reproduce the local comparison
 
