@@ -11,6 +11,8 @@ import { StatusBar } from './status/StatusBar.tsx';
 import { OptionsBar } from './toolbar/OptionsBar.tsx';
 import { Toolbar } from './toolbar/Toolbar.tsx';
 import { useAppStore } from '../state/store';
+import { VideoWorkspace } from './video/VideoWorkspace';
+import { WorkspaceSwitch, useWorkspaceMode } from './video/WorkspaceSwitch';
 
 const TOOLBAR_WIDTH = 40;
 const DOCK_DEFAULT = 280;
@@ -23,11 +25,10 @@ function clampDock(width: number): number {
   return Math.min(DOCK_MAX, Math.max(DOCK_MIN, Math.round(width)));
 }
 
-/**
- * The fixed workspace grid (AESTHETICS.md §4.5). Every slot is its own component;
- * feature work edits the slot components, never this layout.
- */
+/** The shared application shell and the active editor layout. */
 export function Workspace() {
+  const mode = useWorkspaceMode();
+  const isPhoto = mode === 'photo';
   const rulers = useAppStore((state) => state.ui.rulers);
   const [dockWidth, setDockWidth] = useState(DOCK_DEFAULT);
   const [dragging, setDragging] = useState(false);
@@ -75,41 +76,53 @@ export function Workspace() {
     <div
       className="workspace grain"
       data-slot="workspace"
+      data-workspace={mode}
       style={{ gridTemplateColumns: `${TOOLBAR_WIDTH}px minmax(0, 1fr) ${dockWidth}px` }}
     >
-      <MenuBar />
-      <OptionsBar />
-      <Toolbar />
-      <div className="canvas-area" data-slot="canvas-area" data-rulers={rulers ? 'true' : 'false'}>
+      <div className="workspace__header">
+        <MenuBar />
+        <WorkspaceSwitch />
+      </div>
+      {isPhoto && <OptionsBar />}
+      {isPhoto && <Toolbar />}
+      <div className="canvas-area" data-slot="canvas-area" data-rulers={isPhoto && rulers}>
         <DocumentTabs />
-        <div className="ruler-corner" aria-hidden="true" />
-        <Rulers orientation="top" />
-        <Rulers orientation="left" />
-        <CanvasView />
-        {/* Guide interaction is canvas-wide and works with the rulers hidden; renders nothing. */}
-        <Guides />
+        {isPhoto ? (
+          <>
+            <div className="ruler-corner" aria-hidden="true" />
+            <Rulers orientation="top" />
+            <Rulers orientation="left" />
+            <CanvasView />
+            {/* Guide interaction is canvas-wide and works with the rulers hidden. */}
+            <Guides />
+          </>
+        ) : (
+          <VideoWorkspace />
+        )}
       </div>
-      <div className="dock" data-slot="dock">
-        <div
-          className="dock__handle"
-          data-slot="dock-handle"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize dock"
-          aria-valuemin={DOCK_MIN}
-          aria-valuemax={DOCK_MAX}
-          aria-valuenow={dockWidth}
-          tabIndex={0}
-          data-dragging={dragging ? '' : undefined}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={endDrag}
-          onPointerCancel={endDrag}
-          onKeyDown={onKeyDown}
-        />
-        <PropertiesPanel />
-        <LayersPanel />
-      </div>
+      {isPhoto && (
+        <div className="dock" data-slot="dock">
+          <div
+            className="dock__handle"
+            data-slot="dock-handle"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize dock"
+            aria-valuemin={DOCK_MIN}
+            aria-valuemax={DOCK_MAX}
+            aria-valuenow={dockWidth}
+            tabIndex={0}
+            data-dragging={dragging ? '' : undefined}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            onKeyDown={onKeyDown}
+          />
+          <PropertiesPanel />
+          <LayersPanel />
+        </div>
+      )}
       <StatusBar />
       <DialogHost />
     </div>
