@@ -8,15 +8,16 @@
 // arrays. The Layers-panel selection (active/selected layers) is UI state and is left as it is on
 // undo and redo (image ops never add or remove layers).
 
-import type {
-  CanvasSizeOptions,
-  CropOptions,
-  FlipCanvasAxis,
-  ImageOpResult,
-  ImageSizeOptions,
-  Pixels,
-  RotateCanvasRotation,
-  TrimOptions,
+import {
+  hasEditableText,
+  type CanvasSizeOptions,
+  type CropOptions,
+  type FlipCanvasAxis,
+  type ImageOpResult,
+  type ImageSizeOptions,
+  type Pixels,
+  type RotateCanvasRotation,
+  type TrimOptions,
 } from '../../core/document/imageOps';
 import {
   calculateImageOp,
@@ -150,6 +151,13 @@ async function executeImageOp(
   const state = store.getState();
   const doc = activeDoc(store);
   if (!doc || !canChangeImageSize(state)) return false;
+  const transformsLayers =
+    operation.kind === 'rotate' ||
+    operation.kind === 'flip' ||
+    (operation.kind === 'resize-image' &&
+      operation.options.resample &&
+      (operation.options.width !== doc.width || operation.options.height !== doc.height));
+  if (transformsLayers && hasEditableText(doc)) return false;
   const buffers = new Map<BufferId, Pixels>();
   for (const id of collectBuffers(doc.layers)) {
     const pixels = state.bufferStore.get(id);

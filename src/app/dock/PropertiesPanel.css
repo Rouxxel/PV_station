@@ -308,3 +308,92 @@
   gap: var(--sp-2);
   max-width: 240px;
 }
+
+.text-controls__fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.text-controls label {
+  display: grid;
+  gap: var(--sp-1);
+  min-width: 0;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: var(--type-label-size);
+}
+
+.text-controls__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.text-controls__row label {
+  flex: 1 1 60px;
+}
+
+.text-controls textarea,
+.text-controls select,
+.text-controls input:not([type='checkbox']) {
+  min-width: 0;
+  width: 100%;
+  padding: var(--sp-1);
+  border: var(--line) solid var(--hairline-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface-recessed);
+  color: var(--text-1);
+  font: inherit;
+}
+
+.text-controls textarea {
+  resize: vertical;
+}
+
+.text-controls input[type='color'] {
+  height: 24px;
+  padding: 0;
+}
+
+.text-controls :is(input, select, textarea):focus-visible {
+  outline: var(--line) solid var(--accent-signal);
+  outline-offset: 1px;
+}
+
+.text-controls .text-controls__toggle {
+  display: flex;
+  align-items: center;
+}
+
+.text-controls__toggle input {
+  width: 12px;
+  height: 12px;
+  margin: 0;
+  accent-color: var(--accent-signal);
+}
+
+.text-controls__apply {
+  align-self: flex-start;
+}
+
+.text-controls__apply[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.text-controls__status,
+.text-controls__hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--type-label-size);
+}
+
+.text-controls__status {
+  color: var(--fault-signal);
+  overflow-wrap: anywhere;
+}

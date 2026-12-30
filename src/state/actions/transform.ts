@@ -204,7 +204,9 @@ export function canTransform(state: AppState): boolean {
   if (session !== null || opening !== null || isQuickMaskState(state)) return false;
   const id = state.activeDocumentId;
   const doc = id === null ? undefined : state.documents[id]?.doc;
-  return !!doc && transformableLayer(doc) !== null;
+  if (!doc) return false;
+  const layer = transformableLayer(doc);
+  return layer !== null && !layer.text;
 }
 
 /**
@@ -228,6 +230,7 @@ export async function beginTransform(
   if (layer.kind !== 'pixel') return refuse('NOT A PIXEL LAYER');
   if (layer.locked) return refuse('LAYER LOCKED');
   if (!layer.visible) return refuse('LAYER HIDDEN');
+  if (layer.text) return false;
   const before = state.bufferStore.get(layer.buffer);
   if (!before || before.length !== layer.width * layer.height * 4) return false;
   const selection = activeSelection(doc);

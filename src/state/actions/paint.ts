@@ -76,6 +76,7 @@ interface ResolvedTarget {
 interface ActiveStroke {
   store: AppStore;
   documentId: string;
+  layerId: Document['activeLayerId'];
   renderer: StrokeRenderer;
   label: 'Brush' | 'Eraser';
   target: ResolvedTarget;
@@ -105,7 +106,7 @@ export function resolveTarget(doc: Document, target: PaintTarget = 'layer'): Res
       offsetY: 0,
     };
   }
-  if (layer.kind !== 'pixel') return null;
+  if (layer.kind !== 'pixel' || layer.text) return null;
   return {
     bufferId: layer.buffer,
     width: layer.width,
@@ -181,6 +182,7 @@ export function beginStroke(params: BeginStrokeParams): boolean {
   active = {
     store,
     documentId,
+    layerId: entry.doc.activeLayerId,
     renderer,
     label: mode === 'erase' ? 'Eraser' : 'Brush',
     target,
@@ -261,6 +263,12 @@ export async function endStroke(): Promise<boolean> {
   const current = stroke.quickMask ? quickMaskAlpha(store) : state.bufferStore.get(target.bufferId);
   // The stroke belongs to its document and buffer version; anything else was replaced under it.
   if (state.activeDocumentId !== stroke.documentId || current !== before) return false;
+  // Undo can restore text editability mid-stroke without replacing its buffer.
+  const doc = state.documents[stroke.documentId]?.doc;
+  if (target.channels === 4 && doc && stroke.layerId !== null) {
+    const layer = findLayer(doc.layers, stroke.layerId);
+    if (layer?.kind === 'pixel' && layer.text) return false;
+  }
   const { rect, pixels } = readback;
   if (pixels.length !== rect.width * rect.height * target.channels) return false;
   if (sameRect(before, target.width, target.channels, rect, pixels)) return false;
