@@ -83,6 +83,34 @@ function base(
   };
 }
 
+const PHOTO_SOURCE = { buffer: 'buf-photo-source', width: 3, height: 2 };
+const PHOTO_SOURCE_PATH = bufferPath(PHOTO_SOURCE.buffer);
+
+function framedPhoto() {
+  const photo = pixel('photo', 2, 1, {
+    offsetX: -2,
+    offsetY: 4.5,
+    framing: {
+      source: PHOTO_SOURCE,
+      crop: { x: 0.25, y: 0, width: 1.5, height: 1 },
+      panX: -1.25,
+      panY: 0.5,
+      zoom: 1.75,
+    },
+  });
+  const doc = {
+    ...createDocument({ id: 'doc-photo', name: 'Framed photo', width: DOC_W, height: DOC_H }),
+    layers: [group('photos', [photo])],
+    activeLayerId: photo.id,
+    selectedLayerIds: [photo.id],
+  };
+  const buffers = new Map([
+    [photo.buffer, new Uint8ClampedArray([7, 8, 9, 0, 10, 11, 12, 127])],
+    [PHOTO_SOURCE.buffer, bytes(PHOTO_SOURCE.width * PHOTO_SOURCE.height * 4, 23)],
+  ]);
+  return { doc, buffers, photo };
+}
+
 function pixel(
   id: string,
   width: number,
@@ -270,7 +298,16 @@ describe('serializeProject / deserializeProject', () => {
     expect(loaded.doc).toStrictEqual(doc);
     expect(loaded.buffers).toStrictEqual(buffers);
   });
-  it('round-trips the document and buffers exactly', async () => {
+  it('round-trips a framed photo with its original and displayed RGBA pixels', async () => {
+    const { doc, buffers } = framedPhoto();
+    const archive = await serializeProject(doc, buffers, pngCodec, { app: 'test' });
+    const loaded = await deserializeProject(archive, pngCodec);
+
+    expect(loaded.doc).toStrictEqual(doc);
+    expect(loaded.buffers).toStrictEqual(buffers);
+  });
+
+  it('round-trips legacy layers and buffers without adding framing', async () => {
     const { doc, buffers } = fixture();
     const archive = await serializeProject(doc, buffers, fakeCodec, { app: 'PV Station 0.1.0' });
     const loaded = await deserializeProject(archive, fakeCodec);
@@ -372,6 +409,41 @@ describe('serializeProject / deserializeProject', () => {
     expect(loaded.thumbnail).toBeUndefined();
   });
 
+  it('rejects missing or short original pixels and invalid framing when saving', async () => {
+    const { doc, buffers, photo } = framedPhoto();
+    const missing = new Map(buffers);
+    missing.delete(PHOTO_SOURCE.buffer);
+    await expectFormatError(
+      serializeProject(doc, missing, fakeCodec, { app: 'test' }),
+      'MISSING_BUFFER',
+      PHOTO_SOURCE_PATH,
+    );
+
+    const short = new Map(buffers).set(PHOTO_SOURCE.buffer, new Uint8ClampedArray(4));
+    await expectFormatError(
+      serializeProject(doc, short, fakeCodec, { app: 'test' }),
+      'BUFFER_SIZE_MISMATCH',
+      PHOTO_SOURCE.buffer,
+    );
+
+    photo.framing!.zoom = Infinity;
+    await expectFormatError(
+      serializeProject(doc, buffers, fakeCodec, { app: 'test' }),
+      'BAD_MANIFEST',
+      'framing.zoom',
+    );
+  });
+
+  it('rejects a source shared with its own display buffer when saving', async () => {
+    const { doc, buffers, photo } = framedPhoto();
+    photo.framing!.source = { buffer: photo.buffer, width: photo.width, height: photo.height };
+    await expectFormatError(
+      serializeProject(doc, buffers, fakeCodec, { app: 'test' }),
+      'BAD_MANIFEST',
+      /buf-photo.*display buffer/,
+    );
+  });
+
   it('refuses to save documents that could not be reopened', async () => {
     const { doc, buffers } = fixture();
     const missing = new Map(buffers);
@@ -406,6 +478,82 @@ describe('serializeProject / deserializeProject', () => {
 });
 
 describe('deserializeProject errors', () => {
+  it('rejects missing or mismatched framing source entries before decoding pixels', async () => {
+    const { doc, buffers } = framedPhoto();
+    const archive = await serializeProject(doc, buffers, fakeCodec, { app: 'test' });
+    const decode = vi.fn(fakeCodec.decode);
+    const codec: PngCodec = { ...fakeCodec, decode };
+
+    const missingEntry = editManifest(archive, (manifest) => {
+      delete (manifest.buffers as Record<string, unknown>)[PHOTO_SOURCE.buffer];
+    });
+    await expectFormatError(
+      deserializeProject(missingEntry, codec),
+      'MISSING_BUFFER',
+      PHOTO_SOURCE_PATH,
+    );
+
+    const wrongShape = editManifest(archive, (manifest) => {
+      const entries = manifest.buffers as Record<string, { width: number }>;
+      entries[PHOTO_SOURCE.buffer]!.width += 1;
+    });
+    await expectFormatError(
+      deserializeProject(wrongShape, codec),
+      'BUFFER_SIZE_MISMATCH',
+      PHOTO_SOURCE_PATH,
+    );
+    expect(decode).not.toHaveBeenCalled();
+  });
+
+  it('rejects a source shared with another layer’s display buffer', async () => {
+    const { doc, buffers } = framedPhoto();
+    const archive = await serializeProject(doc, buffers, fakeCodec, { app: 'test' });
+    const aliased = editManifest(archive, (manifest) => {
+      const document = manifest.document as { layers: Layer[] };
+      document.layers.unshift(
+        pixel('other', PHOTO_SOURCE.width, PHOTO_SOURCE.height, { buffer: PHOTO_SOURCE.buffer }),
+      );
+    });
+    await expectFormatError(
+      deserializeProject(aliased, fakeCodec),
+      'BAD_MANIFEST',
+      /buf-photo-source.*display buffer/,
+    );
+  });
+
+  it('rejects a missing source PNG or an unexpected decoded size or kind', async () => {
+    const { doc, buffers } = framedPhoto();
+    const archive = await serializeProject(doc, buffers, fakeCodec, { app: 'test' });
+
+    const missingFile = rezip(archive, (files) => {
+      delete files[PHOTO_SOURCE_PATH];
+    });
+    await expectFormatError(
+      deserializeProject(missingFile, fakeCodec),
+      'MISSING_BUFFER',
+      PHOTO_SOURCE_PATH,
+    );
+
+    const wrongSize = rezip(archive, (files) => {
+      // Keep the same byte length while swapping the intrinsic dimensions.
+      files[PHOTO_SOURCE_PATH] = fakeEncode(0, buffers.get(PHOTO_SOURCE.buffer)!, 2, 3);
+    });
+    await expectFormatError(
+      deserializeProject(wrongSize, fakeCodec),
+      'BUFFER_SIZE_MISMATCH',
+      PHOTO_SOURCE_PATH,
+    );
+
+    const wrongKind = rezip(archive, (files) => {
+      files[PHOTO_SOURCE_PATH] = fakeEncode(1, new Uint8Array(6), 3, 2);
+    });
+    await expectFormatError(
+      deserializeProject(wrongKind, fakeCodec),
+      'BAD_BUFFER',
+      PHOTO_SOURCE_PATH,
+    );
+  });
+
   it('rejects bytes that are not a ZIP archive', async () => {
     await expectFormatError(
       deserializeProject(strToU8('definitely not a zip'), fakeCodec),

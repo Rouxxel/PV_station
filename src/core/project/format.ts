@@ -8,6 +8,7 @@ import type { BufferId, Document, Layer } from '../document/types';
 import {
   assertDocumentInvariants,
   parseManifest,
+  parsePixelLayerFraming,
   PROJECT_FORMAT,
   PROJECT_FORMAT_VERSION,
   ProjectFormatError,
@@ -89,13 +90,15 @@ function describeShape(shape: BufferShape): string {
 
 /**
  * The shape the layer tree requires of every buffer it references, in tree order (the order of
- * `collectBuffers`):
- * pixel layers need RGBA8 at the layer size, masks need 8-bit alpha at the document size.
+ * `collectBuffers`). Display and framing source buffers hold RGBA8 at their declared sizes.
+ * Masks hold 8-bit alpha at the document size.
  */
 function requiredShapes(
   doc: Pick<Document, 'layers' | 'width' | 'height'>,
 ): Map<BufferId, BufferShape> {
   const shapes = new Map<BufferId, BufferShape>();
+  const displayBuffers = new Set<BufferId>();
+  const framingSources = new Set<BufferId>();
   const require = (bufferId: BufferId, shape: BufferShape): void => {
     const existing = shapes.get(bufferId);
     if (existing && !sameShape(existing, shape)) {
@@ -110,6 +113,12 @@ function requiredShapes(
     for (const layer of layers) {
       if (layer.kind === 'pixel') {
         require(layer.buffer, { kind: 'rgba8', width: layer.width, height: layer.height });
+        displayBuffers.add(layer.buffer);
+        if (layer.framing !== undefined) {
+          const { source } = parsePixelLayerFraming(layer.framing, `layer ${layer.id}.framing`);
+          require(source.buffer, { kind: 'rgba8', width: source.width, height: source.height });
+          framingSources.add(source.buffer);
+        }
       }
       if (layer.mask) {
         require(layer.mask.buffer, { kind: 'alpha8', width: doc.width, height: doc.height });
@@ -118,6 +127,14 @@ function requiredShapes(
     }
   };
   visit(doc.layers);
+  for (const source of framingSources) {
+    if (displayBuffers.has(source)) {
+      throw new ProjectFormatError(
+        'BAD_MANIFEST',
+        `Framing source buffer ${source} is also used as a display buffer`,
+      );
+    }
+  }
   return shapes;
 }
 
@@ -152,7 +169,7 @@ export async function serializeProject(
   assertDocumentInvariants(doc);
   const shapes = requiredShapes(doc);
 
-  const entries: Record<BufferId, BufferEntry> = {};
+  const entries = Object.create(null) as Record<BufferId, BufferEntry>;
   const files: Zippable = {};
   const pngs: [string, Uint8Array][] = [];
   for (const [bufferId, shape] of shapes) {
