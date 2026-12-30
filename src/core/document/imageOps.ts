@@ -166,7 +166,9 @@ export function crop(
       if (kept.width === layer.width && kept.height === layer.height) {
         return { ...layer, mask, offsetX, offsetY };
       }
-      if (layer.text) throw new RangeError('Rasterize Text before cropping its pixels');
+      if (retainsPixelSource(layer)) {
+        throw new RangeError('Rasterize text or bake photo framing before cropping its pixels');
+      }
       const pixels = requireBuffer(buffers, layer.buffer, layer.width * layer.height * 4);
       if (kept.width <= 0 || kept.height <= 0) {
         changed.set(layer.buffer, new (pixels.constructor as new (n: number) => Pixels)(4));
@@ -200,13 +202,19 @@ export function crop(
   return { doc: next, buffers: changed };
 }
 
-/** Whether any layer in the tree retains editable text. */
-export function hasEditableText(doc: Document): boolean {
-  return flatten(doc.layers).some((layer) => layer.kind === 'pixel' && layer.text !== undefined);
+/** Direct raster edits would invalidate an editable source attached to the display buffer. */
+export function retainsPixelSource(layer: PixelLayer): boolean {
+  return layer.text !== undefined || layer.framing !== undefined;
+}
+
+export function hasRetainedPixelSources(doc: Document): boolean {
+  return flatten(doc.layers).some((layer) => layer.kind === 'pixel' && retainsPixelSource(layer));
 }
 
 function requireRasterLayers(doc: Document): void {
-  if (hasEditableText(doc)) throw new RangeError('Rasterize Text before transforming its pixels');
+  if (hasRetainedPixelSources(doc)) {
+    throw new RangeError('Rasterize text or bake photo framing before transforming its pixels');
+  }
 }
 
 // --- Image Size ------------------------------------------------------------------------------
@@ -423,7 +431,7 @@ export function backgroundLayer(doc: Document, buffers: BufferSource): PixelLaye
   if (
     !bottom ||
     bottom.kind !== 'pixel' ||
-    bottom.text ||
+    retainsPixelSource(bottom) ||
     bottom.offsetX !== 0 ||
     bottom.offsetY !== 0 ||
     bottom.width !== doc.width ||

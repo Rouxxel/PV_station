@@ -12,6 +12,7 @@ import { ExposureControls } from './adjustments/ExposureControls';
 import { ExtendedControls } from './adjustments/ExtendedControls';
 import { HslControls } from './adjustments/HslControls';
 import { LevelsControls } from './adjustments/LevelsControls';
+import { LayerFramingControls } from './LayerFramingControls';
 import { TextLayerControls } from './TextLayerControls';
 import './PropertiesPanel.css';
 
@@ -62,7 +63,7 @@ function adjustmentBody(
   }
 }
 
-/** Properties dock for adjustment and editable text layers. */
+/** Properties dock for adjustments, editable text and photo framing. */
 export function PropertiesPanel() {
   const entry = useAppStore(activeDocumentEntry);
   const buffers = useAppStore((state) => state.bufferStore);
@@ -70,6 +71,7 @@ export function PropertiesPanel() {
   const layer = activeLayer(doc);
   const adjustment = layer?.kind === 'adjustment' ? layer : null;
   const text = layer?.kind === 'pixel' && layer.text;
+  const photo = layer?.kind === 'pixel' && !text ? layer : null;
   let body = null;
   if (adjustment && doc && entry) body = adjustmentBody(adjustment, doc, buffers, entry);
   if (layer && text) {
@@ -77,6 +79,7 @@ export function PropertiesPanel() {
       <TextLayerControls key={layer.id} layerId={layer.id} source={text} disabled={layer.locked} />
     );
   }
+  if (photo && doc) body = <LayerFramingControls key={doc.id + '/' + photo.id} layer={photo} />;
   return (
     <section className="slot slot--column grain" data-slot="properties" aria-label="Properties">
       <div className="dock-panel__header">
@@ -86,6 +89,7 @@ export function PropertiesPanel() {
             ? ` // ${ADJUSTMENT_LAYER_NAMES[adjustment.adjustment.type].toUpperCase()}`
             : ''}
           {text ? ' // TEXT' : ''}
+          {photo ? ' // FRAME' : ''}
         </span>
       </div>
       <div

@@ -21,6 +21,7 @@
 //   (whatever the layer or paint target; white selects, black masks), is not clipped by the
 //   selection it edits and is recorded by `commitQuickMaskStroke` (never marks the document dirty).
 
+import { retainsPixelSource } from '../../core/document/imageOps';
 import {
   StrokeState,
   type BrushMode,
@@ -106,7 +107,7 @@ export function resolveTarget(doc: Document, target: PaintTarget = 'layer'): Res
       offsetY: 0,
     };
   }
-  if (layer.kind !== 'pixel' || layer.text) return null;
+  if (layer.kind !== 'pixel' || retainsPixelSource(layer)) return null;
   return {
     bufferId: layer.buffer,
     width: layer.width,
@@ -263,11 +264,11 @@ export async function endStroke(): Promise<boolean> {
   const current = stroke.quickMask ? quickMaskAlpha(store) : state.bufferStore.get(target.bufferId);
   // The stroke belongs to its document and buffer version; anything else was replaced under it.
   if (state.activeDocumentId !== stroke.documentId || current !== before) return false;
-  // Undo can restore text editability mid-stroke without replacing its buffer.
+  // Undo can restore an editable source mid-stroke without replacing its buffer.
   const doc = state.documents[stroke.documentId]?.doc;
   if (target.channels === 4 && doc && stroke.layerId !== null) {
     const layer = findLayer(doc.layers, stroke.layerId);
-    if (layer?.kind === 'pixel' && layer.text) return false;
+    if (layer?.kind === 'pixel' && retainsPixelSource(layer)) return false;
   }
   const { rect, pixels } = readback;
   if (pixels.length !== rect.width * rect.height * target.channels) return false;

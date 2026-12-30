@@ -319,7 +319,7 @@
   border: 0;
 }
 
-.text-controls label {
+:is(.text-controls, .layer-framing) label {
   display: grid;
   gap: var(--sp-1);
   min-width: 0;
@@ -340,7 +340,8 @@
 
 .text-controls textarea,
 .text-controls select,
-.text-controls input:not([type='checkbox']) {
+.text-controls input:not([type='checkbox']),
+.layer-framing input {
   min-width: 0;
   width: 100%;
   padding: var(--sp-1);
@@ -360,7 +361,8 @@
   padding: 0;
 }
 
-.text-controls :is(input, select, textarea):focus-visible {
+.text-controls :is(input, select, textarea):focus-visible,
+.layer-framing input:focus-visible {
   outline: var(--line) solid var(--accent-signal);
   outline-offset: 1px;
 }
@@ -396,4 +398,31 @@
 .text-controls__status {
   color: var(--fault-signal);
   overflow-wrap: anywhere;
+}
+
+.layer-framing__fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.layer-framing__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+
+.layer-framing__error,
+.layer-framing__hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--type-label-size);
+}
+
+.layer-framing__error {
+  color: var(--fault-signal);
 }
