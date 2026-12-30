@@ -1,4 +1,7 @@
+import { useRef } from 'react';
+import { enableTimeline } from '../../state/actions/documents';
 import { useAppStore } from '../../state/store';
+import { Button } from '../ui/Button';
 
 const panels = [
   { id: 'media', label: 'Media' },
@@ -8,9 +11,9 @@ const panels = [
 ] as const;
 
 export function VideoWorkspace() {
-  const timeline = useAppStore(
-    (state) => state.documents[state.activeDocumentId ?? '']?.doc.timeline,
-  );
+  const doc = useAppStore((state) => state.documents[state.activeDocumentId ?? '']?.doc);
+  const timeline = doc?.timeline;
+  const timelineHeading = useRef<HTMLHeadingElement>(null);
 
   return (
     <div className="video-workspace" data-slot="video-workspace">
@@ -22,12 +25,34 @@ export function VideoWorkspace() {
           aria-labelledby={`video-${id}-label`}
         >
           <header className="dock-panel__header">
-            <h2 id={`video-${id}-label`} className="caption">
+            <h2
+              id={`video-${id}-label`}
+              className="caption"
+              ref={id === 'timeline' ? timelineHeading : undefined}
+              tabIndex={id === 'timeline' ? -1 : undefined}
+            >
               {label}
             </h2>
           </header>
           <div className="video-workspace__body">
-            {id === 'timeline' && !timeline && <span>No timeline</span>}
+            {id === 'timeline' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--sp-2)' }}>
+                <span>
+                  {timeline
+                    ? timeline.frameTimeBase.denominator / timeline.frameTimeBase.numerator + ' fps'
+                    : 'No timeline'}
+                </span>
+                {doc && !timeline && (
+                  <Button
+                    onClick={() => {
+                      if (enableTimeline()) timelineHeading.current?.focus();
+                    }}
+                  >
+                    Enable Timeline
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         </section>
       ))}

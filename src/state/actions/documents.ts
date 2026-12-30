@@ -4,7 +4,10 @@ import { createDocument, createId } from '../../core/document/ops';
 import { collectBuffers, insertAt } from '../../core/document/tree';
 import type { BufferId, Document, Layer, PixelLayer } from '../../core/document/types';
 import { HistoryStack } from '../../core/history/history';
+import { createEmptyTimeline, type VideoPreset } from '../../core/video/presets';
+import type { Timeline } from '../../core/video/timeline';
 import { getAppStore, type AppStore, type DocumentEntry } from '../store';
+import { commit } from './history';
 
 export type DocumentBackground = 'white' | 'black' | 'transparent';
 
@@ -48,11 +51,11 @@ function backgroundBuffer(
 /** Adds a document holding one document-sized pixel layer, makes it active, returns its id. */
 function openSingleLayerDocument(
   store: AppStore,
-  options: { name: string; width: number; height: number; ppi?: number },
+  options: { name: string; width: number; height: number; ppi?: number; timeline?: Timeline },
   layerName: string,
   pixels: Uint8ClampedArray,
 ): string {
-  const { name, width, height, ppi } = options;
+  const { name, width, height, ppi, timeline } = options;
   const empty = createDocument({ name, width, height, ...(ppi === undefined ? {} : { ppi }) });
 
   const layer: PixelLayer = {
@@ -73,6 +76,7 @@ function openSingleLayerDocument(
   };
   const doc = {
     ...insertAt(empty, layer, null, 0),
+    ...(timeline === undefined ? {} : { timeline }),
     activeLayerId: layer.id,
     selectedLayerIds: [layer.id],
   };
@@ -103,6 +107,42 @@ export function newDocument(params: NewDocumentParams, store: AppStore = getAppS
     { name, width, height, ...(ppi === undefined ? {} : { ppi }) },
     'Background',
     backgroundBuffer(width, height, background),
+  );
+}
+
+/** Opens a clean document with a transparent background layer and an empty video timeline. */
+export function newVideoDocument(
+  { width, height }: VideoPreset,
+  name: string | undefined,
+  store: AppStore = getAppStore(),
+): string {
+  return openSingleLayerDocument(
+    store,
+    { name: name ?? nextUntitledName(store), width, height, timeline: createEmptyTimeline() },
+    'Background',
+    backgroundBuffer(width, height, 'transparent'),
+  );
+}
+
+/** Enables a timeline on the active document as one undoable change. */
+export function enableTimeline(store: AppStore = getAppStore()): boolean {
+  const { activeDocumentId, documents } = store.getState();
+  const doc = activeDocumentId === null ? undefined : documents[activeDocumentId]?.doc;
+  if (!doc || doc.timeline) return false;
+
+  const timeline = createEmptyTimeline();
+  return commit(
+    {
+      label: 'Enable Timeline',
+      bytes: 0,
+      apply: (current) => ({ ...current, timeline }),
+      revert(current) {
+        const next = { ...current };
+        delete next.timeline;
+        return next;
+      },
+    },
+    store,
   );
 }
 
