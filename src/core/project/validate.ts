@@ -23,6 +23,7 @@ import type {
   Guide,
   Layer,
   LayerMask,
+  PixelLayerFraming,
   TextColor,
   TextLayerData,
 } from '../document/types';
@@ -358,6 +359,30 @@ function textLayerData(value: unknown, path: string): TextLayerData {
   return data;
 }
 
+export function parsePixelLayerFraming(value: unknown, path: string): PixelLayerFraming {
+  const fields = record(value, path);
+  const sourcePath = `${path}.source`;
+  const source = record(field(fields, 'source'), sourcePath);
+  const cropPath = `${path}.crop`;
+  const crop = record(field(fields, 'crop'), cropPath);
+  return {
+    source: {
+      buffer: id(source, 'buffer', sourcePath),
+      width: integer(source, 'width', sourcePath, 1),
+      height: integer(source, 'height', sourcePath, 1),
+    },
+    crop: {
+      x: number(crop, 'x', cropPath),
+      y: number(crop, 'y', cropPath),
+      width: number(crop, 'width', cropPath, Number.MIN_VALUE),
+      height: number(crop, 'height', cropPath, Number.MIN_VALUE),
+    },
+    panX: number(fields, 'panX', path),
+    panY: number(fields, 'panY', path),
+    zoom: number(fields, 'zoom', path, Number.MIN_VALUE),
+  };
+}
+
 function layer(value: unknown, path: string, depth: number): Layer {
   if (depth > MAX_STRUCTURAL_DEPTH)
     fail(path, `is nested deeper than ${MAX_STRUCTURAL_DEPTH} levels`);
@@ -365,6 +390,8 @@ function layer(value: unknown, path: string, depth: number): Layer {
   const kind = oneOf(fields, 'kind', path, { pixel: true, adjustment: true, group: true });
   const text = field(fields, 'text');
   if (kind !== 'pixel' && text !== undefined) fail(`${path}.text`, 'requires a pixel layer');
+  const framing = field(fields, 'framing');
+  if (kind !== 'pixel' && framing !== undefined) fail(`${path}.framing`, 'requires a pixel layer');
   const base = {
     id: id(fields, 'id', path),
     name: string(fields, 'name', path),
@@ -386,6 +413,9 @@ function layer(value: unknown, path: string, depth: number): Layer {
         offsetX: number(fields, 'offsetX', path),
         offsetY: number(fields, 'offsetY', path),
         ...(text === undefined ? {} : { text: textLayerData(text, `${path}.text`) }),
+        ...(framing === undefined
+          ? {}
+          : { framing: parsePixelLayerFraming(framing, `${path}.framing`) }),
       };
     case 'adjustment':
       return {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createDocument } from '../../core/document/ops';
 import type { Document, GroupLayer, Layer, PixelLayer } from '../../core/document/types';
 import { createAppStore, type AppStore } from '../store';
-import { openLoadedDocument } from './documents';
+import { closeDocument, openLoadedDocument } from './documents';
 import { redo, undo } from './history';
 import {
   addLayer,
@@ -271,7 +271,83 @@ describe('addLayer', () => {
   });
 });
 
+function openFramedPhoto(store: AppStore, path: string): string {
+  const photo: PixelLayer = {
+    ...pixel('photo'),
+    framing: {
+      source: { buffer: 'photo-source', width: 2, height: 1 },
+      crop: { x: 0, y: 0, width: 1, height: 1 },
+      panX: -0.25,
+      panY: 0.5,
+      zoom: 2,
+    },
+  };
+  const doc: Document = {
+    ...createDocument({ id: 'framed', name: 'Photo', width: 1, height: 1 }),
+    layers: [group('photos', [photo])],
+    activeLayerId: photo.id,
+    selectedLayerIds: [photo.id],
+  };
+  const buffers = new Map([
+    [photo.buffer, new Uint8ClampedArray([1, 2, 3, 4])],
+    ['photo-source', new Uint8ClampedArray([8, 7, 6, 5, 4, 3, 2, 1])],
+  ]);
+  return openLoadedDocument({ doc, buffers, name: 'Photo', filePath: path }, store);
+}
+
+it('remaps framing source ids when opening a second copy and cleans up the first independently', () => {
+  const store = setup();
+  const firstId = openFramedPhoto(store, 'C:/photo.pvs');
+  const firstGroup = current(store).doc.layers[0] as GroupLayer;
+  const first = firstGroup.children[0] as PixelLayer;
+  const secondId = openFramedPhoto(store, 'C:/photo-copy.pvs');
+  const secondGroup = current(store).doc.layers[0] as GroupLayer;
+  const second = secondGroup.children[0] as PixelLayer;
+  const source = second.framing!.source.buffer;
+  const buffers = store.getState().bufferStore;
+
+  expect(secondId).not.toBe(firstId);
+  expect(second.buffer).not.toBe(first.buffer);
+  expect(source).not.toBe(first.framing!.source.buffer);
+  expect(second.framing).toEqual({
+    ...first.framing,
+    source: { ...first.framing!.source, buffer: source },
+  });
+  const original = buffers.get(first.framing!.source.buffer);
+  expect(buffers.get(source)).toEqual(original);
+  expect(buffers.get(source)).not.toBe(original);
+
+  closeDocument(firstId, store);
+  expect(buffers.has(first.framing!.source.buffer)).toBe(false);
+  expect(buffers.get(source)).toEqual(original);
+});
+
 describe('duplicateLayers', () => {
+  it('copies the original photo pixels and framing independently of the display buffer', () => {
+    const store = setup();
+    openFramedPhoto(store, 'C:/photo.pvs');
+    const original = (current(store).doc.layers[0] as GroupLayer).children[0] as PixelLayer;
+    expect(duplicateLayers(store)).toBe(true);
+
+    const copy = (current(store).doc.layers[0] as GroupLayer).children[1] as PixelLayer;
+    const source = copy.framing!.source.buffer;
+    const buffers = store.getState().bufferStore;
+    expect(copy.buffer).not.toBe(original.buffer);
+    expect(source).not.toBe(original.framing!.source.buffer);
+    expect(copy.framing).toEqual({
+      ...original.framing,
+      source: { ...original.framing!.source, buffer: source },
+    });
+    const originalPixels = buffers.get(original.framing!.source.buffer);
+    expect(buffers.get(source)).toEqual(originalPixels);
+    expect(buffers.get(source)).not.toBe(originalPixels);
+
+    undo(store);
+    expect(store.getState().bufferStore.has(source)).toBe(false);
+    redo(store);
+    expect(store.getState().bufferStore.get(source)).toEqual(originalPixels);
+  });
+
   it('copies each selected layer above itself with copied buffers and masks', () => {
     const store = setup();
     const state = current(store);

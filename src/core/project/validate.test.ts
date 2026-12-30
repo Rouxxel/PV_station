@@ -7,7 +7,7 @@ import {
   defaultLevelsParams,
 } from '../adjustments/types';
 import { EXTENDED_ADJUSTMENT_CASES } from '../../test/fixtures/adjustments/extendedCases';
-import type { Document, TextLayerData } from '../document/types';
+import type { Document, PixelLayerFraming, TextLayerData } from '../document/types';
 import {
   assertDocumentInvariants,
   parseManifest,
@@ -133,7 +133,60 @@ const EDITABLE_TEXT: TextLayerData = {
   alignment: 'left',
 };
 
+function photoFraming(): PixelLayerFraming {
+  return {
+    source: { buffer: 'original', width: 6, height: 5 },
+    crop: { x: -0.5, y: 1.25, width: 4, height: 3.5 },
+    panX: 2.75,
+    panY: -1.25,
+    zoom: 1.5,
+  };
+}
+
 describe('parseManifest', () => {
+  it('keeps layer-local photo framing and drops unknown framing fields', () => {
+    const framing = photoFraming();
+    const manifest = withValue('document.layers.0.framing', {
+      ...framing,
+      source: { ...framing.source, extra: true },
+      extra: true,
+    });
+    expect(parseManifest(manifest).document.layers[0]).toHaveProperty('framing', framing);
+  });
+
+  it.each([
+    ['', null],
+    ['.source', []],
+    ['.source.buffer', ''],
+    ['.source.width', 0],
+    ['.source.width', 1.25],
+    ['.source.height', Infinity],
+    ['.crop', null],
+    ['.crop.x', -Infinity],
+    ['.crop.y', '1'],
+    ['.crop.width', 0],
+    ['.crop.height', -1],
+    ['.crop.height', NaN],
+    ['.panX', NaN],
+    ['.panY', Infinity],
+    ['.zoom', 0],
+    ['.zoom', -0.5],
+    ['.zoom', Infinity],
+  ])('rejects malformed framing%s = %j', (suffix, value) => {
+    const framingPath = 'document.layers.0.framing';
+    const manifest = withValue(framingPath, photoFraming());
+    const [parent, key] = at(manifest, framingPath + suffix);
+    parent[key] = value;
+    expect(expectCode(manifest, 'BAD_MANIFEST').message).toContain(
+      `document.layers[0].framing${suffix}`,
+    );
+  });
+
+  it('rejects framing on a group', () => {
+    const manifest = withValue('document.layers.1.framing', photoFraming());
+    expect(expectCode(manifest, 'BAD_MANIFEST').message).toContain('document.layers[1].framing');
+  });
+
   it('accepts a valid manifest and returns only known fields', () => {
     const manifest = validManifest();
     manifest.extra = 'ignored';
@@ -142,6 +195,7 @@ describe('parseManifest', () => {
     expect(parsed).not.toHaveProperty('extra');
     expect(parsed.document).not.toHaveProperty('selection');
     expect(parsed.document.layers[0]).not.toHaveProperty('text');
+    expect(parsed.document.layers[0]).not.toHaveProperty('framing');
     const expected = validManifest();
     expect(parsed.document).toEqual(expected.document);
     expect({ ...parsed.buffers }).toEqual(expected.buffers);

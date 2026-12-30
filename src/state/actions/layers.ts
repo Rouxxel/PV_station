@@ -403,7 +403,7 @@ export function addLayer(store: AppStore = getAppStore()): boolean {
   });
 }
 
-/** Deep copy with fresh layer ids and fresh copies of every pixel and mask buffer. */
+/** Deep copy with fresh layer ids and fresh copies of every referenced buffer. */
 function cloneLayer(
   layer: Layer,
   buffers: ReadonlyMap<BufferId, Pixels>,
@@ -418,7 +418,15 @@ function cloneLayer(
   };
   const mask = layer.mask ? { ...layer.mask, buffer: copyBuffer(layer.mask.buffer) } : null;
   if (layer.kind === 'pixel') {
-    return { ...layer, id: createId(), mask, buffer: copyBuffer(layer.buffer) };
+    const copy = { ...layer, id: createId(), mask, buffer: copyBuffer(layer.buffer) };
+    if (layer.framing) {
+      copy.framing = {
+        ...layer.framing,
+        source: { ...layer.framing.source, buffer: copyBuffer(layer.framing.source.buffer) },
+        crop: { ...layer.framing.crop },
+      };
+    }
+    return copy;
   }
   if (layer.kind === 'group') {
     const children = layer.children.map((child) => cloneLayer(child, buffers, added));

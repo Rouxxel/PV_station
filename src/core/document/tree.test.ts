@@ -223,6 +223,21 @@ describe('lookups', () => {
     expect(clippedAbove(doc.layers, 'missing')).toEqual([]);
   });
 
+  it('collects original photo buffers from nested layers once', () => {
+    const framing = {
+      source: { buffer: 'photo-source', width: 4, height: 3 },
+      crop: { x: 0, y: 0, width: 2, height: 2 },
+      panX: 0,
+      panY: 0,
+      zoom: 1,
+    };
+    const layers = [
+      pixel('bottom', { framing }),
+      { ...(doc.layers[1] as GroupLayer), children: [pixel('nested', { framing })] },
+    ];
+    expect(collectBuffers(layers)).toEqual(['buf-bottom', 'photo-source', 'buf-nested']);
+  });
+
   it('collects every pixel and mask buffer once', () => {
     const layers = [...doc.layers, pixel('dup', { buffer: 'buf-bg' })];
     expect(collectBuffers(layers)).toEqual([

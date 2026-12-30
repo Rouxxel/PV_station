@@ -58,6 +58,18 @@ export interface TextLayerData {
   background?: TextBackgroundBox;
 }
 
+export interface PixelLayerFraming {
+  /** Original straight RGBA8 pixels and their intrinsic dimensions. */
+  source: { buffer: BufferId; width: number; height: number };
+  /** Crop rectangle in layer-local pixels, before document placement. */
+  crop: Rect;
+  /** Translation in layer-local pixels. */
+  panX: number;
+  panY: number;
+  /** Positive scale relative to the original pixels. */
+  zoom: number;
+}
+
 export interface PixelLayer extends LayerBase {
   kind: 'pixel';
   blendMode: BlendMode;
@@ -69,6 +81,8 @@ export interface PixelLayer extends LayerBase {
   offsetY: number;
   /** Editable source for titles. The pixel buffer holds the saved appearance. */
   text?: TextLayerData;
+  /** Reversible photo framing. The pixel buffer holds the saved appearance. */
+  framing?: PixelLayerFraming;
 }
 
 export type CoreAdjustmentParams =

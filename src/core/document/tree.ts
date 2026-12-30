@@ -120,12 +120,15 @@ export function clippedAbove(layers: readonly Layer[], baseId: LayerId): Layer[]
   return result;
 }
 
-/** Every buffer referenced by the tree (pixel buffers and masks), unique, in tree order. */
+/** Every buffer referenced by the tree, including photo sources, unique, in tree order. */
 export function collectBuffers(layers: readonly Layer[]): BufferId[] {
   const buffers = new Set<BufferId>();
   const visit = (siblings: readonly Layer[]): void => {
     for (const layer of siblings) {
-      if (layer.kind === 'pixel') buffers.add(layer.buffer);
+      if (layer.kind === 'pixel') {
+        buffers.add(layer.buffer);
+        if (layer.framing) buffers.add(layer.framing.source.buffer);
+      }
       if (layer.mask) buffers.add(layer.mask.buffer);
       if (layer.kind === 'group') visit(layer.children);
     }

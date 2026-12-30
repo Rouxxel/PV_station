@@ -152,8 +152,19 @@ export interface LoadedDocumentParams {
 function remapBuffers(layers: readonly Layer[], map: ReadonlyMap<BufferId, BufferId>): Layer[] {
   return layers.map((layer) => {
     let next: Layer = layer;
-    if (layer.kind === 'pixel' && map.has(layer.buffer)) {
-      next = { ...layer, buffer: map.get(layer.buffer)! };
+    if (next.kind === 'pixel') {
+      const { framing } = next;
+      const buffer = map.get(next.buffer);
+      if (buffer !== undefined) next = { ...next, buffer };
+      if (framing) {
+        const source = map.get(framing.source.buffer);
+        if (source !== undefined) {
+          next = {
+            ...next,
+            framing: { ...framing, source: { ...framing.source, buffer: source } },
+          };
+        }
+      }
     }
     if (layer.mask && map.has(layer.mask.buffer)) {
       next = { ...next, mask: { ...layer.mask, buffer: map.get(layer.mask.buffer)! } };
