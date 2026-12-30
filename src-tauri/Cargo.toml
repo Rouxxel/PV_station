@@ -19,3 +19,18 @@ tauri = { version = "=2.13.0", features = [] }
 tauri-plugin-dialog = "=2.9.0"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

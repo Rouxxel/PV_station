@@ -105,11 +105,10 @@ jobs:
         run: cargo check --manifest-path src-tauri/Cargo.toml --locked
 
   installer:
-    name: Windows installer artifact
+    name: Windows installer and offline media
     runs-on: windows-latest
     timeout-minutes: 60
     needs: [verify, rust]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
       - name: Check out
         uses: actions/checkout@v6
@@ -136,10 +135,44 @@ jobs:
 
       # tauri-action runs `npm run tauri build`; beforeBuildCommand in tauri.conf.json
       # rebuilds the same production frontend before the Rust and bundling steps.
-      - name: Build and upload Windows installer
+      - name: Build Windows installer and upload on main
         uses: tauri-apps/tauri-action@v1
         with:
-          uploadWorkflowArtifacts: true
+          uploadWorkflowArtifacts: ${{ github.event_name == 'push' }}
           workflowArtifactNamePattern: 'pv-station-[version]-windows-[arch]-[bundle]'
           uploadUpdaterJson: false
           uploadUpdaterSignatures: false
+
+      - name: Run the packaged media backend offline
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' |
+            Select-Object -First 1
+          if (-not $installer) { throw 'The Windows NSIS installer was not built' }
+          $payload = Join-Path $env:RUNNER_TEMP 'packaged-media-payload'
+          $fixture = Join-Path $env:RUNNER_TEMP 'packaged-media-fixture'
+          New-Item -ItemType Directory $fixture | Out-Null
+          7z.exe e -y $installer.FullName "-o$payload" 'pv-station.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the Windows installer' }
+          $app = (Get-Item -LiteralPath (Join-Path $payload 'pv-station.exe')).FullName
+          $rule = New-NetFirewallRule -DisplayName 'PV Station packaged offline media smoke' -Direction Outbound -Action Block -Program $app -Profile Any -PolicyStore PersistentStore
+          try {
+            $effective = Get-NetFirewallRule -Name $rule.Name -PolicyStore ActiveStore
+            if ($effective.Enabled -ne 'True' -or $effective.Action -ne 'Block') {
+              throw 'The packaged app outbound network block is inactive'
+            }
+            $test = Start-Process -FilePath $app -ArgumentList @('--video-backend-smoke', ('"{0}"' -f $fixture)) -WindowStyle Hidden -PassThru
+            if (-not $test.WaitForExit(120000)) {
+              $test.Kill()
+              $test.WaitForExit()
+              throw 'Packaged media smoke timed out'
+            }
+            $log = Join-Path $fixture 'smoke-progress.txt'
+            if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log }
+            if ($test.ExitCode -ne 0) {
+              throw "Packaged offline media smoke failed with exit code $($test.ExitCode)"
+            }
+          }
+          finally {
+            Remove-NetFirewallRule -Name $rule.Name
+          }
