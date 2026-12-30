@@ -155,8 +155,8 @@ fn rotate_generated_video(bytes: &mut [u8]) -> Result<()> {
     };
     let matrix = [0i32, 65_536, 0, -65_536, 0, 0, 0, 0, 1 << 30];
     let target = bytes.get_mut(offset..offset + 36).ok_or(Error::Corrupt)?;
-    for (field, value) in target.chunks_exact_mut(4).zip(matrix) {
-        field.copy_from_slice(&value.to_be_bytes());
+    for (field, value) in target.as_chunks_mut::<4>().0.iter_mut().zip(matrix) {
+        *field = value.to_be_bytes();
     }
     Ok(())
 }

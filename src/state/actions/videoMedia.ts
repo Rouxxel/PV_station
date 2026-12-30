@@ -1,3 +1,4 @@
+import { createId } from '../../core/document/ops';
 import {
   sourceTickAtTimelineFrame,
   type MediaId,
@@ -77,7 +78,7 @@ export async function editMediaSource(
   const isCurrent = () => !invalidated && !signal?.aborted && pending.get(store) === request;
 
   try {
-    const source = await chooseMediaSource(sourceId ?? (crypto.randomUUID() as MediaId));
+    const source = await chooseMediaSource(sourceId ?? (createId() as MediaId));
     if (!isCurrent() || !source) return false;
     if (original && !compatible(timeline, original, source)) {
       throw new MediaError(
