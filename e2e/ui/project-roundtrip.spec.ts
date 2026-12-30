@@ -218,17 +218,24 @@ async function storeSummary(page: Page) {
   });
 }
 
-test('save, close and reopen restores an identical document', async ({ page }) => {
+test('save, close and reopen restores an identical document at a long Unicode path', async ({
+  page,
+}) => {
+  const folder = ['\\\\?\\C:\\写真 100%', ...Array(5).fill('長いフォルダー'.repeat(8))].join('\\');
+  const name = '編集 画像';
+  const picked = folder + '\\' + name;
+  const path = picked + '.pvs';
+  expect(path.length).toBeGreaterThan(260);
   await createLayeredDocument(page, 'Poster');
   await expect(tabs(page).first()).toHaveAccessibleName('Poster*');
   await expect(saveCell(page)).toHaveText('UNSAVED');
   const before = await activeSnapshot(page);
 
   // Save on an untitled document opens Save As with a `.pvs` default.
-  await answerNextDialog(page, '/virtual/projects/roundtrip');
+  await answerNextDialog(page, picked);
   await pressShortcut(page, 'Control+S');
   await expect(saveCell(page)).toHaveText('SAVED');
-  await expect(tabs(page).first()).toHaveAccessibleName('roundtrip');
+  await expect(tabs(page).first()).toHaveAccessibleName(name);
   expect(await dialogRequests(page)).toEqual([
     {
       kind: 'save',
@@ -237,7 +244,7 @@ test('save, close and reopen restores an identical document', async ({ page }) =
     },
   ]);
   const saved = await activeSnapshot(page);
-  expect(saved?.filePath).toBe('/virtual/projects/roundtrip.pvs');
+  expect(saved?.filePath).toBe(path);
   expect(saved?.dirty).toBe(false);
 
   // Clean, so Ctrl+W closes at once.
@@ -245,16 +252,16 @@ test('save, close and reopen restores an identical document', async ({ page }) =
   await expect(tabs(page)).toHaveCount(0);
   expect((await storeSummary(page)).buffers).toBe(0);
 
-  await answerNextDialog(page, '/virtual/projects/roundtrip.pvs');
+  await answerNextDialog(page, path);
   await pressShortcut(page, 'Control+O');
   await expect(tabs(page)).toHaveCount(1);
-  await expect(tabs(page).first()).toHaveAccessibleName('roundtrip');
+  await expect(tabs(page).first()).toHaveAccessibleName(name);
   await expect(saveCell(page)).toHaveText('SAVED');
   const after = await activeSnapshot(page);
 
-  expect(after?.filePath).toBe('/virtual/projects/roundtrip.pvs');
+  expect(after?.filePath).toBe(path);
   expect(after?.dirty).toBe(false);
-  expect(after?.doc).toEqual({ ...(before!.doc as object), name: 'roundtrip' });
+  expect(after?.doc).toEqual({ ...(before!.doc as object), name });
   expect(after?.kinds).toEqual(before?.kinds);
   const mismatched = Object.keys(before!.buffers).filter(
     (ref) => JSON.stringify(after!.buffers[ref]) !== JSON.stringify(before!.buffers[ref]),
@@ -328,20 +335,26 @@ test("the close prompt's Save saves, then closes", async ({ page }) => {
 });
 
 test('a failed save keeps the document dirty and shows an error', async ({ page }) => {
+  const path = '/virtual/写真/編集 画像.pvs';
+  const original = [0, 1, 255, 2];
   await createLayeredDocument(page, 'Stuck');
-  // A folder with that name: the write is refused like a native one.
-  await page.evaluate(async () => {
-    const m = (window as unknown as TestWindow).__m305;
-    await m.native.writeFileAtomic('/virtual/folder.pvs/inner.txt', new Uint8Array([1]));
-  });
-  await answerNextDialog(page, '/virtual/folder.pvs');
+  // A directory at the destination triggers the browser fallback's write error.
+  await page.evaluate(
+    async ({ path, original }) => {
+      const m = (window as unknown as TestWindow).__m305;
+      await m.native.writeFileAtomic(path + '/inner.txt', new Uint8Array(original));
+    },
+    { path, original },
+  );
+  await answerNextDialog(page, path);
   await pressShortcut(page, 'Control+S');
-  await expect(dialog(page).getByRole('heading')).toHaveText('CANNOT SAVE "folder.pvs"');
+  await expect(dialog(page).getByRole('heading')).toHaveText('CANNOT SAVE "編集 画像.pvs"');
   await expect(dialog(page)).toContainText('Access to the file was denied.');
   await dialog(page).getByRole('button', { name: 'OK' }).click();
   await expect(saveCell(page)).toHaveText('UNSAVED');
   await expect(tabs(page).first()).toHaveAccessibleName('Stuck*');
   expect((await activeSnapshot(page))?.filePath).toBeNull();
+  expect(await fileBytes(page, path + '/inner.txt')).toEqual(original);
 });
 
 test('reopening an open project activates its tab', async ({ page }) => {

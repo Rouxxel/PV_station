@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { save as tauriSave } from '@tauri-apps/plugin-dialog';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotYetSupportedError } from '../core/compositing/reference';
 import { DEFAULT_PPI } from '../core/document/ops';
 import {
@@ -44,7 +46,21 @@ import {
 } from './native';
 import { getPngPpi, setJpegPpi, setPngPpi } from './ppiMetadata';
 
+vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tauri-apps/api/core')>()),
+  invoke: vi.fn(),
+  isTauri: vi.fn(() => false),
+}));
+
+vi.mock('@tauri-apps/plugin-dialog', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tauri-apps/plugin-dialog')>()),
+  save: vi.fn(),
+}));
+
 afterEach(() => {
+  vi.mocked(tauriSave).mockReset();
+  vi.mocked(invoke).mockReset();
+  vi.mocked(isTauri).mockReset();
   resetVirtualFileSystem();
   setDialogResponder(null);
 });
@@ -318,6 +334,76 @@ describe('thumbnails', () => {
       buffersOf({ 'l-pixels': solidRgba(600, 300, [1, 2, 3, 255]) }),
     );
     expect(thumb).toMatchObject({ width: 256, height: 128 });
+  });
+});
+
+describe('Tauri photo file actions', () => {
+  const longFolder = ['\\\\?\\C:\\写真 100%', ...Array(5).fill('長いフォルダー'.repeat(8))].join(
+    '\\',
+  );
+
+  it('passes the extended Unicode project path to IPC for Save As, Open and Save', async () => {
+    const { doc, buffers } = layeredDocument();
+    const picked = longFolder + '\\編集 画像';
+    const path = picked + '.pvs';
+    expect(path.length).toBeGreaterThan(260);
+    vi.mocked(isTauri).mockReturnValue(true);
+    const ipc = vi.mocked(invoke);
+    vi.mocked(tauriSave).mockResolvedValueOnce(picked);
+    ipc.mockResolvedValueOnce(undefined);
+
+    expect(await saveProjectAs(doc, buffers)).toEqual({
+      status: 'saved',
+      saved: { path, name: '編集 画像' },
+    });
+    expect(tauriSave).toHaveBeenCalledExactlyOnceWith({
+      defaultPath: 'Layers.pvs',
+      filters: [{ name: 'PV Station project', extensions: ['pvs'] }],
+    });
+    const bytes = ipc.mock.calls[0]?.[1];
+    expect(bytes).toBeInstanceOf(Uint8Array);
+    expect(ipc).toHaveBeenCalledExactlyOnceWith('write_file_atomic', bytes, {
+      headers: { 'x-path': encodeURIComponent(path) },
+    });
+
+    ipc.mockResolvedValueOnce(bytes);
+    expect(await openProject(path)).toMatchObject({
+      status: 'opened',
+      opened: { path, name: '編集 画像', project: { doc: { name: '編集 画像' } } },
+    });
+    expect(ipc).toHaveBeenLastCalledWith('read_file', { path });
+
+    ipc.mockClear();
+    ipc.mockRejectedValueOnce('io-error');
+    expect(await saveProject(doc, buffers, path)).toEqual({
+      status: 'failed',
+      title: { label: 'CANNOT SAVE', name: '編集 画像.pvs' },
+      reason: 'The file could not be written.',
+    });
+    expect(ipc).toHaveBeenCalledExactlyOnceWith('write_file_atomic', expect.any(Uint8Array), {
+      headers: { 'x-path': encodeURIComponent(path) },
+    });
+  });
+
+  it('passes encoded PNG bytes and the Unicode path to IPC and reports access denied', async () => {
+    const { doc, buffers } = smallDocument();
+    const picked = 'C:\\写真\\書き出し 100%\\合成';
+    const path = picked + '.png';
+    const options = { format: 'png', quality: 90 } as const;
+    const expected = await encodeDocument(doc, buffers, options);
+    vi.mocked(isTauri).mockReturnValue(true);
+    const ipc = vi.mocked(invoke);
+    vi.mocked(tauriSave).mockResolvedValueOnce(picked);
+    ipc.mockRejectedValueOnce('permission-denied');
+
+    expect(await exportImage(doc, buffers, options)).toEqual({
+      status: 'failed',
+      title: { label: 'CANNOT EXPORT', name: '合成.png' },
+      reason: 'Access to the file was denied.',
+    });
+    expect(ipc).toHaveBeenCalledExactlyOnceWith('write_file_atomic', expected, {
+      headers: { 'x-path': encodeURIComponent(path) },
+    });
   });
 });
 

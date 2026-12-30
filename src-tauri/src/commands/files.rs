@@ -109,9 +109,18 @@ pub fn write_atomic<F>(path: &Path, bytes: &[u8], before_rename: F) -> Result<()
 where
     F: FnOnce(&Path) -> io::Result<()>,
 {
+    write_atomic_with(path, bytes, write_and_sync, before_rename)
+}
+
+fn write_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    before_rename: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), FileError> {
     ensure_parent_dir(path)?;
     let (temp_path, mut file) = create_temp_file(path)?;
-    let written = write_and_sync(&mut file, bytes);
+    let written = write(&mut file, bytes);
     drop(file);
     let result = written
         .and_then(|()| before_rename(&temp_path))
@@ -227,9 +236,12 @@ pub async fn write_file_atomic(request: Request<'_>) -> Result<(), String> {
         .headers()
         .get(PATH_HEADER)
         .ok_or(FileError::BadRequest)?;
-    let path = decode_path_header(header.as_bytes())?;
-    write_atomic(&path, bytes, |_| Ok(()))?;
-    Ok(())
+    write_raw_file(header.as_bytes(), bytes).map_err(String::from)
+}
+
+fn write_raw_file(path_header: &[u8], bytes: &[u8]) -> Result<(), FileError> {
+    let path = decode_path_header(path_header)?;
+    write_atomic(&path, bytes, |_| Ok(()))
 }
 
 /// Removes the file at `path`.
@@ -253,15 +265,10 @@ mod tests {
 
     impl TempDir {
         fn new(tag: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let unique = format!(
-                "pv-station-test-{tag}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
+            let name = format!("pv-station-test-{tag}");
+            let unique = temp_file_name(std::ffi::OsStr::new(&name));
             let dir = std::env::temp_dir().join(unique);
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir(&dir).unwrap();
             TempDir(dir)
         }
 
@@ -311,24 +318,50 @@ mod tests {
     #[test]
     fn interrupted_write_keeps_old_file_and_removes_temp_file() {
         let dir = TempDir::new("interrupt");
-        let target = dir.path().join("doc.pvs");
-        fs::write(&target, b"old content").unwrap();
+        let target = dir.path().join("編集 画像.pvs");
+        let original = [0, 1, 255, 2];
+        let replacement = [2, 255, 1, 0];
+        fs::write(&target, original).unwrap();
         let mut seen_temp = None;
 
-        let result = write_atomic(&target, b"new content", |temp| {
-            assert_eq!(fs::read(temp).unwrap(), b"new content");
+        let result = write_atomic(&target, &replacement, |temp| {
+            assert_eq!(read_bytes(&target).unwrap(), original);
+            assert_eq!(read_bytes(temp).unwrap(), replacement);
             seen_temp = Some(temp.to_path_buf());
             Err(io::Error::other("simulated crash before rename"))
         });
 
-        assert_eq!(result, Err(FileError::Io));
-        assert_eq!(fs::read(&target).unwrap(), b"old content");
+        assert_eq!(String::from(result.unwrap_err()), "io-error");
+        assert_eq!(read_bytes(&target).unwrap(), original);
         let temp = seen_temp.unwrap();
         assert_eq!(temp.parent(), target.parent());
         let temp_name = temp.file_name().unwrap().to_str().unwrap();
-        assert!(temp_name.starts_with("doc.pvs.tmp-"), "{temp_name}");
+        assert!(temp_name.starts_with("編集 画像.pvs.tmp-"), "{temp_name}");
         assert!(!temp.exists());
-        assert_eq!(dir.entries(), vec!["doc.pvs".to_owned()]);
+        assert_eq!(dir.entries(), ["編集 画像.pvs"]);
+    }
+
+    #[test]
+    fn partial_write_due_to_full_disk_keeps_old_file_and_removes_temp_file() {
+        let dir = TempDir::new("disk-full");
+        let target = dir.path().join("写真.png");
+        let original = [0, 1, 255, 2];
+        fs::write(&target, original).unwrap();
+
+        let result = write_atomic_with(
+            &target,
+            b"new contents",
+            |temp, bytes| {
+                temp.write_all(&bytes[..3]).unwrap();
+                assert_eq!(temp.metadata().unwrap().len(), 3);
+                Err(io::Error::from(ErrorKind::StorageFull))
+            },
+            |_| panic!("a failed write must never reach replacement"),
+        );
+
+        assert_eq!(String::from(result.unwrap_err()), "io-error");
+        assert_eq!(read_bytes(&target).unwrap(), original);
+        assert_eq!(dir.entries(), ["写真.png"]);
     }
 
     #[test]
@@ -397,27 +430,64 @@ mod tests {
     #[test]
     fn writing_over_a_read_only_file_never_corrupts_it() {
         let dir = TempDir::new("readonly");
-        let target = dir.path().join("locked.pvs");
-        fs::write(&target, b"old").unwrap();
-        let mut permissions = fs::metadata(&target).unwrap().permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&target, permissions).unwrap();
+        let target = dir.path().join("読み取り専用.pvs");
+        let original = [0, 1, 255, 2];
+        let replacement = [2, 255, 1, 0];
+        fs::write(&target, original).unwrap();
+        let original_permissions = fs::metadata(&target).unwrap().permissions();
+        let mut readonly = original_permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly).unwrap();
+
+        let header = encode_path_header(&target);
+        let result = write_raw_file(header.as_bytes(), &replacement);
+        fs::set_permissions(&target, original_permissions).unwrap();
 
         // Whether the replace is refused depends on the OS rename semantics;
         // either way the file holds complete content and no temp file remains.
-        match write_atomic(&target, b"new", |_| Ok(())) {
-            Ok(()) => assert_eq!(fs::read(&target).unwrap(), b"new"),
+        match result {
+            Ok(()) => assert_eq!(read_bytes(&target).unwrap(), replacement),
             Err(error) => {
                 assert_eq!(error, FileError::PermissionDenied);
-                assert_eq!(fs::read(&target).unwrap(), b"old");
+                assert_eq!(read_bytes(&target).unwrap(), original);
             }
         }
-        assert_eq!(dir.entries(), vec!["locked.pvs".to_owned()]);
+        assert_eq!(dir.entries(), ["読み取り専用.pvs"]);
+    }
 
-        let mut permissions = fs::metadata(&target).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        permissions.set_readonly(false);
-        fs::set_permissions(&target, permissions).unwrap();
+    #[cfg(windows)]
+    #[test]
+    fn sharing_locked_destination_refuses_replacement_and_leaves_no_temp_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = TempDir::new("share-lock");
+        let target = dir.path().join("写真.jpg");
+        let original = [0xff, 0xd8, 0, 0xff, 0xd9];
+        let replacement = [0xff, 0xd8, 1, 0xff, 0xd9];
+        fs::write(&target, original).unwrap();
+
+        // A second reader can verify the contents, but the handle denies sharing for deletion.
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&target)
+            .unwrap();
+        let header = encode_path_header(&target);
+        let result = write_raw_file(header.as_bytes(), &replacement);
+        drop(lock);
+
+        // Windows can report either a sharing violation or access denied on rename.
+        assert!(
+            matches!(result, Err(FileError::Io | FileError::PermissionDenied)),
+            "{result:?}"
+        );
+        assert_eq!(read_bytes(&target).unwrap(), original);
+        assert_eq!(dir.entries(), ["写真.jpg"]);
+
+        write_raw_file(header.as_bytes(), &replacement).unwrap();
+        assert_eq!(read_bytes(&target).unwrap(), replacement);
+        assert_eq!(dir.entries(), ["写真.jpg"]);
     }
 
     #[test]
@@ -505,22 +575,62 @@ mod tests {
         }
     }
 
-    #[test]
-    fn decoded_non_ascii_path_round_trips_through_write_and_read() {
-        let dir = TempDir::new("unicode");
-        let encoded: String = dir
-            .path()
-            .join("Ünïcødé 画像.pvs")
-            .to_str()
+    fn encode_path_header(path: &Path) -> String {
+        use std::fmt::Write as _;
+
+        let mut encoded = String::new();
+        for byte in path.to_str().unwrap().bytes() {
+            if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+                encoded.push(char::from(byte));
+            } else {
+                write!(encoded, "%{byte:02X}").unwrap();
+            }
+        }
+        encoded
+    }
+
+    fn assert_photo_file_round_trips(directory: &Path) {
+        // The native bridge transports opaque bytes. Frontend tests cover the actual codecs.
+        let fixtures: [(&str, &[u8]); 3] = [
+            ("編集 画像.pvs", b"PK\x03\x04\0\xff"),
+            ("出力 画像.png", b"\x89PNG\r\n\x1a\n\0\xff"),
+            ("出力 画像.jpg", b"\xff\xd8\0\xff\xd9"),
+        ];
+        for (name, bytes) in fixtures {
+            let path = directory.join(name);
+            let header = encode_path_header(&path);
+            write_raw_file(header.as_bytes(), b"old bytes").unwrap();
+            write_raw_file(header.as_bytes(), bytes).unwrap();
+            assert_eq!(read_bytes(&path).unwrap(), bytes, "{path:?}");
+        }
+        let entries: Vec<_> = fs::read_dir(directory)
             .unwrap()
-            .bytes()
-            .map(|byte| format!("%{byte:02X}"))
-            .collect();
-        let path = decode_path_header(encoded.as_bytes()).unwrap();
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            entries.len(),
+            fixtures.len(),
+            "unexpected directory entries: {entries:?}"
+        );
+    }
 
-        write_atomic(&path, b"data", |_| Ok(())).unwrap();
+    #[test]
+    fn photo_files_round_trip_in_nested_unicode_path() {
+        let dir = TempDir::new("unicode");
+        assert_photo_file_round_trips(&dir.path().join("写真 100%").join("Überarbeitung"));
+    }
 
-        assert_eq!(read_bytes(&path).unwrap(), b"data");
-        assert_eq!(dir.entries(), vec!["Ünïcødé 画像.pvs".to_owned()]);
+    #[cfg(windows)]
+    #[test]
+    fn photo_files_round_trip_in_extended_length_windows_path() {
+        // Windows canonicalization supplies the verbatim prefix (including on UNC paths).
+        let dir = TempDir::new("extended");
+        let root = dir.path().canonicalize().unwrap();
+        assert!(root.to_str().unwrap().starts_with(r"\\?\"));
+        let directory = (0..5).fold(root, |path, index| {
+            path.join(format!("{index}-{}", "長いフォルダー".repeat(8)))
+        });
+        assert!(directory.to_str().unwrap().encode_utf16().count() > 260);
+        assert_photo_file_round_trips(&directory);
     }
 }

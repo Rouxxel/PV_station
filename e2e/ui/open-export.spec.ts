@@ -195,6 +195,7 @@ test('opens a PNG as a single-layer document with identical pixels and its PPI',
 test('exported PNG equals the CPU composite exactly, the on-screen composite within 1/255, and carries the PPI', async ({
   page,
 }) => {
+  const path = 'C:\\写真\\書き出し 100%\\合成.png';
   await openFixture(page);
 
   // Add a half-opacity Multiply layer over part of the image, then draw the canvas and read it
@@ -257,10 +258,10 @@ test('exported PNG equals the CPU composite exactly, the on-screen composite wit
     'true',
   );
   await expect(dialog(page).getByRole('spinbutton', { name: 'Quality' })).toBeDisabled();
-  await answerNextDialog(page, '/virtual/out/fixture.png');
+  await answerNextDialog(page, path);
   await dialog(page).getByRole('button', { name: 'Export…' }).click();
   await expect(dialog(page)).toHaveCount(0);
-  await waitForFile(page, '/virtual/out/fixture.png');
+  await waitForFile(page, path);
 
   const requests = await dialogRequests(page);
   expect(requests[1]).toEqual({
@@ -269,11 +270,12 @@ test('exported PNG equals the CPU composite exactly, the on-screen composite wit
     filters: [{ name: 'PNG image', extensions: ['png'] }],
   });
 
-  const result = await page.evaluate(async (drawn) => {
+  const input = { drawn: onScreen.drawn, path };
+  const result = await page.evaluate(async ({ drawn, path }) => {
     const m = (window as unknown as TestWindow).__m303;
     const state = m.store.getAppStore().getState();
     const { doc } = state.documents[state.activeDocumentId!]!;
-    const bytes = await m.native.readFile('/virtual/out/fixture.png');
+    const bytes = await m.native.readFile(path);
     const exported = (await m.codec.decodeImage(bytes)).pixels;
     const cpu = m.reference.compositeDocument(doc, state.bufferStore).toStraightRgba8();
 
@@ -308,7 +310,7 @@ test('exported PNG equals the CPU composite exactly, the on-screen composite wit
       ppi: m.ppi.getPngPpi(bytes),
       partialAlpha: [...exported].some((value, i) => i % 4 === 3 && value > 0 && value < 255),
     };
-  }, onScreen.drawn);
+  }, input);
 
   expect(result.length[0]).toBe(result.length[1]);
   expect(result.cpuDiffering).toBe(0);
@@ -320,6 +322,10 @@ test('exported PNG equals the CPU composite exactly, the on-screen composite wit
 });
 
 test('JPEG export has no alpha, is flattened on white and carries the PPI', async ({ page }) => {
+  const folder = ['\\\\?\\C:\\写真', ...Array(5).fill('長いフォルダー'.repeat(8))].join('\\');
+  const picked = folder + '\\合成 画像';
+  const path = picked + '.jpg';
+  expect(path.length).toBeGreaterThan(260);
   await openFixture(page);
   await topMenu(page, 'File').click();
   await page.getByRole('menuitem', { name: /^Export/ }).click();
@@ -333,10 +339,10 @@ test('JPEG export has no alpha, is flattened on white and carries the PPI', asyn
   await quality.fill('80');
   await quality.press('Enter');
   await expect(quality).toHaveValue('80');
-  await answerNextDialog(page, '/virtual/out/flat');
+  await answerNextDialog(page, picked);
   await dialog(page).getByRole('button', { name: 'Export…' }).click();
   await expect(dialog(page)).toHaveCount(0);
-  await waitForFile(page, '/virtual/out/flat.jpg');
+  await waitForFile(page, path);
 
   const requests = await dialogRequests(page);
   expect(requests[1]).toEqual({
@@ -345,11 +351,11 @@ test('JPEG export has no alpha, is flattened on white and carries the PPI', asyn
     filters: [{ name: 'JPEG image', extensions: ['jpg', 'jpeg'] }],
   });
 
-  const result = await page.evaluate(async () => {
+  const result = await page.evaluate(async (path) => {
     const m = (window as unknown as TestWindow).__m303;
     const state = m.store.getAppStore().getState();
     const { doc } = state.documents[state.activeDocumentId!]!;
-    const bytes = await m.native.readFile('/virtual/out/flat.jpg');
+    const bytes = await m.native.readFile(path);
     const decoded = await m.codec.decodeImage(bytes);
     // Same pipeline by hand: CPU composite, flattened on white by the encoder, quality 80.
     const composite = m.reference.compositeDocument(doc, state.bufferStore).toStraightRgba8();
@@ -369,13 +375,48 @@ test('JPEG export has no alpha, is flattened on white and carries the PPI', asyn
       differing,
       ppi: m.ppi.getJpegPpi(bytes),
     };
-  });
+  }, path);
 
   expect(result.mime).toBe('image/jpeg');
   expect(result.size).toEqual([FIXTURE_WIDTH, FIXTURE_HEIGHT]);
   expect(result.opaque).toBe(true);
   expect(result.differing).toBe(0);
   expect(result.ppi).toBe(FIXTURE_PPI);
+});
+
+test('a denied export shows the Unicode file name and keeps the document and folder contents', async ({
+  page,
+}) => {
+  const path = '/virtual/書き出し/合成.png';
+  const original = [0, 1, 255, 2];
+  await openFixture(page);
+  const before = await storeSummary(page);
+  // An existing directory is a deterministic write failure in the browser fallback.
+  await page.evaluate(
+    async ({ path, original }) => {
+      const m = (window as unknown as TestWindow).__m303;
+      await m.native.writeFileAtomic(path + '/inner.txt', new Uint8Array(original));
+    },
+    { path, original },
+  );
+
+  await pressShortcut(page, 'Control+Shift+E');
+  await answerNextDialog(page, path);
+  await dialog(page).getByRole('button', { name: 'Export…' }).click();
+  await expect(dialog(page).getByRole('heading')).toHaveText('CANNOT EXPORT "合成.png"');
+  await expect(dialog(page)).toContainText('Access to the file was denied.');
+  await dialog(page).getByRole('button', { name: 'OK' }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  expect(await storeSummary(page)).toEqual(before);
+  expect(
+    await page.evaluate(async (path) => {
+      const native = (window as unknown as TestWindow).__m303.native;
+      return {
+        entries: await native.listDir(path),
+        contents: Array.from(await native.readFile(path + '/inner.txt')),
+      };
+    }, path),
+  ).toEqual({ entries: ['inner.txt'], contents: original });
 });
 
 test('a corrupt file shows an error naming the file and changes nothing', async ({ page }) => {
