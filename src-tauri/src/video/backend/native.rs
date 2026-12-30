@@ -74,6 +74,7 @@ struct Stream {
     raw: IMFMediaType,
     output: Option<u32>,
     ended: bool,
+    check_sample_interlace: bool,
     timing: Timing,
 }
 
@@ -104,11 +105,22 @@ impl Stream {
             let decoded = media_type(runtime, major, decoded_subtype)?;
             reader.SetCurrentMediaType(index, None, &decoded)?;
             reader.SetStreamSelection(index, true)?;
+            let raw = reader.GetCurrentMediaType(index)?;
+            let mut check_sample_interlace = false;
+            if *major == MFMediaType_Video {
+                let interlace = raw.GetUINT32(&MF_MT_INTERLACE_MODE)?;
+                check_sample_interlace =
+                    interlace == MFVideoInterlace_MixedInterlaceOrProgressive.0 as u32;
+                if !check_sample_interlace && interlace != MFVideoInterlace_Progressive.0 as u32 {
+                    return Err(Error::Unsupported);
+                }
+            }
             Ok(Some(Self {
                 index,
-                raw: reader.GetCurrentMediaType(index)?,
+                raw,
                 output: None,
                 ended: false,
+                check_sample_interlace,
                 timing: Timing::default(),
             }))
         }
@@ -126,8 +138,6 @@ impl Stream {
                 || width.min(height) > 2160
                 || frame_rate_numerator == 0
                 || frame_rate_denominator == 0
-                || self.raw.GetUINT32(&MF_MT_INTERLACE_MODE).unwrap_or(2)
-                    != MFVideoInterlace_Progressive.0 as u32
             {
                 return Err(Error::Unsupported);
             }
@@ -190,6 +200,13 @@ impl Stream {
             let Some(sample) = sample else {
                 return Ok(None);
             };
+            // The H.264 decoder uses the mixed type even for progressive
+            // streams and marks the actual scan type on each decoded frame.
+            if self.check_sample_interlace
+                && sample.GetUINT32(&MFSampleExtension_Interlaced).ok() != Some(0)
+            {
+                return Err(Error::Unsupported);
+            }
             if require_gpu_surface && self.timing.count == 0 {
                 sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>()?;
             }
