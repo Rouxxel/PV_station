@@ -42,7 +42,7 @@ impl Drop for Library {
 macro_rules! function {
     ($library:expr, $name:literal $(, $arg:ty)*) => {{
         let address = GetProcAddress($library.0, s!($name)).ok_or(Error::Native)?;
-        std::mem::transmute::<_, unsafe extern "system" fn($($arg),*) -> HRESULT>(address)
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn($($arg),*) -> HRESULT>(address)
     }};
 }
 
