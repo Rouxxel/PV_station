@@ -188,7 +188,8 @@ export function canEditMask(doc: Document | undefined | null): boolean {
 
 /** Apply: an unlocked active pixel layer with a mask. */
 export function canApplyMask(doc: Document | undefined | null): boolean {
-  return canEditMask(doc) && activeMaskLayer(doc)?.kind === 'pixel';
+  const layer = activeMaskLayer(doc);
+  return layer?.kind === 'pixel' && !layer.locked && !layer.text;
 }
 
 // ------------------------------------------------------------------ commands

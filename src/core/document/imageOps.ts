@@ -32,6 +32,7 @@ import { resample, resampleAlpha, type ResampleMethod } from '../geometry/resamp
 import type { Mat3 } from '../geometry/viewport';
 import { computeBounds } from '../selection/selection';
 import { isValidDocumentSize } from './ops';
+import { flatten } from './tree';
 import type { BufferId, Document, Guide, Layer, PixelLayer, Rect, Selection } from './types';
 
 /** CPU pixel or mask buffer (RGBA8 for pixel layers, 8-bit for masks and selections). */
@@ -165,6 +166,7 @@ export function crop(
       if (kept.width === layer.width && kept.height === layer.height) {
         return { ...layer, mask, offsetX, offsetY };
       }
+      if (layer.text) throw new RangeError('Rasterize Text before cropping its pixels');
       const pixels = requireBuffer(buffers, layer.buffer, layer.width * layer.height * 4);
       if (kept.width <= 0 || kept.height <= 0) {
         changed.set(layer.buffer, new (pixels.constructor as new (n: number) => Pixels)(4));
@@ -196,6 +198,15 @@ export function crop(
     selection: full ? doc.selection : cropSelection(doc.selection, doc, r),
   };
   return { doc: next, buffers: changed };
+}
+
+/** Whether any layer in the tree retains editable text. */
+export function hasEditableText(doc: Document): boolean {
+  return flatten(doc.layers).some((layer) => layer.kind === 'pixel' && layer.text !== undefined);
+}
+
+function requireRasterLayers(doc: Document): void {
+  if (hasEditableText(doc)) throw new RangeError('Rasterize Text before transforming its pixels');
 }
 
 // --- Image Size ------------------------------------------------------------------------------
@@ -276,6 +287,7 @@ export function imageSize(
   const sy = height / doc.height;
   const changed = new Map<BufferId, Pixels>();
   const same = width === doc.width && height === doc.height;
+  if (!same) requireRasterLayers(doc);
 
   const resizeMask = (layer: Layer): void => {
     if (!layer.mask || same) return;
@@ -411,6 +423,7 @@ export function backgroundLayer(doc: Document, buffers: BufferSource): PixelLaye
   if (
     !bottom ||
     bottom.kind !== 'pixel' ||
+    bottom.text ||
     bottom.offsetX !== 0 ||
     bottom.offsetY !== 0 ||
     bottom.width !== doc.width ||
@@ -713,6 +726,7 @@ function exactCanvasTransform(
   buffers: BufferSource,
   op: ExactPixelOp,
 ): ImageOpResult {
+  requireRasterLayers(doc);
   const { width, height } = exactDimensions(doc.width, doc.height, op);
   const changed = new Map<BufferId, Pixels>();
 

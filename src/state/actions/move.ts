@@ -185,7 +185,9 @@ async function settleFloat(f: Float): Promise<boolean> {
   const state = f.store.getState();
   const entry = state.documents[f.documentId];
   if (!entry || state.bufferStore.get(f.bufferId) !== f.shown) return false;
-  if (state.activeDocumentId !== f.documentId || (f.dx === 0 && f.dy === 0)) {
+  const layer = findLayer(entry.doc.layers, f.layerId);
+  const editableText = layer?.kind === 'pixel' && layer.text;
+  if (editableText || state.activeDocumentId !== f.documentId || (f.dx === 0 && f.dy === 0)) {
     restoreFloat(f);
     return false;
   }
@@ -321,6 +323,7 @@ export function beginMove(store: AppStore = getAppStore()): boolean {
     };
     return true;
   }
+  if (target.text) return false;
   const before = store.getState().bufferStore.get(target.buffer);
   if (!before || before.length !== target.width * target.height * 4) return false;
   const f: Float = {

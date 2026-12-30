@@ -47,17 +47,16 @@ function hasLocalFamily(ctx: CanvasRenderingContext2D, family: string): boolean 
   });
 }
 
-async function resolveFamily(
+async function resolveRequestedFamily(
   ctx: CanvasRenderingContext2D,
   fonts: FontFaceSet,
-  request: TextLayerData,
+  request: Pick<TextLayerData, 'text' | 'fontFamily' | 'fontSize'>,
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<string | null> {
   const family = request.fontFamily.trim();
   const generic = family.toLowerCase();
   if (GENERIC_FAMILIES.has(generic)) return generic;
   const requested = quoteFamily(family);
-  const fallback = quoteFamily(TEXT_FALLBACK_FAMILY);
   // Include the metrics probe so the Latin subset loads for empty text and other scripts too.
   const sample = FONT_SAMPLE + request.text;
   const font = request.fontSize + 'px ';
@@ -71,7 +70,38 @@ async function resolveFamily(
   if (faces && (faces.length > 0 || hasLocalFamily(ctx, requested))) {
     return family;
   }
-  const fallbackFaces = await fonts.load(font + fallback, sample);
+  return null;
+}
+
+/** Check availability with font metrics alone, without laying out or drawing the layer. */
+export async function isTextFontAvailable(
+  fontFamily: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const ctx = document.createElement('canvas').getContext('2d');
+  if (!ctx) return false;
+  const family = await resolveRequestedFamily(
+    ctx,
+    document.fonts,
+    { text: '', fontFamily, fontSize: 32 },
+    signal,
+  );
+  return family !== null;
+}
+
+async function resolveFamily(
+  ctx: CanvasRenderingContext2D,
+  fonts: FontFaceSet,
+  request: TextLayerData,
+  signal?: AbortSignal,
+): Promise<string> {
+  const requested = await resolveRequestedFamily(ctx, fonts, request, signal);
+  if (requested) return requested;
+  const fallback = quoteFamily(TEXT_FALLBACK_FAMILY);
+  const fallbackFaces = await fonts.load(
+    request.fontSize + 'px ' + fallback,
+    FONT_SAMPLE + request.text,
+  );
   if (fallbackFaces.length === 0) throw new Error('The packaged text font is unavailable');
   return TEXT_FALLBACK_FAMILY;
 }
