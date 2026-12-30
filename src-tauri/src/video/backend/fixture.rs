@@ -176,7 +176,7 @@ fn write_wav(path: &Path) -> Result<()> {
     file.write_all(&16u16.to_le_bytes())?;
     file.write_all(b"data")?;
     file.write_all(&DATA_BYTES.to_le_bytes())?;
-    file.write_all(&vec![0; DATA_BYTES as usize])?;
+    file.write_all(&[0; DATA_BYTES as usize])?;
     Ok(())
 }
 

@@ -483,7 +483,7 @@ fn pick_media(app: &AppHandle, supported: &[&str]) -> Result<PathBuf> {
         .map_err(|_| Error::Unsupported)
 }
 
-pub(super) fn probe_io(error: std::io::Error) -> Error {
+fn probe_io(error: std::io::Error) -> Error {
     match error.kind() {
         std::io::ErrorKind::NotFound => Error::Missing,
         std::io::ErrorKind::PermissionDenied => Error::Permission,
