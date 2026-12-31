@@ -1,6 +1,7 @@
 import { chromium, expect, test } from '@playwright/test';
 import { memoryBudget } from './memory';
 import { longTaskControl, observePreview, timingControl } from './observe';
+import { observePlayback } from './playback';
 import { createProject, importBrowserDouble, openSource, preview } from './setup';
 import { budgets, compare, fixtures, p95, seekOrder, sourceFrames } from './workloads';
 
@@ -45,7 +46,7 @@ for (const fixture of selected) {
       const idleStart = Date.now();
       const idle = await timingControl(page, 2_000);
       const idleEnd = Date.now();
-      const firstSourceRequestWallMs = await openSource(page, fixture, packaged);
+      const firstSource = await openSource(page, fixture, packaged);
       if (!packaged) {
         await preview(page).getByRole('slider').press('ArrowRight');
         await expect(preview(page).getByRole('img')).toHaveAttribute(
@@ -54,8 +55,9 @@ for (const fixture of selected) {
         );
       }
       // Warm the app and file cache. The native preview starts a fresh helper for every request.
-      if (idle.valid) await observePreview(page, { frames: [15, 300, 600], paceMs: null });
-      for (const repeat of [0, 1]) {
+      if (!firstSource.error && idle.valid)
+        await observePreview(page, { frames: [15, 300, 600], paceMs: null });
+      for (const repeat of firstSource.error ? [] : [0, 1]) {
         const order = seekOrder(fixture, repeat);
         const slotCount = packaged ? (fixture.gop === 240 ? 300 : sourceFrames) : 60;
         const paced = Array.from({ length: slotCount }, (_, slot) =>
@@ -131,16 +133,63 @@ for (const fixture of selected) {
           });
         }
       }
+      const playback = [];
+      const playbackWindows: { startedEpochMs: number; endedEpochMs: number }[] = [];
+      if (packaged && fixture.gop !== 240) {
+        await page.getByRole('button', { name: 'Add to Timeline', exact: true }).click();
+        await expect(preview(page).getByRole('button', { name: 'Play', exact: true })).toBeEnabled({
+          timeout: 15_000,
+        });
+        for (const repeat of [1, 2]) {
+          const before = await timingControl(page);
+          const result = before.valid ? await observePlayback(page, sourceFrames) : null;
+          const after = await timingControl(page);
+          const reason =
+            !before.valid || !after.valid || !result?.foreground
+              ? 'Invalid timing control or lost WebView focus'
+              : (result.reason ?? undefined);
+          if (result && !reason) playbackWindows.push(result);
+          playback.push({
+            repeat,
+            before,
+            after,
+            result,
+            drops: compare(result?.dropPercent ?? null, targets.drops, reason),
+            ui: compare(
+              p95(result?.focusPaintMs ?? []),
+              targets.ui,
+              reason ??
+                ((result?.focusPaintMs.length ?? 0) < 10
+                  ? 'Insufficient focus samples'
+                  : undefined),
+            ),
+            longTasks: compare(
+              result?.longTaskMs.filter((ms) => ms > 50).length ?? null,
+              targets.longTasks,
+              reason ?? (!longTaskVerified ? 'Long Task positive control failed' : undefined),
+            ),
+          });
+        }
+      }
+      const validDrops = playback.filter((row) => row.drops.status !== 'UNVERIFIED');
+      const missingPlayback =
+        fixture.gop === 240
+          ? 'Long-GOP is a separate scrub stress case'
+          : !packaged
+            ? 'Browser decoder double'
+            : validDrops.length < 2
+              ? 'Two valid continuous playback runs are required'
+              : undefined;
       const drops = compare(
-        null,
+        validDrops.length ? Math.max(...validDrops.map(({ drops }) => drops.measured!)) : null,
         targets.drops,
-        'The source preview has no continuous playback presentation clock',
+        missingPlayback,
       );
       const memory = await memoryBudget(
         packaged ? process.env['PV_VIDEO_MEMORY_LOG'] : undefined,
         targets.memory,
         { start: idleStart, end: idleEnd },
-        reports,
+        [...reports, ...playbackWindows],
       );
       const sourceMiss = reports.some(
         ({ seek, ui, longTasks }) =>
@@ -151,11 +200,25 @@ for (const fixture of selected) {
         mode: packaged ? 'packaged WebView2' : 'browser decoder double',
         longTaskVerified,
         idle,
-        firstSourceRequestWallMs,
+        firstSource,
         reports,
+        playback,
         drops,
         memory,
-        playbackAcceptance: 'BLOCKED',
+        playbackAcceptance:
+          !firstSource.error &&
+          drops.status === 'PASS' &&
+          memory.status === 'PASS' &&
+          reports
+            .filter(({ name }) => name === 'warm random seek')
+            .every(({ seek, ui, longTasks }) =>
+              [seek, ui, longTasks].every(({ status }) => status === 'PASS'),
+            ) &&
+          playback.every(({ drops, ui, longTasks }) =>
+            [drops, ui, longTasks].every(({ status }) => status === 'PASS'),
+          )
+            ? 'PASS'
+            : 'BLOCKED',
         proxies:
           sourceMiss || memory.status === 'MISS'
             ? 'A source diagnostic exceeded its budget. Evaluate proxies later if profiling attributes the miss to decode/preroll or decoded-frame memory.'
@@ -182,7 +245,19 @@ for (const fixture of selected) {
           }),
         ),
       );
-      console.log({ drops, memory, proxies: report.proxies });
+      if (playback.length) {
+        console.table(
+          playback.map(({ repeat, drops, ui, longTasks }) => ({
+            repeat,
+            drops: drops.status,
+            dropPercent: drops.measured,
+            ui: ui.status,
+            uiMs: ui.measured,
+            longTasks: longTasks.status,
+          })),
+        );
+      }
+      console.log({ firstSource, drops, memory, proxies: report.proxies });
     } finally {
       await connection.close();
     }

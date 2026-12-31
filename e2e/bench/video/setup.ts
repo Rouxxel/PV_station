@@ -85,10 +85,12 @@ export async function openSource(page: Page, fixture: Fixture, packaged: boolean
   await button.waitFor({ timeout: packaged ? 120_000 : 10_000 });
   const clicked = performance.now();
   await button.click();
-  await expect(preview(page).getByRole('img')).toHaveAttribute('data-presentation-tick', '0', {
-    timeout: 10_000,
-  });
+  const firstFrame = preview(page).locator('canvas[data-presentation-tick="0"]');
+  const failure = preview(page).getByRole('alert');
+  await firstFrame.or(failure).first().waitFor({ timeout: 10_000 });
   const wallMs = performance.now() - clicked;
   await expect(preview(page).getByRole('slider')).toHaveAttribute('max', String(sourceFrames - 1));
-  return wallMs;
+  if (await firstFrame.isVisible()) return { wallMs, error: null };
+  if (!packaged) throw new Error('The browser decoder double failed its first source frame.');
+  return { wallMs: null, error: await failure.innerText() };
 }

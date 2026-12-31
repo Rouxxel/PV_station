@@ -14,6 +14,7 @@ export async function memoryBudget(
   runs: { startedEpochMs: number; endedEpochMs: number }[],
 ) {
   if (!path) return compare(null, budget, 'No Windows private working-set capture');
+  if (!runs.length) return compare(null, budget, 'No valid memory workload window');
   const fs = (await import('node:fs/promises' as string)) as {
     readFile(path: string, encoding: 'utf8'): Promise<string>;
   };
