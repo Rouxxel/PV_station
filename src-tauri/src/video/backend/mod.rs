@@ -507,6 +507,8 @@ fn probe_io(error: std::io::Error) -> Error {
 pub(crate) struct PickedMedia {
     path: String,
     report: Option<Report>,
+    #[serde(rename = "playbackKey", skip_serializing_if = "Option::is_none")]
+    playback_key: Option<String>,
 }
 
 /// Only used with a path obtained from the OS picker or our packaged fixture.
@@ -539,6 +541,7 @@ fn probe_selected(exe: &Path, path: &Path, control: &Control) -> Result<PickedMe
     Ok(PickedMedia {
         path: path.to_str().ok_or(Error::Unsupported)?.to_owned(),
         report,
+        playback_key: None,
     })
 }
 
@@ -583,13 +586,13 @@ pub(crate) async fn video_probe(
     let preview = preview.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = pick_media(&app, &["mp4", "wav", "png", "jpg", "jpeg"])?;
-        let picked = probe_selected(&std::env::current_exe()?, &path, &job.control)?;
+        let mut picked = probe_selected(&std::env::current_exe()?, &path, &job.control)?;
         if picked
             .report
             .as_ref()
             .is_some_and(|report| report.video.is_some())
         {
-            preview.authorize(Path::new(&picked.path))?;
+            picked.playback_key = Some(preview.authorize(Path::new(&picked.path))?);
         }
         Ok(picked)
     })

@@ -19,6 +19,10 @@ pub fn run() {
 
     #[cfg(windows)]
     let app = app
+        .register_asynchronous_uri_scheme_protocol(
+            "pv-media",
+            video_backend::preview::playback_protocol,
+        )
         .manage(video_backend::Jobs::default())
         .manage(video_backend::preview::Preview::default())
         .invoke_handler(tauri::generate_handler![
@@ -31,6 +35,8 @@ pub fn run() {
             video_backend::video_cancel,
             video_backend::preview::video_preview_seek,
             video_backend::preview::video_preview_cancel,
+            video_backend::preview::video_playback_open,
+            video_backend::preview::video_playback_close,
         ]);
     #[cfg(not(windows))]
     let app = app.invoke_handler(tauri::generate_handler![
