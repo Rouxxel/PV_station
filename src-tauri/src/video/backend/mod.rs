@@ -4,6 +4,8 @@
 mod fixture;
 mod mf;
 mod native;
+#[path = "../preview/mod.rs"]
+pub(crate) mod preview;
 
 use std::collections::hash_map::RandomState;
 use std::ffi::{OsStr, OsString};
@@ -240,7 +242,12 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        for file in [self.output(), self.report(), self.heartbeat()] {
+        for file in [
+            self.output(),
+            self.report(),
+            self.heartbeat(),
+            self.0.join(preview::OUTPUT),
+        ] {
             let _ = fs::remove_file(file);
         }
         let _ = fs::remove_dir(&self.0);
@@ -460,6 +467,10 @@ pub(crate) fn run_helper_if_requested() {
             let result = task(&args.collect::<Vec<_>>());
             std::process::exit(result.map_or_else(Error::code, |()| 0));
         }
+        Some(preview::TASK) => {
+            let result = preview::task(&args.collect::<Vec<_>>());
+            std::process::exit(result.map_or_else(Error::code, |()| 0));
+        }
         Some(SMOKE) => {
             let result = args.next().ok_or(Error::Unsupported).and_then(|directory| {
                 if args.next().is_some() {
@@ -566,11 +577,21 @@ async fn export_selected_media(
 pub(crate) async fn video_probe(
     app: AppHandle,
     jobs: State<'_, Jobs>,
+    preview: State<'_, preview::Preview>,
 ) -> std::result::Result<PickedMedia, &'static str> {
     let job = jobs.start().map_err(Error::label)?;
+    let preview = preview.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let path = pick_media(&app, &["mp4", "wav", "png", "jpg", "jpeg"])?;
-        probe_selected(&std::env::current_exe()?, &path, &job.control)
+        let picked = probe_selected(&std::env::current_exe()?, &path, &job.control)?;
+        if picked
+            .report
+            .as_ref()
+            .is_some_and(|report| report.video.is_some())
+        {
+            preview.authorize(Path::new(&picked.path))?;
+        }
+        Ok(picked)
     })
     .await
     .map_err(|_| Error::Native.label())?

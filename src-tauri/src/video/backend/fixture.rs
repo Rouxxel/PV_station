@@ -13,6 +13,7 @@ use windows::Win32::Media::MediaFoundation::*;
 
 use super::mf::Runtime;
 use super::native::{media_type, pack, read_media, writer, Decode, Report};
+use super::preview::{Preview, Tick};
 use super::{
     probe_selected, run_media, wait_for_helper, Acceleration, Control, Error, Helper, Result,
     Staging, HELPER,
@@ -49,16 +50,16 @@ fn frame_time(frame: u32) -> i64 {
 }
 
 fn generate(path: &Path) -> Result<()> {
-    generate_av(path, true, false)
+    generate_av(path, true, false, FPS, FRAMES)
 }
 
-fn generate_av(path: &Path, with_audio: bool, variable: bool) -> Result<()> {
+fn generate_av(path: &Path, with_audio: bool, variable: bool, fps: u32, frames: u32) -> Result<()> {
     let runtime = Runtime::new()?;
     let video = media_type(&runtime, &MFMediaType_Video, &MFVideoFormat_NV12)?;
     let audio = media_type(&runtime, &MFMediaType_Audio, &MFAudioFormat_PCM)?;
     unsafe {
         video.SetUINT64(&MF_MT_FRAME_SIZE, pack(WIDTH, HEIGHT))?;
-        video.SetUINT64(&MF_MT_FRAME_RATE, pack(FPS, 1))?;
+        video.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
         video.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
         video.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         audio.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
@@ -75,16 +76,16 @@ fn generate_av(path: &Path, with_audio: bool, variable: bool) -> Result<()> {
         )?;
         let luma_len = (WIDTH * HEIGHT) as usize;
         let mut nv12 = vec![128; luma_len * 3 / 2];
-        let mut pcm = Vec::with_capacity((RATE / FPS * 4) as usize);
+        let mut pcm = Vec::with_capacity((RATE / fps * 4) as usize);
         let timestamp = |frame| {
-            frame_time(frame)
+            i64::from(frame) * TICKS / i64::from(fps)
                 + if variable && frame % 2 == 1 {
                     100_000
                 } else {
                     0
                 }
         };
-        for frame in 0..FRAMES {
+        for frame in 0..frames {
             let pts = timestamp(frame);
             let duration = timestamp(frame + 1) - pts;
             for (x, value) in nv12[..luma_len].iter_mut().enumerate() {
@@ -97,7 +98,7 @@ fn generate_av(path: &Path, with_audio: bool, variable: bool) -> Result<()> {
             writer.WriteSample(video_index, &sample(&runtime, &nv12, pts, duration)?)?;
             if let Some(audio_index) = audio_index {
                 pcm.clear();
-                for i in frame * (RATE / FPS)..(frame + 1) * (RATE / FPS) {
+                for i in frame * (RATE / fps)..(frame + 1) * (RATE / fps) {
                     let amplitude = ((i as f64 * 440.0 * std::f64::consts::TAU / f64::from(RATE))
                         .sin()
                         * 10_000.0) as i16;
@@ -182,7 +183,7 @@ fn write_wav(path: &Path) -> Result<()> {
 
 fn verify_imports(exe: &Path, root: &Path) -> Result<()> {
     let source = root.join("video-only.mp4");
-    generate_av(&source, false, true)?;
+    generate_av(&source, false, true, FPS, FRAMES)?;
     let mut data = fs::read(&source)?;
     rotate_generated_video(&mut data)?;
     let directory = root.join("édition-転送".repeat(10)).join("long".repeat(40));
@@ -200,6 +201,8 @@ fn verify_imports(exe: &Path, root: &Path) -> Result<()> {
         return Err(Error::Native);
     }
 
+    note(root, "Seeking native rotated VFR and 60 fps source frames")?;
+    verify_preview(exe, root, Path::new(&picked.path), &video)?;
     let wav = root.join("sound.wav");
     write_wav(&wav)?;
     let picked = probe_selected(exe, &wav, &Control::new())?;
@@ -228,6 +231,69 @@ fn verify_imports(exe: &Path, root: &Path) -> Result<()> {
         probe_selected(exe, &unsupported, &Control::new()),
         Err(Error::Unsupported)
     ) {
+        return Err(Error::Native);
+    }
+    Ok(())
+}
+
+fn verify_preview(
+    exe: &Path,
+    root: &Path,
+    rotated: &Path,
+    video: &super::native::Video,
+) -> Result<()> {
+    let preview = Preview::default();
+    let tick = |numerator, denominator| Tick {
+        numerator,
+        denominator,
+    };
+    let seek = |path: &Path, target| {
+        preview
+            .prepare(String::new(), path.to_owned())?
+            .run(exe, target)
+    };
+    let first = tick(video.timing.first_100ns, 1);
+    if seek(rotated, first) != Err(Error::Permission) {
+        return Err(Error::Native);
+    }
+    preview.authorize(rotated)?;
+    let mut vfr_pts = Vec::new();
+    read_media(rotated, None, Decode::Software, |video, timestamp| {
+        if video {
+            vfr_pts.push(timestamp);
+        }
+    })?;
+    let next = *vfr_pts.get(1).ok_or(Error::Native)?;
+    let start = |frame: &[u8]| {
+        frame
+            .get(..8)
+            .and_then(|value| value.try_into().ok())
+            .map(i64::from_le_bytes)
+    };
+
+    let frame = seek(rotated, first)?;
+    // The display matrix moves the left (bright) stripe to the top after a
+    // clockwise quarter turn. Native NV12 retains the stored raster and its metadata.
+    if start(&frame) != Some(video.timing.first_100ns)
+        || frame.get(16..20) != Some(&[160, 0, 96, 0])
+        || frame.get(24..26) != Some(&90u16.to_le_bytes())
+        || frame.get(32 + 20).is_none_or(|&luma| luma < 160)
+        || frame.get(32 + 120).is_none_or(|&luma| luma > 80)
+        || start(&seek(rotated, tick(next, 1))?) != Some(next)
+        || !seek(rotated, tick(video.timing.end_100ns, 1))?.is_empty()
+    {
+        return Err(Error::Native);
+    }
+
+    let sixty = root.join("60fps.mp4");
+    generate_av(&sixty, false, false, 60, 180)?;
+    let picked = probe_selected(exe, &sixty, &Control::new())?;
+    let sixty = Path::new(&picked.path);
+    preview.authorize(sixty)?;
+    // The 51st step from zero at 30 fps uses source frame 102 at 60 fps.
+    // This target also exercises MF seeking with preroll away from the start.
+    let target = tick(17_000_000, 1);
+    if start(&seek(sixty, target)?) != Some(17_000_000) {
         return Err(Error::Native);
     }
     Ok(())

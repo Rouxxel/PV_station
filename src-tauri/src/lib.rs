@@ -20,6 +20,7 @@ pub fn run() {
     #[cfg(windows)]
     let app = app
         .manage(video_backend::Jobs::default())
+        .manage(video_backend::preview::Preview::default())
         .invoke_handler(tauri::generate_handler![
             commands::files::read_file,
             commands::files::write_file_atomic,
@@ -28,6 +29,8 @@ pub fn run() {
             video_backend::video_probe,
             video_backend::video_export,
             video_backend::video_cancel,
+            video_backend::preview::video_preview_seek,
+            video_backend::preview::video_preview_cancel,
         ]);
     #[cfg(not(windows))]
     let app = app.invoke_handler(tauri::generate_handler![

@@ -1,3 +1,5 @@
+import type { Rational } from '../core/video/time';
+import { videoColorFromMediaFoundation, type VideoColor } from '../core/video/color';
 import { copyForWorker } from '../core/workerTask';
 // The only module that talks to Tauri: file bytes through the native commands in
 // src-tauri/src/commands/files.rs, file dialogs through the dialog plugin, and the app data
@@ -302,6 +304,150 @@ export async function pickLocalMedia(): Promise<PickedMedia | null> {
     }
     throw native;
   }
+}
+
+export interface SourcePreviewFrame {
+  readonly startTick: number;
+  readonly endTick: number;
+  readonly width: number;
+  readonly height: number;
+  readonly sourceWidth: number;
+  readonly sourceHeight: number;
+  /** Clockwise transform to display the stored frame. */
+  readonly rotation: number;
+  readonly color: VideoColor;
+  readonly nv12: Uint8Array;
+}
+
+const HEADER_BYTES = 32;
+const MAX_PREVIEW_EDGE = 768;
+
+function unpackPreview(data: ArrayBuffer): SourcePreviewFrame | null {
+  if (data.byteLength === 0) return null;
+  const invalid = new Error('The media backend returned an invalid preview frame.');
+  if (data.byteLength < HEADER_BYTES) throw invalid;
+  const header = new DataView(data);
+  const startTick = Number(header.getBigInt64(0, true));
+  const endTick = Number(header.getBigInt64(8, true));
+  const width = header.getUint16(16, true);
+  const height = header.getUint16(18, true);
+  const sourceWidth = header.getUint16(20, true);
+  const sourceHeight = header.getUint16(22, true);
+  const rotation = header.getUint16(24, true);
+  if (
+    !Number.isSafeInteger(startTick) ||
+    !Number.isSafeInteger(endTick) ||
+    endTick <= startTick ||
+    ![width, height].every((edge) => edge > 0 && edge <= MAX_PREVIEW_EDGE && edge % 2 === 0) ||
+    width > sourceWidth ||
+    height > sourceHeight ||
+    data.byteLength !== HEADER_BYTES + width * height * 1.5 ||
+    ![0, 90, 180, 270].includes(rotation)
+  ) {
+    throw invalid;
+  }
+  const color = videoColorFromMediaFoundation(
+    header.getUint8(26),
+    header.getUint8(27),
+    header.getUint8(28),
+  );
+  return {
+    startTick,
+    endTick,
+    width,
+    height,
+    sourceWidth,
+    sourceHeight,
+    rotation,
+    color,
+    nv12: new Uint8Array(data, HEADER_BYTES),
+  };
+}
+
+type VideoPreviewResponder = (
+  path: string,
+  tick: Rational,
+  signal: AbortSignal,
+) => Promise<ArrayBuffer>;
+let videoPreviewResponder: VideoPreviewResponder | null = null;
+
+/** Browser test hook for the Windows-only source frame decoder. */
+export function setVideoPreviewResponder(responder: VideoPreviewResponder | null): void {
+  videoPreviewResponder = responder;
+}
+
+async function decodePreview(path: string, tick: Rational, signal: AbortSignal) {
+  if (!isNative()) {
+    if (!videoPreviewResponder) throw new Error('Video preview requires the Windows app.');
+    return unpackPreview(await videoPreviewResponder(path, tick, signal));
+  }
+  const requestId = crypto.randomUUID();
+  const cancel = () => void invoke('video_preview_cancel', { requestId }).catch(() => undefined);
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return unpackPreview(
+      await invoke<ArrayBuffer>('video_preview_seek', { path, tick, requestId }),
+    );
+  } catch (error) {
+    if (error instanceof Error) throw error;
+    if (error === 'permission-denied') {
+      throw new Error('Relink this video in the Media Bin to allow preview.', { cause: error });
+    }
+    if (error === 'not-found')
+      throw new Error('This video is missing. Relink it in the Media Bin.', { cause: error });
+    if (error === 'media-backend-timeout')
+      throw new Error('The video seek timed out.', { cause: error });
+    if (typeof error === 'string' && Object.hasOwn(MEDIA_ERRORS, error)) {
+      throw new Error(MEDIA_ERRORS[error], { cause: error });
+    }
+    throw toNativeError(error);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
+interface PendingSeek {
+  run: () => Promise<void>;
+  reject: (error: NativeError) => void;
+}
+
+let seeking = false;
+let pendingSeek: PendingSeek | undefined;
+
+function startPendingSeek() {
+  if (seeking || !pendingSeek) return;
+  const { run } = pendingSeek;
+  pendingSeek = undefined;
+  seeking = true;
+  void run().finally(() => {
+    seeking = false;
+    startPendingSeek();
+  });
+}
+
+/** One frame in flight and one replaceable seek across source and project switches. */
+export function seekVideoFrame(
+  path: string,
+  tick: Rational,
+  signal: AbortSignal,
+): Promise<SourcePreviewFrame | null> {
+  return new Promise((resolve, reject) => {
+    pendingSeek?.reject(new NativeError('cancelled'));
+    pendingSeek = {
+      reject,
+      run: async () => {
+        try {
+          signal.throwIfAborted();
+          const frame = await decodePreview(path, tick, signal);
+          signal.throwIfAborted();
+          resolve(frame);
+        } catch (error) {
+          reject(error);
+        }
+      },
+    };
+    startPendingSeek();
+  });
 }
 
 /** The per-user app data directory (`VIRTUAL_APP_DATA_DIR` outside Tauri). */
