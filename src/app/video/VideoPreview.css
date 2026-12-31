@@ -1,0 +1,64 @@
+.video-preview {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: var(--sp-2);
+  height: 100%;
+}
+
+.video-preview__surface {
+  display: grid;
+  place-items: center;
+  min-height: 0;
+  min-width: 0;
+  container-type: size;
+}
+
+.video-preview__stage {
+  display: grid;
+  place-items: center;
+  position: relative;
+  width: min(100cqw, calc(100cqh * var(--preview-aspect)));
+  aspect-ratio: var(--preview-aspect);
+  overflow: hidden;
+  background: black;
+  color: var(--text-1);
+}
+
+.video-preview__stage canvas {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+}
+
+.video-preview__stage p {
+  margin: 0;
+  padding: var(--sp-2);
+  color: #eee;
+  text-align: center;
+}
+
+.video-preview__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.video-preview__controls input {
+  flex: 1 1 64px;
+  min-width: 0;
+  accent-color: var(--text-2);
+}
+
+.video-preview__position {
+  white-space: nowrap;
+}
+
+.media-bin__source .video-preview__source-button {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 28px;
+  padding: var(--sp-1) var(--sp-2);
+  text-align: left;
+}

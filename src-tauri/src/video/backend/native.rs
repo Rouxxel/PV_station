@@ -140,7 +140,7 @@ pub(crate) struct Report {
     pub(super) audio: Option<Audio>,
 }
 
-fn reader_error(error: windows::core::Error) -> Error {
+pub(super) fn reader_error(error: windows::core::Error) -> Error {
     match error.code() {
         MF_E_INVALID_FILE_FORMAT | MF_E_INVALID_FORMAT | MF_E_INVALID_STREAM_DATA => Error::Corrupt,
         MF_E_UNSUPPORTED_BYTESTREAM_TYPE | MF_E_INVALIDMEDIATYPE => Error::Unsupported,
@@ -148,9 +148,9 @@ fn reader_error(error: windows::core::Error) -> Error {
     }
 }
 
-struct Stream {
-    index: u32,
-    raw: IMFMediaType,
+pub(super) struct Stream {
+    pub(super) index: u32,
+    pub(super) raw: IMFMediaType,
     output: Option<u32>,
     ended: bool,
     check_sample_interlace: bool,
@@ -160,6 +160,18 @@ struct Stream {
 }
 
 impl Stream {
+    pub(super) fn open_video(runtime: &Runtime, reader: &IMFSourceReader) -> Result<Self> {
+        Self::open(
+            runtime,
+            reader,
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+            &MFMediaType_Video,
+            &MFVideoFormat_H264,
+            &MFVideoFormat_NV12,
+        )?
+        .ok_or(Error::Unsupported)
+    }
+
     fn open(
         runtime: &Runtime,
         reader: &IMFSourceReader,
@@ -215,7 +227,7 @@ impl Stream {
         }
     }
 
-    fn video(&self) -> Result<Video> {
+    pub(super) fn video(&self) -> Result<Video> {
         // Packed attributes store dimensions and rational rates as two u32s.
         unsafe {
             let (width, height) = unpack(self.raw.GetUINT64(&MF_MT_FRAME_SIZE)?);
@@ -250,6 +262,16 @@ impl Stream {
                 timing: self.timing,
             })
         }
+    }
+
+    pub(super) fn check_video_sample(&self, sample: &IMFSample) -> Result<()> {
+        // The H.264 decoder may advertise a mixed type and mark each decoded frame.
+        if self.check_sample_interlace
+            && unsafe { sample.GetUINT32(&MFSampleExtension_Interlaced).ok() } != Some(0)
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
     }
 
     fn read(
@@ -292,13 +314,7 @@ impl Stream {
             let Some(sample) = sample else {
                 return Ok(None);
             };
-            // The H.264 decoder uses the mixed type even for progressive
-            // streams and marks the actual scan type on each decoded frame.
-            if self.check_sample_interlace
-                && sample.GetUINT32(&MFSampleExtension_Interlaced).ok() != Some(0)
-            {
-                return Err(Error::Unsupported);
-            }
+            self.check_video_sample(&sample)?;
             if require_gpu_surface && self.timing.count == 0 {
                 sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>()?;
             }
@@ -413,24 +429,17 @@ pub(super) enum Decode {
     MissingHardware,
 }
 
-pub(super) fn read_media(
+pub(super) fn open_reader(
+    runtime: &Runtime,
     input: &Path,
-    output: Option<(&Path, u32)>,
-    decode: Decode,
-    mut on_sample: impl FnMut(bool, i64),
-) -> Result<Report> {
-    let runtime = Runtime::new()?;
+    hardware: bool,
+) -> Result<IMFSourceReader> {
     let options = runtime.attributes(3)?;
-    let is_wav = super::extension_is(input, "wav");
-    let hardware = !matches!(decode, Decode::Software) && !is_wav;
     let path = wide(input);
     // The reader receives a file-backed byte stream, with no URL resolver.
-    let reader = unsafe {
+    unsafe {
         if hardware {
-            if matches!(decode, Decode::MissingHardware) {
-                return Err(Error::Native);
-            }
-            let manager = d3d_manager(&runtime)?;
+            let manager = d3d_manager(runtime)?;
             options.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &manager)?;
         } else {
             options.SetUINT32(&MF_SOURCE_READER_DISABLE_DXVA, 1)?;
@@ -442,23 +451,27 @@ pub(super) fn read_media(
         let file = runtime.open_file(&path)?;
         let reader = runtime.reader(&file, &options)?;
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        reader
-    };
+        Ok(reader)
+    }
+}
 
+pub(super) fn read_media(
+    input: &Path,
+    output: Option<(&Path, u32)>,
+    decode: Decode,
+    mut on_sample: impl FnMut(bool, i64),
+) -> Result<Report> {
+    let runtime = Runtime::new()?;
+    let is_wav = extension_is(input, "wav");
+    let hardware = !matches!(decode, Decode::Software) && !is_wav;
+    if hardware && matches!(decode, Decode::MissingHardware) {
+        return Err(Error::Native);
+    }
+    let reader = open_reader(&runtime, input, hardware)?;
     let mut video = if is_wav {
         None
     } else {
-        Some(
-            Stream::open(
-                &runtime,
-                &reader,
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                &MFMediaType_Video,
-                &MFVideoFormat_H264,
-                &MFVideoFormat_NV12,
-            )?
-            .ok_or(Error::Unsupported)?,
-        )
+        Some(Stream::open_video(&runtime, &reader)?)
     };
     let mut audio = Stream::open(
         &runtime,

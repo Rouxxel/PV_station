@@ -11,7 +11,13 @@ function sourceDetails(source: MediaSource): string {
   return source.audio ? 'Video with audio' : 'Video only';
 }
 
-export function MediaBin({ sources }: { sources: readonly MediaSource[] }) {
+interface Props {
+  sources: readonly MediaSource[];
+  selectedVideo: MediaId | undefined;
+  onSelectVideo: (sourceId: MediaId) => void;
+}
+
+export function MediaBin({ sources, selectedVideo, onSelectVideo }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [availability, setAvailability] = useState<ReadonlyMap<string, MediaAvailability>>();
@@ -76,9 +82,21 @@ export function MediaBin({ sources }: { sources: readonly MediaSource[] }) {
             const status = availability?.get(source.path);
             return (
               <li key={source.id} className="media-bin__source">
-                <div className="media-bin__name" title={source.path}>
-                  {name}
-                </div>
+                {source.kind === 'video' ? (
+                  <Button
+                    className="media-bin__name video-preview__source-button"
+                    title={source.path}
+                    aria-label={`Preview ${name}`}
+                    latched={selectedVideo === source.id}
+                    onClick={() => onSelectVideo(source.id)}
+                  >
+                    {name}
+                  </Button>
+                ) : (
+                  <div className="media-bin__name" title={source.path}>
+                    {name}
+                  </div>
+                )}
                 <div className="media-bin__details">
                   <span>{sourceDetails(source)}</span>
                   {status === 'missing' && <span className="media-bin__fault">Missing</span>}

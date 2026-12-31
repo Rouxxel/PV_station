@@ -6,10 +6,12 @@ use std::ffi::c_void;
 use windows::core::{s, w, Interface, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
+use windows::Win32::System::Variant::VT_I8;
 
 use super::{Error, Result};
 
@@ -219,6 +221,19 @@ impl Runtime {
         unsafe { (self.sample)(&mut sample).ok()? };
         sample.ok_or(Error::Native)
     }
+}
+
+/// Source Reader seeks use signed 100 ns positions. Start before the target
+/// when the caller needs the sample whose presentation window contains it.
+pub(super) fn seek(reader: &IMFSourceReader, position_100ns: i64) -> Result<()> {
+    let mut position = PROPVARIANT::default();
+    unsafe {
+        let value = &mut *position.Anonymous.Anonymous;
+        value.vt = VT_I8;
+        value.Anonymous.hVal = position_100ns;
+        reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &position)?;
+    }
+    Ok(())
 }
 
 impl Drop for Runtime {
