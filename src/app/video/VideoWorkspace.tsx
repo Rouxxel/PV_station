@@ -1,9 +1,11 @@
 import { useRef, useState } from 'react';
+import { quickCutSource, quickCutTrack } from '../../core/video/quickCut';
 import type { MediaId } from '../../core/video/timeline';
 import { enableTimeline } from '../../state/actions/documents';
 import { useAppStore } from '../../state/store';
 import { Button } from '../ui/Button';
 import { MediaBin } from './MediaBin';
+import { QuickCutControls, QuickCutPreview } from './QuickCutControls';
 import { VideoPreview } from './VideoPreview';
 
 const panels = [
@@ -15,7 +17,15 @@ const panels = [
 
 export function VideoWorkspace() {
   const doc = useAppStore((state) => state.documents[state.activeDocumentId ?? '']?.doc);
+  return <VideoWorkspaceDocument key={doc?.id} />;
+}
+
+function VideoWorkspaceDocument() {
+  const doc = useAppStore((state) => state.documents[state.activeDocumentId ?? '']?.doc);
   const timeline = doc?.timeline;
+  const track = timeline ? quickCutTrack(timeline) : undefined;
+  const editedSource = timeline ? quickCutSource(timeline) : undefined;
+  const [frame, setFrame] = useState(0);
   const timelineHeading = useRef<HTMLHeadingElement>(null);
   const [selection, setSelection] = useState<{ documentId: string; sourceId: MediaId }>();
   const source =
@@ -52,7 +62,22 @@ export function VideoWorkspace() {
               />
             )}
             {id === 'preview' &&
-              (doc && timeline && source?.kind === 'video' ? (
+              (doc &&
+              timeline &&
+              editedSource &&
+              track &&
+              (!source || source.id === editedSource.id) ? (
+                <QuickCutPreview
+                  key={JSON.stringify([doc.id, editedSource.path, track.clips])}
+                  source={editedSource}
+                  clips={track.clips}
+                  timeBase={timeline.frameTimeBase}
+                  frame={frame}
+                  onFrame={setFrame}
+                  width={doc.width}
+                  height={doc.height}
+                />
+              ) : doc && timeline && source?.kind === 'video' ? (
                 <VideoPreview
                   key={JSON.stringify([doc.id, source.id, source.path])}
                   source={source}
@@ -70,6 +95,13 @@ export function VideoWorkspace() {
                     ? timeline.frameTimeBase.denominator / timeline.frameTimeBase.numerator + ' fps'
                     : 'No timeline'}
                 </span>
+                {timeline && (
+                  <QuickCutControls
+                    timeline={timeline}
+                    frame={frame}
+                    sourceToAdd={source?.kind === 'video' ? source : undefined}
+                  />
+                )}
                 {doc && !timeline && (
                   <Button
                     onClick={() => {
