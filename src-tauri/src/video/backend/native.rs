@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
@@ -12,10 +14,78 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::Media::MediaFoundation::*;
 
-use super::{Error, Result};
+use super::{extension_is, probe_io, Error, Result};
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// Check declared container lengths without reading media payloads. Some readers
+/// accept a truncated file and return all samples that precede the damage.
+pub(super) fn check_container(path: &Path) -> Result<()> {
+    let mut file = File::open(path).map_err(probe_io)?;
+    let length = file.metadata().map_err(probe_io)?.len();
+    if extension_is(path, "wav") {
+        let mut header = [0; 12];
+        file.read_exact(&mut header).map_err(probe_io)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return Err(Error::Unsupported);
+        }
+        let declared = u64::from(u32::from_le_bytes([
+            header[4], header[5], header[6], header[7],
+        ]));
+        return if declared >= 4 && declared + 8 <= length {
+            Ok(())
+        } else {
+            Err(Error::Corrupt)
+        };
+    }
+
+    let mut offset = 0;
+    let (mut movie, mut media) = (false, false);
+    while offset < length {
+        let mut size = [0; 4];
+        let mut kind = [0; 4];
+        file.read_exact(&mut size).map_err(probe_io)?;
+        file.read_exact(&mut kind).map_err(probe_io)?;
+        let (size, header) = match u32::from_be_bytes(size) {
+            0 => (length - offset, 8),
+            1 => {
+                let mut extended = [0; 8];
+                file.read_exact(&mut extended).map_err(probe_io)?;
+                (u64::from_be_bytes(extended), 16)
+            }
+            size => (u64::from(size), 8),
+        };
+        if size < header || size > length - offset {
+            return Err(Error::Corrupt);
+        }
+        movie |= &kind == b"moov" && size > header;
+        media |= &kind == b"mdat" && size > header;
+        offset += size;
+        file.seek(SeekFrom::Start(offset)).map_err(probe_io)?;
+    }
+    if movie && media {
+        Ok(())
+    } else {
+        Err(Error::Corrupt)
+    }
+}
+
+pub(super) fn check_still_signature(path: &Path) -> Result<()> {
+    let mut file = File::open(path).map_err(probe_io)?;
+    let mut prefix = [0; 8];
+    file.read_exact(&mut prefix).map_err(probe_io)?;
+    let valid = if extension_is(path, "png") {
+        prefix == *b"\x89PNG\r\n\x1a\n"
+    } else {
+        prefix.starts_with(&[0xff, 0xd8, 0xff])
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Corrupt)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -25,6 +95,7 @@ pub(super) struct Timing {
     pub(super) first_100ns: i64,
     last_100ns: i64,
     pub(super) end_100ns: i64,
+    pub(super) variable_cadence: bool,
 }
 
 impl Timing {
@@ -69,12 +140,22 @@ pub(crate) struct Report {
     pub(super) audio: Option<Audio>,
 }
 
+fn reader_error(error: windows::core::Error) -> Error {
+    match error.code() {
+        MF_E_INVALID_FILE_FORMAT | MF_E_INVALID_FORMAT | MF_E_INVALID_STREAM_DATA => Error::Corrupt,
+        MF_E_UNSUPPORTED_BYTESTREAM_TYPE | MF_E_INVALIDMEDIATYPE => Error::Unsupported,
+        _ => error.into(),
+    }
+}
+
 struct Stream {
     index: u32,
     raw: IMFMediaType,
     output: Option<u32>,
     ended: bool,
     check_sample_interlace: bool,
+    rotation: u32,
+    initial_interval: Option<u64>,
     timing: Timing,
 }
 
@@ -102,8 +183,12 @@ impl Stream {
             {
                 return Err(Error::Unsupported);
             }
+            // A decoding transform can drop presentation metadata from its output type.
+            let rotation = native.GetUINT32(&MF_MT_VIDEO_ROTATION).ok();
             let decoded = media_type(runtime, major, decoded_subtype)?;
-            reader.SetCurrentMediaType(index, None, &decoded)?;
+            reader
+                .SetCurrentMediaType(index, None, &decoded)
+                .map_err(reader_error)?;
             reader.SetStreamSelection(index, true)?;
             let raw = reader.GetCurrentMediaType(index)?;
             let mut check_sample_interlace = false;
@@ -115,12 +200,16 @@ impl Stream {
                     return Err(Error::Unsupported);
                 }
             }
+            let rotation =
+                rotation.unwrap_or_else(|| raw.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0));
             Ok(Some(Self {
                 index,
                 raw,
                 output: None,
                 ended: false,
                 check_sample_interlace,
+                rotation,
+                initial_interval: None,
                 timing: Timing::default(),
             }))
         }
@@ -138,6 +227,7 @@ impl Stream {
                 || width.min(height) > 2160
                 || frame_rate_numerator == 0
                 || frame_rate_denominator == 0
+                || !matches!(self.rotation, 0 | 90 | 180 | 270)
             {
                 return Err(Error::Unsupported);
             }
@@ -146,7 +236,7 @@ impl Stream {
                 height,
                 frame_rate_numerator,
                 frame_rate_denominator,
-                rotation: self.raw.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0),
+                rotation: self.rotation,
                 timing: self.timing,
             })
         }
@@ -173,16 +263,18 @@ impl Stream {
         let mut sample = None;
         // ReadSample synchronously owns its outputs. They outlive WriteSample.
         unsafe {
-            reader.ReadSample(
-                self.index,
-                0,
-                None,
-                Some(&mut flags),
-                Some(&mut pts),
-                Some(&mut sample),
-            )?;
+            reader
+                .ReadSample(
+                    self.index,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut pts),
+                    Some(&mut sample),
+                )
+                .map_err(reader_error)?;
             if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                return Err(Error::Native);
+                return Err(Error::Corrupt);
             }
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
                 && self.timing.count != 0
@@ -211,6 +303,12 @@ impl Stream {
                 sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>()?;
             }
             let duration = sample.GetSampleDuration().unwrap_or(0);
+            if self.timing.count > 0 {
+                let interval = pts.abs_diff(self.timing.last_100ns);
+                let initial = *self.initial_interval.get_or_insert(interval);
+                // A constant cadence can round adjacent intervals by one 100 ns tick.
+                self.timing.variable_cadence |= interval.abs_diff(initial) > 1;
+            }
             self.timing.record(pts, duration)?;
             if let (Some(sink), Some(index)) = (writer, self.output) {
                 sink.WriteSample(index, &sample)?;

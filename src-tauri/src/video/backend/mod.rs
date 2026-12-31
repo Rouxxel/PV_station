@@ -41,6 +41,9 @@ enum Error {
     Cancelled,
     Busy,
     Unsupported,
+    Corrupt,
+    Missing,
+    Permission,
     Io,
     Native,
     Stalled,
@@ -52,6 +55,9 @@ impl Error {
             Self::Cancelled => "cancelled",
             Self::Busy => "busy",
             Self::Unsupported => "unsupported-media",
+            Self::Corrupt => "corrupt-media",
+            Self::Missing => "not-found",
+            Self::Permission => "permission-denied",
             Self::Io => "io-error",
             Self::Native => "media-backend-unavailable",
             Self::Stalled => "media-backend-timeout",
@@ -62,6 +68,7 @@ impl Error {
         match self {
             Self::Unsupported => 64,
             Self::Io => 65,
+            Self::Corrupt => 67,
             _ => 66,
         }
     }
@@ -361,6 +368,7 @@ fn attempt(
         }
         Some(64) => return Err(Error::Unsupported),
         Some(65) => return Err(Error::Io),
+        Some(67) => return Err(Error::Corrupt),
         _ => return Err(Error::Native),
     };
     control.finish(|| {
@@ -421,6 +429,9 @@ fn task(arguments: &[OsString]) -> Result<()> {
         Some("hardware") => Decode::Hardware,
         _ => return Err(Error::Unsupported),
     };
+    if bitrate == 0 {
+        native::check_container(&source)?;
+    }
     let hold = mode == "hold-for-cancellation";
     let mut paused = false;
     let output_path = directory.join("export.mp4");
@@ -462,45 +473,86 @@ pub(crate) fn run_helper_if_requested() {
     }
 }
 
-async fn with_selected_media(
+fn pick_media(app: &AppHandle, supported: &[&str]) -> Result<PathBuf> {
+    app.dialog()
+        .file()
+        .add_filter("Media", supported)
+        .blocking_pick_file()
+        .ok_or(Error::Cancelled)?
+        .into_path()
+        .map_err(|_| Error::Unsupported)
+}
+
+fn probe_io(error: std::io::Error) -> Error {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => Error::Missing,
+        std::io::ErrorKind::PermissionDenied => Error::Permission,
+        std::io::ErrorKind::UnexpectedEof => Error::Corrupt,
+        _ => Error::Io,
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct PickedMedia {
+    path: String,
+    report: Option<Report>,
+}
+
+/// Only used with a path obtained from the OS picker or our packaged fixture.
+fn probe_selected(exe: &Path, path: &Path, control: &Control) -> Result<PickedMedia> {
+    control.check()?;
+    local_volume(path)?;
+    let path = path.canonicalize().map_err(probe_io)?;
+    local_volume(&path)?;
+    if !path.metadata().map_err(probe_io)?.is_file() {
+        return Err(Error::Unsupported);
+    }
+    let report = if extension_is(&path, "mp4") || extension_is(&path, "wav") {
+        Some(run_media(
+            exe,
+            &path,
+            None,
+            Acceleration::Software,
+            control,
+        )?)
+    } else if extension_is(&path, "png")
+        || extension_is(&path, "jpg")
+        || extension_is(&path, "jpeg")
+    {
+        native::check_still_signature(&path)?;
+        control.finish(|| Ok(()))?;
+        None
+    } else {
+        return Err(Error::Unsupported);
+    };
+    Ok(PickedMedia {
+        path: path.to_str().ok_or(Error::Unsupported)?.to_owned(),
+        report,
+    })
+}
+
+async fn export_selected_media(
     app: AppHandle,
     jobs: Jobs,
-    export_bitrate: Option<u32>,
+    bitrate: u32,
 ) -> std::result::Result<Report, &'static str> {
     let job = jobs.start().map_err(Error::label)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<Report> {
         let control = &job.control;
-        let supported = if export_bitrate.is_some() {
-            &["mp4"][..]
-        } else {
-            &["mp4", "wav"][..]
-        };
-        let source = app
+        let source = pick_media(&app, &["mp4"])?;
+        control.check()?;
+        let destination = app
             .dialog()
             .file()
-            .add_filter("Media", supported)
-            .blocking_pick_file()
+            .add_filter("MP4 video", &["mp4"])
+            .blocking_save_file()
             .ok_or(Error::Cancelled)?
             .into_path()
             .map_err(|_| Error::Unsupported)?;
-        control.check()?;
-        let destination = export_bitrate
-            .map(|bitrate| -> Result<_> {
-                let file = app
-                    .dialog()
-                    .file()
-                    .add_filter("MP4 video", &["mp4"])
-                    .blocking_save_file()
-                    .ok_or(Error::Cancelled)?;
-                Ok((file.into_path().map_err(|_| Error::Unsupported)?, bitrate))
-            })
-            .transpose()?;
         run_media(
             &std::env::current_exe()?,
             &source,
-            destination
-                .as_ref()
-                .map(|(path, bitrate)| (path.as_path(), *bitrate)),
+            Some((&destination, bitrate)),
             Acceleration::PreferHardware,
             control,
         )
@@ -514,8 +566,15 @@ async fn with_selected_media(
 pub(crate) async fn video_probe(
     app: AppHandle,
     jobs: State<'_, Jobs>,
-) -> std::result::Result<Report, &'static str> {
-    with_selected_media(app, jobs.inner().clone(), None).await
+) -> std::result::Result<PickedMedia, &'static str> {
+    let job = jobs.start().map_err(Error::label)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = pick_media(&app, &["mp4", "wav", "png", "jpg", "jpeg"])?;
+        probe_selected(&std::env::current_exe()?, &path, &job.control)
+    })
+    .await
+    .map_err(|_| Error::Native.label())?
+    .map_err(Error::label)
 }
 
 #[tauri::command]
@@ -527,7 +586,7 @@ pub(crate) async fn video_export(
     if !(1_000_000..=48_000_000).contains(&video_bitrate) {
         return Err(Error::Unsupported.label());
     }
-    with_selected_media(app, jobs.inner().clone(), Some(video_bitrate)).await
+    export_selected_media(app, jobs.inner().clone(), video_bitrate).await
 }
 
 #[tauri::command]

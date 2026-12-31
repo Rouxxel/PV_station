@@ -1,0 +1,41 @@
+.video-workspace__panel[data-panel='media'] .video-workspace__body {
+  overflow: auto;
+}
+
+.media-bin__actions,
+.media-bin__details {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.media-bin__sources {
+  margin: var(--sp-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.media-bin__source {
+  padding: var(--sp-2) 0;
+  border-top: var(--line) solid var(--hairline);
+}
+
+.media-bin__name {
+  overflow: hidden;
+  color: var(--text-1);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.media-bin__details {
+  margin-top: var(--sp-1);
+}
+
+.media-bin__details .btn {
+  margin-inline-start: auto;
+}
+
+.media-bin__fault {
+  color: var(--fault-signal);
+}

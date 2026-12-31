@@ -14,7 +14,8 @@ use windows::Win32::Media::MediaFoundation::*;
 use super::mf::Runtime;
 use super::native::{media_type, pack, read_media, writer, Decode, Report};
 use super::{
-    run_media, wait_for_helper, Acceleration, Control, Error, Helper, Result, Staging, HELPER,
+    probe_selected, run_media, wait_for_helper, Acceleration, Control, Error, Helper, Result,
+    Staging, HELPER,
 };
 
 const WIDTH: u32 = 160;
@@ -48,6 +49,10 @@ fn frame_time(frame: u32) -> i64 {
 }
 
 fn generate(path: &Path) -> Result<()> {
+    generate_av(path, true, false)
+}
+
+fn generate_av(path: &Path, with_audio: bool, variable: bool) -> Result<()> {
     let runtime = Runtime::new()?;
     let video = media_type(&runtime, &MFMediaType_Video, &MFVideoFormat_NV12)?;
     let audio = media_type(&runtime, &MFMediaType_Audio, &MFAudioFormat_PCM)?;
@@ -61,15 +66,27 @@ fn generate(path: &Path) -> Result<()> {
         audio.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
         audio.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
         audio.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE * 4)?;
-        let (writer, video_index, audio_index) =
-            writer(&runtime, path, &video, Some(&audio), BITRATE)?;
-        let audio_index = audio_index.ok_or(Error::Native)?;
+        let (writer, video_index, audio_index) = writer(
+            &runtime,
+            path,
+            &video,
+            with_audio.then_some(&audio),
+            BITRATE,
+        )?;
         let luma_len = (WIDTH * HEIGHT) as usize;
         let mut nv12 = vec![128; luma_len * 3 / 2];
         let mut pcm = Vec::with_capacity((RATE / FPS * 4) as usize);
+        let timestamp = |frame| {
+            frame_time(frame)
+                + if variable && frame % 2 == 1 {
+                    100_000
+                } else {
+                    0
+                }
+        };
         for frame in 0..FRAMES {
-            let pts = frame_time(frame);
-            let duration = frame_time(frame + 1) - pts;
+            let pts = timestamp(frame);
+            let duration = timestamp(frame + 1) - pts;
             for (x, value) in nv12[..luma_len].iter_mut().enumerate() {
                 *value = if (x % WIDTH as usize + frame as usize * 3) % (WIDTH as usize) < 60 {
                     200
@@ -77,15 +94,18 @@ fn generate(path: &Path) -> Result<()> {
                     36
                 };
             }
-            pcm.clear();
-            for i in frame * (RATE / FPS)..(frame + 1) * (RATE / FPS) {
-                let amplitude = ((i as f64 * 440.0 * std::f64::consts::TAU / f64::from(RATE)).sin()
-                    * 10_000.0) as i16;
-                pcm.extend_from_slice(&amplitude.to_le_bytes());
-                pcm.extend_from_slice(&amplitude.to_le_bytes());
-            }
             writer.WriteSample(video_index, &sample(&runtime, &nv12, pts, duration)?)?;
-            writer.WriteSample(audio_index, &sample(&runtime, &pcm, pts, duration)?)?;
+            if let Some(audio_index) = audio_index {
+                pcm.clear();
+                for i in frame * (RATE / FPS)..(frame + 1) * (RATE / FPS) {
+                    let amplitude = ((i as f64 * 440.0 * std::f64::consts::TAU / f64::from(RATE))
+                        .sin()
+                        * 10_000.0) as i16;
+                    pcm.extend_from_slice(&amplitude.to_le_bytes());
+                    pcm.extend_from_slice(&amplitude.to_le_bytes());
+                }
+                writer.WriteSample(audio_index, &sample(&runtime, &pcm, pts, duration)?)?;
+            }
         }
         writer.Finalize()?;
     }
@@ -118,6 +138,99 @@ fn verify(path: &Path) -> Result<(Report, Vec<i64>)> {
         return Err(Error::Native);
     }
     Ok((report, pts))
+}
+
+fn rotate_generated_video(bytes: &mut [u8]) -> Result<()> {
+    // This generated file has just one track. Change its tkhd display matrix
+    // after encoding, independently of what the Windows writer copies.
+    let header = bytes
+        .windows(4)
+        .rposition(|kind| kind == b"tkhd")
+        .ok_or(Error::Corrupt)?
+        + 4;
+    let offset = match bytes.get(header) {
+        Some(0) => header + 40,
+        Some(1) => header + 52,
+        _ => return Err(Error::Corrupt),
+    };
+    let matrix = [0i32, 65_536, 0, -65_536, 0, 0, 0, 0, 1 << 30];
+    let target = bytes.get_mut(offset..offset + 36).ok_or(Error::Corrupt)?;
+    for (field, value) in target.as_chunks_mut::<4>().0.iter_mut().zip(matrix) {
+        *field = value.to_be_bytes();
+    }
+    Ok(())
+}
+
+fn write_wav(path: &Path) -> Result<()> {
+    const DATA_BYTES: u32 = RATE / 10 * 4;
+    let mut file = fs::File::create(path)?;
+    file.write_all(b"RIFF")?;
+    file.write_all(&(36 + DATA_BYTES).to_le_bytes())?;
+    file.write_all(b"WAVEfmt ")?;
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?; // PCM
+    file.write_all(&2u16.to_le_bytes())?;
+    file.write_all(&RATE.to_le_bytes())?;
+    file.write_all(&(RATE * 4).to_le_bytes())?;
+    file.write_all(&4u16.to_le_bytes())?;
+    file.write_all(&16u16.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&DATA_BYTES.to_le_bytes())?;
+    file.write_all(&[0; DATA_BYTES as usize])?;
+    Ok(())
+}
+
+fn verify_imports(exe: &Path, root: &Path) -> Result<()> {
+    let source = root.join("video-only.mp4");
+    generate_av(&source, false, true)?;
+    let mut data = fs::read(&source)?;
+    rotate_generated_video(&mut data)?;
+    let directory = root.join("édition-転送".repeat(10)).join("long".repeat(40));
+    fs::create_dir_all(&directory)?;
+    let rotated = directory.join("画像.mp4");
+    fs::write(&rotated, data)?;
+    let picked = probe_selected(exe, &rotated, &Control::new())?;
+    let report = picked.report.ok_or(Error::Native)?;
+    let video = report.video.ok_or(Error::Native)?;
+    if report.audio.is_some()
+        || !matches!(video.rotation, 90 | 270)
+        || !video.timing.variable_cadence
+        || Path::new(&picked.path) != rotated.canonicalize()?
+    {
+        return Err(Error::Native);
+    }
+
+    let wav = root.join("sound.wav");
+    write_wav(&wav)?;
+    let picked = probe_selected(exe, &wav, &Control::new())?;
+    let report = picked.report.ok_or(Error::Native)?;
+    let audio = report.audio.ok_or(Error::Native)?;
+    if report.video.is_some() || audio.channels != 2 || audio.sample_rate != RATE {
+        return Err(Error::Native);
+    }
+
+    let truncated = root.join("truncated.mp4");
+    let mut data = fs::read(&source)?;
+    data.truncate(data.len() / 2);
+    fs::write(&truncated, data)?;
+    if !matches!(
+        probe_selected(exe, &truncated, &Control::new()),
+        Err(Error::Corrupt)
+    ) || !matches!(
+        probe_selected(exe, &root.join("missing.mp4"), &Control::new()),
+        Err(Error::Missing)
+    ) {
+        return Err(Error::Native);
+    }
+    let unsupported = root.join("unsupported.mov");
+    fs::copy(&source, &unsupported)?;
+    if !matches!(
+        probe_selected(exe, &unsupported, &Control::new()),
+        Err(Error::Unsupported)
+    ) {
+        return Err(Error::Native);
+    }
+    Ok(())
 }
 
 fn note(directory: &Path, step: &str) -> Result<()> {
@@ -186,6 +299,11 @@ pub(super) fn smoke(root: &Path) -> Result<()> {
         "Cancelling active subprocess and checking that its file can be removed",
     )?;
     cancel_worker(&exe, &source, &software, &root)?;
+    note(
+        &root,
+        "Probing generated rotated VFR video-only, PCM WAV and invalid sources",
+    )?;
+    verify_imports(&exe, &root)?;
     note(&root, "Passed packaged media smoke")?;
     Ok(())
 }

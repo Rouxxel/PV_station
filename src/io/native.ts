@@ -240,6 +240,70 @@ export async function saveFileDialog(options: SaveFileDialogOptions): Promise<st
   return firstPath(result);
 }
 
+export interface ProbeTiming {
+  count: number;
+  first100ns: number;
+  last100ns: number;
+  end100ns: number;
+  variableCadence: boolean;
+}
+
+export interface MediaProbeReport {
+  video: {
+    width: number;
+    height: number;
+    rotation: number;
+    frameRateNumerator: number;
+    frameRateDenominator: number;
+    timing: ProbeTiming;
+  } | null;
+  audio: { channels: number; sampleRate: number; timing: ProbeTiming } | null;
+}
+
+interface PickedMedia {
+  path: string;
+  /** Still images are validated by the shared frontend decoder. */
+  report: MediaProbeReport | null;
+}
+
+const MEDIA_FILTER = { name: 'Media', extensions: ['mp4', 'wav', 'png', 'jpg', 'jpeg'] };
+type MediaProbeResponder = (path: string) => Promise<MediaProbeReport>;
+let mediaProbeResponder: MediaProbeResponder | null = null;
+
+/** Browser test hook for the Windows-only AV probe. */
+export function setMediaProbeResponder(responder: MediaProbeResponder | null): void {
+  mediaProbeResponder = responder;
+}
+
+const MEDIA_ERRORS: Readonly<Record<string, string>> = {
+  busy: 'Another media operation is still running.',
+  'unsupported-media': 'This media format is unsupported. Choose H.264 MP4, PCM WAV, PNG, or JPEG.',
+  'corrupt-media': 'The media file is corrupt or incomplete.',
+  'media-backend-unavailable': 'Windows Media Foundation is unavailable.',
+  'media-backend-timeout': 'The media check timed out.',
+};
+
+/** Native import selects its own path via the OS picker before opening media. */
+export async function pickLocalMedia(): Promise<PickedMedia | null> {
+  try {
+    if (isNative()) return await invoke<PickedMedia>('video_probe');
+    const path = await openFileDialog({ filters: [MEDIA_FILTER] });
+    if (path === null) return null;
+    if (/\.(png|jpe?g)$/i.test(path)) return { path, report: null };
+    if (!/\.(mp4|wav)$/i.test(path)) throw 'unsupported-media';
+    const probe = mediaProbeResponder;
+    if (!probe) throw 'media-backend-unavailable';
+    return { path, report: await probe(path) };
+  } catch (error) {
+    const native = toNativeError(error);
+    if (native.code === 'cancelled') return null;
+    if (typeof error === 'string' && Object.hasOwn(MEDIA_ERRORS, error)) {
+      throw new Error(MEDIA_ERRORS[error], { cause: error });
+    }
+    throw native;
+  }
+}
+
 /** The per-user app data directory (`VIRTUAL_APP_DATA_DIR` outside Tauri). */
 export async function appDataDir(): Promise<string> {
   if (!isNative()) return VIRTUAL_APP_DATA_DIR;

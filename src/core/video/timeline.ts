@@ -22,6 +22,22 @@ export interface TimedMediaStream {
   readonly timeBase: TimeBase;
   /** Original stream extent, which may contain presentation gaps. */
   readonly extent: SourceInterval;
+  readonly lastPresentationTick?: number;
+  readonly sampleCount?: number;
+}
+
+interface VideoMediaStream extends TimedMediaStream {
+  readonly width?: number;
+  readonly height?: number;
+  /** Clockwise display rotation, in degrees. */
+  readonly rotation?: number;
+  readonly nominalFrameRate?: Rational;
+  readonly variableFrameRate?: boolean;
+}
+
+interface AudioMediaStream extends TimedMediaStream {
+  readonly channels?: number;
+  readonly sampleRate?: number;
 }
 
 interface MediaSourceBase {
@@ -33,11 +49,18 @@ export type MediaSource = MediaSourceBase &
   (
     | {
         readonly kind: 'video';
-        readonly video: TimedMediaStream;
-        readonly audio?: TimedMediaStream;
+        readonly video: VideoMediaStream;
+        readonly audio?: AudioMediaStream;
       }
-    | { readonly kind: 'audio'; readonly audio: TimedMediaStream }
-    | { readonly kind: 'still' }
+    | { readonly kind: 'audio'; readonly audio: AudioMediaStream }
+    | {
+        readonly kind: 'still';
+        readonly image?: {
+          readonly width: number;
+          readonly height: number;
+          readonly mime: 'image/png' | 'image/jpeg';
+        };
+      }
   );
 
 interface ClipBase {
