@@ -266,6 +266,30 @@ interface PickedMedia {
   path: string;
   /** Still images are validated by the shared frontend decoder. */
   report: MediaProbeReport | null;
+  playbackKey?: string;
+}
+
+const playbackKeys = new Map<string, string>();
+
+export interface VideoPlayback {
+  url: string;
+  close: () => void;
+}
+
+/** Open a playback URL without passing a filesystem path across the native boundary. */
+export async function openVideoPlayback(path: string): Promise<VideoPlayback> {
+  if (!isNative()) {
+    const bytes = await readFile(path);
+    const url = URL.createObjectURL(new Blob([bytes.slice().buffer]));
+    return { url, close: () => URL.revokeObjectURL(url) };
+  }
+  const sourceKey = playbackKeys.get(path);
+  if (!sourceKey) throw new Error('Relink this video in the Media Bin before playback.');
+  const session = await call(() => invoke<string>('video_playback_open', { sourceKey }));
+  return {
+    url: `http://pv-media.localhost/${session}.mp4`,
+    close: () => void invoke('video_playback_close', { session }).catch(() => undefined),
+  };
 }
 
 const MEDIA_FILTER = { name: 'Media', extensions: ['mp4', 'wav', 'png', 'jpg', 'jpeg'] };
@@ -288,7 +312,11 @@ const MEDIA_ERRORS: Readonly<Record<string, string>> = {
 /** Native import selects its own path via the OS picker before opening media. */
 export async function pickLocalMedia(): Promise<PickedMedia | null> {
   try {
-    if (isNative()) return await invoke<PickedMedia>('video_probe');
+    if (isNative()) {
+      const picked = await invoke<PickedMedia>('video_probe');
+      if (picked.playbackKey) playbackKeys.set(picked.path, picked.playbackKey);
+      return picked;
+    }
     const path = await openFileDialog({ filters: [MEDIA_FILTER] });
     if (path === null) return null;
     if (/\.(png|jpe?g)$/i.test(path)) return { path, report: null };

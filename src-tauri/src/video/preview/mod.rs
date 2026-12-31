@@ -2,17 +2,22 @@
 
 mod frame;
 
-use std::collections::HashMap;
+use std::collections::{hash_map::RandomState, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::hash::BuildHasher;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use tauri::{ipc::Response, State};
+use tauri::{
+    http::{header, Method, Request, Response as HttpResponse, StatusCode},
+    ipc::Response,
+    Manager, State, UriSchemeContext, UriSchemeResponder, Wry,
+};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ,
@@ -65,18 +70,65 @@ struct Queue {
 
 #[derive(Clone, Default)]
 pub(crate) struct Preview {
-    selected: Arc<Mutex<HashMap<PathBuf, FileId>>>,
+    selected: Arc<Mutex<HashMap<PathBuf, (FileId, String)>>>,
+    streams: Arc<Mutex<HashMap<String, Arc<PlaybackFile>>>>,
     queue: Arc<Mutex<Queue>>,
 }
 
 impl Preview {
-    pub(super) fn authorize(&self, path: &Path) -> Result<()> {
+    pub(super) fn authorize(&self, path: &Path) -> Result<String> {
         let (_file, identity) = open_local_video(path)?;
-        self.selected
+        let mut selected = self.selected.lock().map_err(|_| Error::Native)?;
+        let (registered, key) = selected
+            .entry(path.to_owned())
+            .or_insert_with(|| (identity, playback_key()));
+        if *registered != identity {
+            *registered = identity;
+            *key = playback_key();
+        }
+        Ok(key.clone())
+    }
+
+    fn open_playback(&self, key: &str) -> Result<String> {
+        let (path, registered) = self
+            .selected
             .lock()
             .map_err(|_| Error::Native)?
-            .insert(path.to_owned(), identity);
-        Ok(())
+            .iter()
+            .find(|(_, (_, candidate))| candidate == key)
+            .map(|(path, (identity, _))| (path.clone(), *identity))
+            .ok_or(Error::Permission)?;
+        let (file, identity) = open_local_video(&path)?;
+        if registered != identity {
+            return Err(Error::Permission);
+        }
+        let len = file.metadata().map_err(probe_io)?.len();
+        if len == 0 {
+            return Err(Error::Corrupt);
+        }
+        let mut streams = self.streams.lock().map_err(|_| Error::Native)?;
+        if streams.len() >= 4 {
+            return Err(Error::Busy);
+        }
+        let session = playback_key();
+        streams.insert(
+            session.clone(),
+            Arc::new(PlaybackFile {
+                file: Mutex::new(file),
+                len,
+            }),
+        );
+        Ok(session)
+    }
+
+    fn stream(&self, session: &str) -> Option<Arc<PlaybackFile>> {
+        self.streams.lock().ok()?.get(session).cloned()
+    }
+
+    fn close_playback(&self, session: &str) {
+        if let Ok(mut streams) = self.streams.lock() {
+            streams.remove(session);
+        }
     }
 
     pub(super) fn prepare(&self, request_id: String, path: PathBuf) -> Result<SeekJob> {
@@ -85,7 +137,7 @@ impl Preview {
             .lock()
             .map_err(|_| Error::Native)?
             .get(&path)
-            .copied()
+            .map(|(identity, _)| *identity)
             .ok_or(Error::Permission)?;
         let job = self.start(request_id)?;
         Ok(SeekJob {
@@ -261,9 +313,204 @@ pub(crate) fn video_preview_cancel(preview: State<'_, Preview>, request_id: Stri
     }
 }
 
+// One opaque capability identifies the probed source, and a second identifies the open handle.
+fn playback_key() -> String {
+    let first = RandomState::new().hash_one("pv-media-source");
+    let second = RandomState::new().hash_one("pv-media-session");
+    format!("{first:016x}{second:016x}")
+}
+
+struct PlaybackFile {
+    file: Mutex<File>,
+    len: u64,
+}
+
+const PLAYBACK_CHUNK: u64 = 1024 * 1024;
+
+fn playback_range(value: &str, len: u64) -> Option<(u64, u64)> {
+    let (first, last) = value.strip_prefix("bytes=")?.split_once('-')?;
+    let parse = |text: &str| {
+        (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    let file_end = len.checked_sub(1)?;
+    let (start, end) = if first.is_empty() {
+        let suffix = parse(last)?;
+        (len.saturating_sub(suffix), file_end)
+    } else {
+        let start = parse(first)?;
+        let end = if last.is_empty() {
+            file_end
+        } else {
+            parse(last)?.min(file_end)
+        };
+        (start, end)
+    };
+    let span = end.checked_sub(start)?.min(PLAYBACK_CHUNK - 1);
+    Some((start, start + span))
+}
+
+fn empty_response(status: StatusCode) -> HttpResponse<Vec<u8>> {
+    let mut response = HttpResponse::new(Vec::new());
+    *response.status_mut() = status;
+    response
+}
+
+fn playback_response(preview: &Preview, request: &Request<Vec<u8>>) -> HttpResponse<Vec<u8>> {
+    let method = request.method();
+    if *method != Method::GET && *method != Method::HEAD {
+        return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let Some(key) = request
+        .uri()
+        .path()
+        .strip_prefix('/')
+        .and_then(|path| path.strip_suffix(".mp4"))
+    else {
+        return empty_response(StatusCode::NOT_FOUND);
+    };
+    let Some(stream) = preview.stream(key) else {
+        return empty_response(StatusCode::NOT_FOUND);
+    };
+    let len = stream.len;
+    let response = HttpResponse::builder()
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store");
+    let finish = |response: tauri::http::response::Builder, body| {
+        response
+            .body(body)
+            .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
+    };
+    if *method == Method::HEAD {
+        return finish(response.header(header::CONTENT_LENGTH, len), Vec::new());
+    }
+    let range = request.headers().get(header::RANGE);
+    let bounds = match range {
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(|value| playback_range(value, len)),
+        None if len <= PLAYBACK_CHUNK => Some((0, len - 1)),
+        _ => None,
+    };
+    let Some((start, end)) = bounds else {
+        return finish(
+            response
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{len}")),
+            Vec::new(),
+        );
+    };
+    let size = end - start + 1;
+    let mut body = vec![0; size as usize];
+    let Ok(mut file) = stream.file.lock() else {
+        return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    if file
+        .seek(SeekFrom::Start(start))
+        .and_then(|_| file.read_exact(&mut body))
+        .is_err()
+    {
+        return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let response = response.header(header::CONTENT_LENGTH, size);
+    let response = if range.is_some() {
+        response
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
+    } else {
+        response
+    };
+    finish(response, body)
+}
+
+pub(crate) fn playback_protocol(
+    context: UriSchemeContext<'_, Wry>,
+    request: Request<Vec<u8>>,
+    responder: UriSchemeResponder,
+) {
+    if context.webview_label() != "main" {
+        responder.respond(empty_response(StatusCode::FORBIDDEN));
+        return;
+    }
+    let preview = context.app_handle().state::<Preview>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        responder.respond(playback_response(&preview, &request));
+    });
+}
+
+#[tauri::command]
+pub(crate) async fn video_playback_open(
+    preview: State<'_, Preview>,
+    source_key: String,
+) -> std::result::Result<String, &'static str> {
+    let preview = preview.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || preview.open_playback(&source_key))
+        .await
+        .map_err(|_| Error::Native.label())?
+        .map_err(Error::label)
+}
+
+#[tauri::command]
+pub(crate) fn video_playback_close(preview: State<'_, Preview>, session: String) {
+    preview.close_playback(&session);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_ranges_are_bounded_and_use_inclusive_ends() {
+        assert_eq!(playback_range("bytes=1-3", 5), Some((1, 3)));
+        assert_eq!(
+            playback_range("bytes=1-", PLAYBACK_CHUNK * 2),
+            Some((1, PLAYBACK_CHUNK))
+        );
+        assert_eq!(playback_range("bytes=-2", 5), Some((3, 4)));
+        assert_eq!(playback_range("bytes=2-9", 4), Some((2, 3)));
+        for invalid in [
+            "bytes=4-",
+            "bytes=2-1",
+            "bytes=1-2,3-4",
+            "bytes=-0",
+            "bytes=+1-2",
+        ] {
+            assert_eq!(playback_range(invalid, 4), None);
+        }
+        assert_eq!(playback_range("bytes=0-", 0), None);
+    }
+
+    #[test]
+    fn playback_rejects_unknown_and_closed_sessions() {
+        let preview = Preview::default();
+        assert!(matches!(
+            preview.open_playback("unknown"),
+            Err(Error::Permission)
+        ));
+        let path = std::env::temp_dir().join(format!("pv-playback-{}.mp4", playback_key()));
+        fs::write(&path, [1, 2, 3, 4]).unwrap();
+        let path = path.canonicalize().unwrap();
+        let key = preview.authorize(&path).unwrap();
+        let session = preview.open_playback(&key).unwrap();
+        let request = Request::builder()
+            .uri(format!("/{session}.mp4"))
+            .header(header::RANGE, "bytes=1-2")
+            .body(Vec::new())
+            .unwrap();
+        let partial = playback_response(&preview, &request);
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(partial.headers()[header::CONTENT_RANGE], "bytes 1-2/4");
+        assert_eq!(partial.body(), &[2, 3]);
+        preview.close_playback(&session);
+        assert_eq!(
+            playback_response(&preview, &request).status(),
+            StatusCode::NOT_FOUND
+        );
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn seek_queue_accepts_one_job_and_cancels_by_id() {
