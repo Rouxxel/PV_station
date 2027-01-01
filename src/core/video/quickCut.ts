@@ -1,6 +1,7 @@
 import { convertTicks, type TimeBase } from './time';
 import {
   sourceTickAtTimelineFrame,
+  streamFrameCount,
   type ClipId,
   type FrameInterval,
   type MediaSource,
@@ -27,6 +28,7 @@ export function quickCutTrack(timeline: Timeline): QuickCutTrack | undefined {
     !track.clips.every(
       (clip, index) =>
         clip.kind === 'video' &&
+        clip.embeddedAudio !== 'separate' &&
         clip.sourceId === sourceId &&
         (index === 0 || clip.frames.startFrame >= track.clips[index - 1]!.frames.endFrame),
     )
@@ -45,14 +47,7 @@ export function quickCutSource(timeline: Timeline): QuickCutSource | undefined {
 
 /** Number of project frames whose starts fit within the half-open source extent. */
 export function sourceFrameCount(source: QuickCutSource, timeBase: TimeBase): number {
-  const { extent, timeBase: sourceTime } = source.video;
-  const dividend =
-    (BigInt(extent.endTick) - BigInt(extent.startTick)) *
-    BigInt(sourceTime.numerator) *
-    BigInt(timeBase.denominator);
-  const divisor = BigInt(sourceTime.denominator) * BigInt(timeBase.numerator);
-  const frames = Number((dividend + divisor - 1n) / divisor);
-  return Number.isSafeInteger(frames) && frames > 0 ? frames : 0;
+  return streamFrameCount(source.video, timeBase);
 }
 
 export function sourceFrameRange(
@@ -96,7 +91,7 @@ export function trimQuickCut(
 ): Timeline | undefined {
   const track = quickCutTrack(timeline);
   const source = quickCutSource(timeline);
-  if (!track || !source) return undefined;
+  if (!track || track.locked || !source) return undefined;
   const index = track.clips.findIndex((clip) => clip.id === id);
   const clip = track.clips[index];
   if (!clip) return undefined;
@@ -141,7 +136,7 @@ export function splitQuickCut(
 ): Timeline | undefined {
   const track = quickCutTrack(timeline);
   const source = quickCutSource(timeline);
-  if (!track || !source || !Number.isSafeInteger(frame)) return undefined;
+  if (!track || track.locked || !source || !Number.isSafeInteger(frame)) return undefined;
   const index = track.clips.findIndex((clip) => clip.id === id);
   const clip = track.clips[index];
   if (!clip || frame <= clip.frames.startFrame || frame >= clip.frames.endFrame) return undefined;

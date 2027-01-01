@@ -69,11 +69,24 @@ interface ClipBase {
   readonly frames: FrameInterval;
 }
 
-export interface TimedClip extends ClipBase {
-  readonly kind: 'video' | 'audio';
+interface TimedClipBase extends ClipBase {
   /** Source tick sampled at frames.startFrame, possibly fractional after a trim. */
   readonly sourceStart: Rational;
+  /** Reciprocal ID of the linked clip on the other track, when present. */
+  readonly linkedClipId?: ClipId;
 }
+
+export interface VideoClip extends TimedClipBase {
+  readonly kind: 'video';
+  /** Embedded audio is managed as its own clip. Older quick cuts omit this field. */
+  readonly embeddedAudio?: 'separate';
+}
+
+export interface AudioClip extends TimedClipBase {
+  readonly kind: 'audio';
+}
+
+export type TimedClip = VideoClip | AudioClip;
 
 export interface StillClip extends ClipBase {
   readonly kind: 'still';
@@ -83,17 +96,20 @@ export type TimelineClip = TimedClip | StillClip;
 
 interface TrackBase {
   readonly id: TrackId;
+  readonly locked?: boolean;
 }
 
 export type TimelineTrack = TrackBase &
   (
     | {
         readonly kind: 'video';
-        readonly clips: readonly (StillClip | (TimedClip & { readonly kind: 'video' }))[];
+        readonly visible?: boolean;
+        readonly clips: readonly (StillClip | VideoClip)[];
       }
     | {
         readonly kind: 'audio';
-        readonly clips: readonly (TimedClip & { readonly kind: 'audio' })[];
+        readonly muted?: boolean;
+        readonly clips: readonly AudioClip[];
       }
   );
 
@@ -103,6 +119,18 @@ export interface Timeline {
   readonly sources: readonly MediaSource[];
   /** Index 0 is the bottom track. */
   readonly tracks: readonly TimelineTrack[];
+}
+
+/** Count project frames starting within the half-open source extent. */
+export function streamFrameCount(stream: TimedMediaStream, frameTime: TimeBase): number {
+  const { extent, timeBase } = stream;
+  const numerator =
+    (BigInt(extent.endTick) - BigInt(extent.startTick)) *
+    BigInt(timeBase.numerator) *
+    BigInt(frameTime.denominator);
+  const denominator = BigInt(timeBase.denominator) * BigInt(frameTime.numerator);
+  const frames = Number((numerator + denominator - 1n) / denominator);
+  return Number.isSafeInteger(frames) && frames > 0 ? frames : 0;
 }
 
 /**
