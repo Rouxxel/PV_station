@@ -181,6 +181,20 @@ The local executable extracted without installation for merged playback commit `
 
 Helper wall times include executable startup, exact frame decode and staging. Both 4K results exceed the 250 ms end-to-end seek target before UI measurement, and the Long-GOP seek pattern is slower again. Profile the helper startup and decode/preroll separately before committing to proxies. The persistent 1080p result needs native preview diagnosis with this validated H.264 fixture. Packaged UI latency, process-tree peak and continuous playback drops remain unverified because the packaged run reached the native picker and could not select the fixture on the available desktop. Playback acceptance remains blocked.
 
+The 1080p preview failure on that revision was traced to a 1920×1088 NV12 surface containing a visible 1920×1080 frame. The Windows preview fix crops those padded rows and preserves the correct chroma offset. The exact 1080p clip passed native import and all 31 original preview requests on the fix build. A reference desktop tester also confirmed that the three exact fixtures imported through the Windows picker, could be added to the timeline, and played. The interactive check establishes functionality. The instrumented reference run is still required for drops, seek latency, responsiveness and memory. [Windows preview fix](https://github.com/Rouxxel/PV_station/pull/234)
+
+On 2027-01-01 the exact x64 package from merge `1d4f7331da2dbc2ca6e984957cc4fee5ee3caed5` was extracted and run without installation. The executable SHA-256 was `44f86bc7db7821f66544361709d6af18c16ce92a05965fc9104187700586831a`. Its packaged smoke passed, including 1080p video-only import and seek, with no matching Defender event. [Exact Windows CI run](https://github.com/Rouxxel/PV_station/actions/runs/53138230930).
+
+| Fixture | Opening frame | Valid seeded seeks | Helper wall p95 | App seek budget |
+| --- | ---: | ---: | ---: | ---: |
+| 1080p30 | 497 ms | 30/30 | 719 ms | ≤ 150 ms |
+| 4K30 | 501 ms | 30/30 | 1,294 ms | ≤ 250 ms |
+| 4K30 Long-GOP | 1,038 ms | 30/30 | 2,607 ms | ≤ 250 ms |
+
+All three opening frames also matched their requested timestamp and raster. These native helper timings include source open, decoder setup, seek/preroll, frame conversion and staging before the packaged UI can show the result. A 30-run early argument-validation control measured 54 ms p95 for a fresh process without opening the media. This leaves source open and decode, including Long-GOP preroll, and staging to profile. Keep proxy evaluation open as a follow-up if profiling shows decode/preroll or decoded-frame memory is the bottleneck; a reusable decoder is also worth comparing against a fresh helper per seek.
+
+Continuous playback drops, packaged focus-to-paint latency and process-tree peak memory remain unverified. The available desktop automation cannot operate the Windows picker. Complete the instrumented run in the signed-in desktop by selecting the exact clip when prompted for each fixture. Keep the benchmark window focused and retain its HTML, JSON and memory evidence.
+
 ## Packaged app evidence
 
 The exact baseline commit was `a5004fbe4eb8a68c40f6b206c9f983397b418c48`. The public CI job produced an x64 NSIS artifact. Its archived payload was listed and `pv-station.exe` extracted and launched without running the installer. The extracted process remained alive for eight seconds with the 'PV Station' window title. NSIS SHA-256 `3de56da6249429afead527a8fba9b2466559f3e03fb1ae1fa110c0259cc6d3b6`. Extracted executable SHA-256 `76f9589633fb55dc70f50e1db694854ed65d8ae1a54e31e669127f03f9f6950b`. This demonstrates a baseline executable starts on this machine. It exposes no media commands, so the media comparison runs as separate local processes. The smoke test did not enforce network disconnection or exercise installer setup. [Exact Windows CI run](https://github.com/Rouxxel/PV_station/actions/runs/52728358525).
