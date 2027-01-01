@@ -1,0 +1,220 @@
+.video-workspace:has(.edit-timeline__row) {
+  grid-template-rows: minmax(0, 1fr) minmax(190px, 36%);
+}
+.video-workspace__panel[data-panel='timeline'] .video-workspace__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  overflow: auto;
+}
+
+.edit-timeline {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 120px;
+  min-width: 0;
+  gap: var(--sp-1);
+}
+
+.edit-timeline__tools,
+.edit-timeline__track > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+
+.edit-timeline__tools {
+  font-size: 12px;
+}
+
+.edit-timeline__tools label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.edit-timeline__tools input,
+.edit-timeline__tools select {
+  min-width: 0;
+  background: var(--surface-recessed);
+  color: var(--text-1);
+  accent-color: var(--text-2);
+  font: inherit;
+}
+
+.edit-timeline__tools input[type='number'] {
+  width: 7ch;
+}
+
+.edit-timeline__tools input[type='range'] {
+  width: 65px;
+}
+
+.edit-timeline__tools select {
+  max-width: 12rem;
+}
+
+.edit-timeline__error {
+  margin: 0;
+  color: var(--fault-signal);
+}
+
+.edit-timeline__scroll {
+  flex: 1 1 0;
+  min-height: 69px;
+  overflow: auto;
+  border: var(--line) solid var(--surface-raised);
+  background: var(--surface-recessed);
+}
+
+.edit-timeline__grid {
+  display: grid;
+  grid-template-columns: minmax(198px, 224px) minmax(var(--track-width), 1fr);
+}
+
+.edit-timeline__row {
+  display: contents;
+}
+
+.edit-timeline__corner,
+.edit-timeline__track {
+  position: sticky;
+  left: 0;
+  padding: var(--sp-1) var(--sp-2);
+  background: var(--surface-1);
+  border-right: var(--line) solid var(--surface-raised);
+  z-index: 2;
+}
+
+.edit-timeline__corner,
+.edit-timeline__ruler {
+  position: sticky;
+  top: 0;
+  min-height: 22px;
+  font-size: 11px;
+}
+
+.edit-timeline__corner {
+  z-index: 4;
+}
+
+.edit-timeline__track > span {
+  color: var(--text-1);
+  font-size: 12px;
+}
+
+.edit-timeline__track .btn {
+  min-height: 22px;
+  padding-inline: var(--sp-1);
+  font-size: 11px;
+}
+
+.edit-timeline__track,
+.edit-timeline__lane {
+  min-height: 47px;
+  border-bottom: var(--line) solid var(--surface-raised);
+}
+
+.edit-timeline__ruler {
+  z-index: 3;
+  cursor: ew-resize;
+  background: var(--surface-2);
+  touch-action: none;
+  user-select: none;
+}
+
+.edit-timeline__ruler > span {
+  position: absolute;
+  inset-block: 0;
+  padding-inline-start: var(--sp-1);
+  border-inline-start: var(--line) solid var(--text-3);
+  pointer-events: none;
+}
+
+.edit-timeline__lane {
+  position: relative;
+}
+
+.edit-timeline__lane[data-disabled] {
+  opacity: 0.64;
+}
+
+.edit-timeline__playhead {
+  position: absolute;
+  inset-block: 0;
+  z-index: 1;
+  width: var(--line);
+  background: var(--text-1);
+  pointer-events: none;
+}
+
+.edit-timeline__clip,
+.edit-timeline__ghost {
+  position: absolute;
+  inset-block: var(--sp-1);
+  min-width: 2px;
+  overflow: hidden;
+  border: var(--line) solid var(--text-3);
+  border-radius: 3px;
+}
+
+.edit-timeline__clip {
+  background: var(--surface-raised);
+}
+
+.edit-timeline__lane[data-kind='audio'] .edit-timeline__clip {
+  background: var(--surface-2);
+}
+
+.edit-timeline__clip[data-selected] {
+  border-color: var(--text-1);
+}
+
+.edit-timeline__clip-name,
+.edit-timeline__handle {
+  position: absolute;
+  inset-block: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-1);
+  touch-action: none;
+}
+
+.edit-timeline__clip-name {
+  inset-inline: min(8px, 20%);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: grab;
+  font: inherit;
+  font-size: 12px;
+}
+
+.edit-timeline__handle {
+  width: min(8px, 20%);
+  background: var(--surface-raised-hover);
+  cursor: ew-resize;
+}
+
+.edit-timeline__handle--start {
+  left: 0;
+}
+
+.edit-timeline__handle--end {
+  right: 0;
+}
+
+.edit-timeline__ghost {
+  z-index: 2;
+  border-color: var(--text-1);
+  border-style: dashed;
+  pointer-events: none;
+}
+
+.edit-timeline__preview {
+  height: 100%;
+}
