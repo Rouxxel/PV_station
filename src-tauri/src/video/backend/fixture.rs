@@ -50,15 +50,22 @@ fn frame_time(frame: u32) -> i64 {
 }
 
 fn generate(path: &Path) -> Result<()> {
-    generate_av(path, true, false, FPS, FRAMES)
+    generate_av(path, true, false, FPS, FRAMES, (WIDTH, HEIGHT))
 }
 
-fn generate_av(path: &Path, with_audio: bool, variable: bool, fps: u32, frames: u32) -> Result<()> {
+fn generate_av(
+    path: &Path,
+    with_audio: bool,
+    variable: bool,
+    fps: u32,
+    frames: u32,
+    (width, height): (u32, u32),
+) -> Result<()> {
     let runtime = Runtime::new()?;
     let video = media_type(&runtime, &MFMediaType_Video, &MFVideoFormat_NV12)?;
     let audio = media_type(&runtime, &MFMediaType_Audio, &MFAudioFormat_PCM)?;
     unsafe {
-        video.SetUINT64(&MF_MT_FRAME_SIZE, pack(WIDTH, HEIGHT))?;
+        video.SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))?;
         video.SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))?;
         video.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
         video.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
@@ -74,7 +81,7 @@ fn generate_av(path: &Path, with_audio: bool, variable: bool, fps: u32, frames: 
             with_audio.then_some(&audio),
             BITRATE,
         )?;
-        let luma_len = (WIDTH * HEIGHT) as usize;
+        let luma_len = (width * height) as usize;
         let mut nv12 = vec![128; luma_len * 3 / 2];
         let mut pcm = Vec::with_capacity((RATE / fps * 4) as usize);
         let timestamp = |frame| {
@@ -89,7 +96,7 @@ fn generate_av(path: &Path, with_audio: bool, variable: bool, fps: u32, frames: 
             let pts = timestamp(frame);
             let duration = timestamp(frame + 1) - pts;
             for (x, value) in nv12[..luma_len].iter_mut().enumerate() {
-                *value = if (x % WIDTH as usize + frame as usize * 3) % (WIDTH as usize) < 60 {
+                *value = if (x % width as usize + frame as usize * 3) % (width as usize) < 60 {
                     200
                 } else {
                     36
@@ -183,7 +190,7 @@ fn write_wav(path: &Path) -> Result<()> {
 
 fn verify_imports(exe: &Path, root: &Path) -> Result<()> {
     let source = root.join("video-only.mp4");
-    generate_av(&source, false, true, FPS, FRAMES)?;
+    generate_av(&source, false, true, FPS, FRAMES, (WIDTH, HEIGHT))?;
     let mut data = fs::read(&source)?;
     rotate_generated_video(&mut data)?;
     let directory = root.join("édition-転送".repeat(10)).join("long".repeat(40));
@@ -232,6 +239,34 @@ fn verify_imports(exe: &Path, root: &Path) -> Result<()> {
         Err(Error::Unsupported)
     ) {
         return Err(Error::Native);
+    }
+    Ok(())
+}
+
+fn verify_1080p_preview(exe: &Path, root: &Path) -> Result<()> {
+    let source = root.join("1080p-video-only.mp4");
+    generate_av(&source, false, false, FPS, 12, (1920, 1080))?;
+    let picked = probe_selected(exe, &source, &Control::new())?;
+    let report = picked.report.ok_or(Error::Native)?;
+    let video = report.video.ok_or(Error::Native)?;
+    if report.audio.is_some() || (video.width, video.height) != (1920, 1080) {
+        return Err(Error::Native);
+    }
+    let source = Path::new(&picked.path);
+    let preview = Preview::default();
+    preview.authorize(source)?;
+    for offset in [0, frame_time(8) + frame_time(1) / 2] {
+        let target = Tick {
+            numerator: video.timing.first_100ns + offset,
+            denominator: 1,
+        };
+        let frame = preview
+            .prepare(String::new(), source.to_owned())?
+            .run(exe, target)?;
+        // 768x432 preview, carrying the original 1920x1080 display dimensions.
+        if frame.get(16..24) != Some(&[0, 3, 176, 1, 128, 7, 56, 4]) {
+            return Err(Error::Native);
+        }
     }
     Ok(())
 }
@@ -286,7 +321,7 @@ fn verify_preview(
     }
 
     let sixty = root.join("60fps.mp4");
-    generate_av(&sixty, false, false, 60, 180)?;
+    generate_av(&sixty, false, false, 60, 180, (WIDTH, HEIGHT))?;
     let picked = probe_selected(exe, &sixty, &Control::new())?;
     let sixty = Path::new(&picked.path);
     preview.authorize(sixty)?;
@@ -370,6 +405,8 @@ pub(super) fn smoke(root: &Path) -> Result<()> {
         "Probing generated rotated VFR video-only, PCM WAV and invalid sources",
     )?;
     verify_imports(&exe, &root)?;
+    note(&root, "Importing and seeking a 1080p video-only source")?;
+    verify_1080p_preview(&exe, &root)?;
     note(&root, "Passed packaged media smoke")?;
     Ok(())
 }

@@ -96,11 +96,24 @@ fn packed_nv12(
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer()?;
         if let Ok(surface) = buffer.cast::<IMF2DBuffer>() {
-            let mut bytes = vec![0; width * height * 3 / 2];
-            if surface.GetContiguousLength()? as usize != bytes.len() {
+            let visible_luma = width * height;
+            let padded_luma = width * height.next_multiple_of(16);
+            let length = surface.GetContiguousLength()? as usize;
+            let surface_luma = if length == visible_luma * 3 / 2 {
+                visible_luma
+            } else if length == padded_luma * 3 / 2 {
+                // H.264 can retain padded macroblock rows below the visible picture.
+                padded_luma
+            } else {
                 return Err(Error::Unsupported);
-            }
+            };
+            let mut bytes = vec![0; length];
             surface.ContiguousCopyTo(&mut bytes)?;
+            if surface_luma != visible_luma {
+                // UV starts after the coded luma plane, including its padding.
+                bytes.copy_within(surface_luma..surface_luma + visible_luma / 2, visible_luma);
+                bytes.truncate(visible_luma * 3 / 2);
+            }
             return Ok(bytes);
         }
         let stride = media
@@ -221,4 +234,47 @@ pub(super) fn decode(path: &Path, tick: Tick) -> Result<Vec<u8>> {
         || Ok(Vec::new()),
         |sample| encode_sample(&sample, &video, &native, &stream.raw),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_visible_nv12_from_a_macroblock_padded_surface() {
+        let runtime = Runtime::new().unwrap();
+        let media = runtime.media_type().unwrap();
+        let width = 1920usize;
+        let height = 1080usize;
+        let coded_height = 1088usize;
+        let visible_luma = width * height;
+        let coded_luma = width * coded_height;
+        let mut surface_pixels = vec![54; coded_luma * 3 / 2];
+        surface_pixels[..visible_luma].fill(23);
+        surface_pixels[coded_luma..coded_luma + visible_luma / 2].fill(147);
+
+        // Match the surface layout emitted by the Windows H.264 decoder.
+        let sample = unsafe {
+            let buffer = MFCreate2DMediaBuffer(
+                width as u32,
+                coded_height as u32,
+                MFVideoFormat_NV12.data1,
+                false,
+            )
+            .unwrap();
+            let surface = buffer.cast::<IMF2DBuffer>().unwrap();
+            assert_eq!(
+                surface.GetContiguousLength().unwrap() as usize,
+                surface_pixels.len()
+            );
+            surface.ContiguousCopyFrom(&surface_pixels).unwrap();
+            let sample = runtime.empty_sample().unwrap();
+            sample.AddBuffer(&buffer).unwrap();
+            sample
+        };
+        let pixels = packed_nv12(&sample, &media, width, height).unwrap();
+        assert_eq!(pixels.len(), visible_luma * 3 / 2);
+        assert!(pixels[..visible_luma].iter().all(|&value| value == 23));
+        assert!(pixels[visible_luma..].iter().all(|&value| value == 147));
+    }
 }
