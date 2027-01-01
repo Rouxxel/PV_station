@@ -165,7 +165,7 @@ impl AudioSource {
         }
         self.last_start = Some(start);
         debug_assert_eq!(output.len(), AUDIO_SAMPLES * 4);
-        for (index, bytes) in output.chunks_exact_mut(4).enumerate() {
+        for (index, bytes) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let offset = sample + index as i128;
             let [left, right] = self.stereo_at(offset)?;
             bytes[..2].copy_from_slice(&left.to_le_bytes());

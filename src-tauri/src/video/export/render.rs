@@ -198,8 +198,10 @@ pub(super) fn verify_smoke_signal(path: &Path) -> Result<()> {
         if matches!(frame, 1 | 7 | 13 | 19) {
             audio.render(timestamp, &mut pcm)?;
             let audible = pcm
-                .chunks_exact(2)
-                .any(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs() > 3_000);
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|sample| i16::from_le_bytes(*sample).unsigned_abs() > 3_000);
             if audible != matches!(frame, 7 | 19) {
                 return Err(Error::Native);
             }
