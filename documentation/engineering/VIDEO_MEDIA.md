@@ -97,6 +97,104 @@ Use the reference machine above or record equivalent CPU, GPU and driver. Test t
 | UI responsiveness | p95 ≤ 33 ms | p95 ≤ 50 ms | Input to next relevant paint during play and seek. Zero media-induced main-thread tasks over 50 ms. |
 | Cancel acknowledgement | ≤ 100 ms | ≤ 100 ms | First visible UI acknowledgement. Reap job and clean staging within 1 s and preserve existing destinations. |
 
+## Source preview responsiveness benchmark
+
+Run the three headed browser diagnostic cases with `npm run bench -- --project=video`. They exercise the real preview controls, frame selection, NV12 conversion and canvas updates using fixed browser decoder responses. Their seek and UI timings show whether the instrument worked. The browser uses no MP4 decoder or native helper for these cases, including the row named `4k30-long-gop`.
+
+Use a clean, visible packaged Windows app session for each reference fixture. Keep the display awake, the app focused, and competing workloads idle across the run. Record the app commit and binary SHA-256, fixture manifest, CPU, GPU, graphics driver, display refresh rate, Windows and WebView2 versions, power mode, and observed renderer and decoder paths with the report. The existing source preview helper requests software decoding. A hardware comparison needs an implemented and verified accelerated preview path.
+
+### Generate the reference inputs
+
+From the repository root, use a local FFmpeg build with libx264 and FFprobe. The script writes three 60-second SDR H.264 clips with 1,800 frames each. It checks the packet time base, exact frame cadence and keyframe positions before writing the tool versions and fixture hashes. The 1080p and 4K fixtures use 30-frame GOPs. The 4K Long-GOP fixture uses 240-frame GOPs, or eight seconds between keyframes. All three clips are video-only synthetic screen patterns. Keep the generated media and reports outside version control.
+
+```powershell
+python e2e/bench/video/fixtures.py node_modules/.preview-fixtures
+```
+
+### Measure packaged source preview
+
+Extract `pv-station.exe` from the Windows CI package for the commit under test. Use an isolated WebView2 profile and an unused loopback debugging port. The benchmark's scripted range changes exercise the packaged UI, native IPC, helper, rendering and source-position label. When the app opens its native picker, select the corresponding generated fixture. Use a fresh profile and memory log for each resolution and fixture, then close the benchmark app window before starting the next fixture.
+
+```powershell
+$env:PW_PORT = '1438'
+$env:PV_VIDEO_CDP_PORT = '9338'
+$env:PV_VIDEO_FIXTURE = '1080p30' # repeat for 4k30 and 4k30-long-gop
+$profileDir = Join-Path (Get-Location) "node_modules/.preview-profile-$env:PV_VIDEO_FIXTURE"
+$env:PV_VIDEO_MEMORY_LOG = Join-Path (Get-Location) "node_modules/.preview-memory-$env:PV_VIDEO_FIXTURE.jsonl"
+$env:WEBVIEW2_USER_DATA_FOLDER = $profileDir
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$env:PV_VIDEO_CDP_PORT --remote-debugging-address=127.0.0.1"
+$previewExe = (Resolve-Path 'node_modules/.preview-payload/pv-station.exe').Path
+$previewApp = Start-Process -FilePath $previewExe -PassThru
+$env:WEBVIEW2_USER_DATA_FOLDER = $null
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = $null
+$memoryJob = Start-Job -FilePath (Resolve-Path 'e2e/bench/video/sample-memory.ps1').Path -ArgumentList $previewApp.Id,$env:PV_VIDEO_MEMORY_LOG
+try {
+    npm.cmd run bench -- --project=video --reporter=list,html
+} finally {
+    Stop-Job $memoryJob
+    Receive-Job $memoryJob
+    Remove-Job $memoryJob
+}
+```
+
+Save the HTML report and raw JSON attachment before the next Playwright run. The attachment includes input, source-frame target, observed latency, missed slot counts, timing controls and sample windows.
+
+| Measurement | Method and limits |
+| --- | --- |
+| First source request | Source selection to Playwright observing the first expected canvas tick. This wall time includes Playwright polling. The file picker and Media Bin import finish before the timer starts, so the OS cache may already be warm. |
+| Seek and UI latency | Two seeded sets of 30 sequential seeks after three warmup requests. Use the CFR PTS oracle within one 100 ns tick for the canvas and the matching frame-position label for UI. Require a rendering opportunity between observations of the matching state. This is a WebView paint proxy with refresh-rate quantization. Windows compositor timestamps and hardware input latency require a separate trace. A two-second timeout is included as a lower bound in the nearest-rank p95. |
+| Long-GOP and paced requests | Send 60 seconds of 30 Hz sequential source requests on each regular GOP fixture and ten seconds of jumps near different GOP tails on the Long-GOP fixture. Count skipped, superseded or late requests against the original deadlines. This diagnoses source preview throughput and scrub behavior. |
+| Continuous timeline playback | Open each regular GOP fixture in the timed player and run it end to end twice. Compare expected CFR frame count with WebView video presentation callbacks. Also check the built-in dropped frame counter and elapsed compositor presentation time against the source clock to detect stalls. Use the worst of these indicators per run and report the higher drop ratio across the two valid runs. A separate focus-to-paint probe and Long Task capture run during timed playback. This is a WebView presentation proxy. |
+| Preview failure isolation | If the native source preview returns an error on its first frame, retain that error and skip source seek timing for that fixture. The timeline player runs separately when import and Add to Timeline succeed. |
+| Timing controls | Require a focused, visible WebView, at least ten idle rAF intervals and idle p95 under 25 ms immediately before and after every workload. A focus or visibility loss during the workload invalidates the row. A separate injected 70 ms task verifies the Long Task observer. Long Tasks during the workload are reported without attributing them to an individual process or decode operation. |
+| Memory | Poll Windows private working set for the app PID and descendants including WebView2 and active media helpers. Compare the sampled peak with the median of a two-second pre-import idle window. Missing process-tree coverage or gaps above 500 ms leave the result unverified. The sampled peak can establish a miss. A sampled peak under budget needs a higher-resolution trace to rule out short-lived peaks. Record GPU allocation separately when available. |
+
+For packaged source diagnostics, `PASS` means the measured statistic is at or below its target with valid controls. `MISS` means a comparable measurement exceeded its target, including a sequential latency timeout that falls at or below the p95 rank. `UNVERIFIED` covers invalid environments, missing evidence, browser doubles, and paced metrics that cannot establish a playback target. A source diagnostic `PASS` applies to its documented measure. Playback acceptance remains blocked until release fixtures, valid timeline presentation samples, and comparable CPU/UI and memory captures verify the required budgets. Investigate proxies if reference profiling attributes a miss to decode/preroll or decoded-frame memory, particularly on Long-GOP material. A timing-control failure alone provides no basis for a proxy decision.
+
+### Isolated packaged helper probe
+
+The helper probe uses the exact extracted executable without launching the desktop shell. It uses the native software-decode path and checks the output header against the fixture's requested CFR timestamp and source dimensions. It reports first request and later process-wall times, including helper startup and staging output. The process is fresh for every request. These values can guide decode profiling. They leave end-to-end seek, presentation drops, app memory and UI budgets unverified.
+
+```powershell
+python -B e2e/bench/video/native-probe.py node_modules/.preview-payload/pv-station.exe node_modules/.preview-fixtures
+```
+
+### Reference Windows diagnostic outcome
+
+On 2026-12-31 the x64 installer for commit `1d3d84da65a383615f8bbcd1d0176320a3c2b05e` built and passed its packaged media smoke on Windows CI. The locally extracted executable had SHA-256 `a4689d2c6228560781d218a0df8edacc6336cbbcd12607cd357b8b7e3d862daa`. It was run without installing the app. [Exact Windows CI run](https://github.com/Rouxxel/PV_station/actions/runs/52964372930).
+
+| Fixture | First request and six seeded seeks | End-to-end app budgets |
+| --- | --- | --- |
+| 1080p30 | 7/7 exited with 64 (`unsupported-media`) | UNVERIFIED |
+| 4K30 | 7/7 exited with 65 (`io-error`) | UNVERIFIED |
+| 4K30 Long-GOP | 7/7 exited with 65 (`io-error`) | UNVERIFIED |
+
+The local packaged smoke control also exited with 65 before creating its progress log. Windows Defender Controlled Folder Access event 1123 matched that attempt and the original seek staging failures. On a later retest, the same extracted baseline executable passed its packaged smoke. The original 1080p exit code needs separate diagnosis.
+
+The local executable extracted without installation for merged playback commit `254eec416eaee779bdc35e7057736c4648a707f6` had SHA-256 `e77a87c3cee7718f9c8d6c12083668fe379022f3f8c83b5344439d37bdf4dc50` and passed its packaged smoke with no matching Defender block. [Exact Windows CI run](https://github.com/Rouxxel/PV_station/actions/runs/52985751438).
+
+| Fixture | Opening frame | Seeded native seeks | Helper wall p95 |
+| --- | --- | --- | ---: |
+| 1080p30 | Exit 64 (`unsupported-media`) | 30/30 exit 64 | ? |
+| 4K30 | 503 ms | 30/30 valid frames | 829 ms |
+| 4K30 Long-GOP | 484 ms | 30/30 valid frames | 1,818 ms |
+
+Helper wall times include executable startup, exact frame decode and staging. Both 4K results exceed the 250 ms end-to-end seek target before UI measurement, and the Long-GOP seek pattern is slower again. Profile the helper startup and decode/preroll separately before committing to proxies. The persistent 1080p result needs native preview diagnosis with this validated H.264 fixture. Packaged UI latency, process-tree peak and continuous playback drops remain unverified because the packaged run reached the native picker and could not select the fixture on the available desktop. Playback acceptance remains blocked.
+
+The 1080p preview failure on that revision was traced to a 1920×1088 NV12 surface containing a visible 1920×1080 frame. The Windows preview fix crops those padded rows and preserves the correct chroma offset. The exact 1080p clip passed native import and all 31 original preview requests on the fix build. A reference desktop tester also confirmed that the three exact fixtures imported through the Windows picker, could be added to the timeline, and played. The interactive check establishes functionality. The instrumented reference run is still required for drops, seek latency, responsiveness and memory. [Windows preview fix](https://github.com/Rouxxel/PV_station/pull/234)
+
+On 2027-01-01 the exact x64 package from merge `1d4f7331da2dbc2ca6e984957cc4fee5ee3caed5` was extracted and run without installation. The executable SHA-256 was `44f86bc7db7821f66544361709d6af18c16ce92a05965fc9104187700586831a`. Its packaged smoke passed, including 1080p video-only import and seek, with no matching Defender event. [Exact Windows CI run](https://github.com/Rouxxel/PV_station/actions/runs/53138230930).
+
+| Fixture | Opening frame | Valid seeded seeks | Helper wall p95 | App seek budget |
+| --- | ---: | ---: | ---: | ---: |
+| 1080p30 | 497 ms | 30/30 | 719 ms | ≤ 150 ms |
+| 4K30 | 501 ms | 30/30 | 1,294 ms | ≤ 250 ms |
+| 4K30 Long-GOP | 1,038 ms | 30/30 | 2,607 ms | ≤ 250 ms |
+
+All three opening frames also matched their requested timestamp and raster. These native helper timings include source open, decoder setup, seek/preroll, frame conversion and staging before the packaged UI can show the result. A 30-run early argument-validation control measured 54 ms p95 for a fresh process without opening the media. This leaves source open and decode, including Long-GOP preroll, and staging to profile. Keep proxy evaluation open as a follow-up if profiling shows decode/preroll or decoded-frame memory is the bottleneck; a reusable decoder is also worth comparing against a fresh helper per seek.
+
+Continuous playback drops, packaged focus-to-paint latency and process-tree peak memory remain unverified. The available desktop automation cannot operate the Windows picker. Complete the instrumented run in the signed-in desktop by selecting the exact clip when prompted for each fixture. Keep the benchmark window focused and retain its HTML, JSON and memory evidence.
+
 ## Packaged app evidence
 
 The exact baseline commit was `a5004fbe4eb8a68c40f6b206c9f983397b418c48`. The public CI job produced an x64 NSIS artifact. Its archived payload was listed and `pv-station.exe` extracted and launched without running the installer. The extracted process remained alive for eight seconds with the 'PV Station' window title. NSIS SHA-256 `3de56da6249429afead527a8fba9b2466559f3e03fb1ae1fa110c0259cc6d3b6`. Extracted executable SHA-256 `76f9589633fb55dc70f50e1db694854ed65d8ae1a54e31e669127f03f9f6950b`. This demonstrates a baseline executable starts on this machine. It exposes no media commands, so the media comparison runs as separate local processes. The smoke test did not enforce network disconnection or exercise installer setup. [Exact Windows CI run](https://github.com/Rouxxel/PV_station/actions/runs/52728358525).
@@ -119,6 +217,6 @@ The local Tauri build completed the frontend build and failed in native Rust bui
 - **M10-02** defines exact timestamp conversion, tolerance, and frame selection for VFR.
 - **M10-03** verifies the selected backend from the packaged app, including capability reporting, forced software and the failure path when Windows media components are absent. Resolve release eligibility before including a third-party binary.
 - **M10-06 and M10-07** verify real import/relink, audio-only and video-only sources, orientation, and SDR color and range using independent fixture oracles.
-- **M10-08** measures the app seek, frame-drop, memory and UI targets on the reference device. Record acceleration, graphics driver and hot/cold results.
+- **Source preview benchmark** reports source seek and scrub behavior. Continuous playback drop and memory budgets remain part of reference acceptance.
 - **M10-10 and M14-01** verify cooperative cancellation and failure-safe writes, preservation of existing destinations and cleanup across export error and retry, including corrupt and truncated inputs.
 - **M14-02** verifies a clean Windows installation and launches the packaged app with the network disabled, the candidate bundled or operating-system prerequisites logged, and the 1080p and 4K workflows checked through the actual UI.

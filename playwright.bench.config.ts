@@ -30,6 +30,7 @@ export default defineConfig({
     },
   },
   projects: [
+    { name: 'video', testMatch: 'preview-responsiveness.spec.ts' },
     {
       name: 'chromium-headed-gpu',
       testMatch: 'bench.spec.ts',
