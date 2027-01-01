@@ -407,6 +407,13 @@ pub(super) fn smoke(root: &Path) -> Result<()> {
     verify_imports(&exe, &root)?;
     note(&root, "Importing and seeking a 1080p video-only source")?;
     verify_1080p_preview(&exe, &root)?;
+    note(
+        &root,
+        "Exporting a quick cut in both presets and verifying trim, sync and cancellation",
+    )?;
+    let quick_source = root.join("quick-cut-source.mp4");
+    generate_av(&quick_source, true, false, FPS, FRAMES * 3, (WIDTH, HEIGHT))?;
+    super::export::smoke(&exe, &quick_source, &root)?;
     note(&root, "Passed packaged media smoke")?;
     Ok(())
 }

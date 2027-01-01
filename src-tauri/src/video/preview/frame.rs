@@ -85,7 +85,7 @@ fn read_covering_sample(
     Ok((candidate.filter(|sample| sample.covers(tick)), has_preroll))
 }
 
-fn packed_nv12(
+pub(in super::super) fn packed_nv12(
     sample: &IMFSample,
     media: &IMFMediaType,
     width: usize,
@@ -162,7 +162,11 @@ fn reduced_nv12(input: &[u8], width: usize, height: usize, out_w: usize, out_h: 
     pixels
 }
 
-fn color_attribute(native: &IMFMediaType, raw: &IMFMediaType, key: &GUID) -> Result<u8> {
+pub(in super::super) fn color_attribute(
+    native: &IMFMediaType,
+    raw: &IMFMediaType,
+    key: &GUID,
+) -> Result<u8> {
     let value = unsafe {
         native
             .GetUINT32(key)

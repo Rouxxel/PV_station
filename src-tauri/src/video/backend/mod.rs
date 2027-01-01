@@ -1,6 +1,8 @@
 //! Windows media tasks run in a fresh copy of the application process so a
 //! blocked native codec cannot keep a cancelled job or staging file alive.
 
+#[path = "../export/mod.rs"]
+pub(crate) mod export;
 mod fixture;
 mod mf;
 mod native;
@@ -392,6 +394,15 @@ fn wait_for_helper(
     heartbeat: &Path,
     control: &Control,
 ) -> Result<Option<i32>> {
+    wait_for_helper_observing(helper, heartbeat, control, |_| {})
+}
+
+fn wait_for_helper_observing(
+    helper: &mut Helper,
+    heartbeat: &Path,
+    control: &Control,
+    mut on_activity: impl FnMut(&Path),
+) -> Result<Option<i32>> {
     let mut last_activity = Instant::now();
     let mut last_heartbeat = None;
     loop {
@@ -405,6 +416,7 @@ fn wait_for_helper(
         if updated != last_heartbeat {
             last_heartbeat = updated;
             last_activity = Instant::now();
+            on_activity(heartbeat);
         }
         if last_activity.elapsed() >= STALLED {
             return Err(Error::Stalled);
@@ -465,6 +477,10 @@ pub(crate) fn run_helper_if_requested() {
     match args.next().as_deref().and_then(OsStr::to_str) {
         Some(HELPER) => {
             let result = task(&args.collect::<Vec<_>>());
+            std::process::exit(result.map_or_else(Error::code, |()| 0));
+        }
+        Some(export::TASK) => {
+            let result = export::task(&args.collect::<Vec<_>>());
             std::process::exit(result.map_or_else(Error::code, |()| 0));
         }
         Some(preview::TASK) => {

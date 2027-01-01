@@ -172,7 +172,7 @@ impl Stream {
         .ok_or(Error::Unsupported)
     }
 
-    fn open(
+    pub(super) fn open(
         runtime: &Runtime,
         reader: &IMFSourceReader,
         index: u32,
@@ -383,6 +383,17 @@ pub(super) fn writer(
     audio: Option<&IMFMediaType>,
     bitrate: u32,
 ) -> Result<(IMFSinkWriter, u32, Option<u32>)> {
+    writer_with_audio_rate(runtime, path, video, audio, bitrate, 24_000)
+}
+
+pub(super) fn writer_with_audio_rate(
+    runtime: &Runtime,
+    path: &Path,
+    video: &IMFMediaType,
+    audio: Option<&IMFMediaType>,
+    bitrate: u32,
+    audio_bytes_per_second: u32,
+) -> Result<(IMFSinkWriter, u32, Option<u32>)> {
     let path = wide(path);
     let options = runtime.attributes(3)?;
     // A fresh URL-only staging file lets the MP4 sink own its stream lifetime.
@@ -397,6 +408,16 @@ pub(super) fn writer(
         }
         h264.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         h264.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        for key in [
+            MF_MT_VIDEO_NOMINAL_RANGE,
+            MF_MT_YUV_MATRIX,
+            MF_MT_VIDEO_PRIMARIES,
+            MF_MT_TRANSFER_FUNCTION,
+        ] {
+            if let Ok(value) = video.GetUINT32(&key) {
+                h264.SetUINT32(&key, value)?;
+            }
+        }
         let video_index = writer.AddStream(&h264)?;
         writer.SetInputMediaType(video_index, video, None::<&IMFAttributes>)?;
         let audio_index = audio
@@ -410,7 +431,7 @@ pub(super) fn writer(
                 aac.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels)?;
                 aac.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, rate)?;
                 aac.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-                aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+                aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, audio_bytes_per_second)?;
                 aac.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
                 let index = writer.AddStream(&aac)?;
                 writer.SetInputMediaType(index, pcm, None::<&IMFAttributes>)?;
