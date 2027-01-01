@@ -25,6 +25,7 @@ pub fn run() {
         )
         .manage(video_backend::Jobs::default())
         .manage(video_backend::preview::Preview::default())
+        .manage(video_backend::export::ExportJobs::default())
         .invoke_handler(tauri::generate_handler![
             commands::files::read_file,
             commands::files::write_file_atomic,
@@ -33,6 +34,8 @@ pub fn run() {
             video_backend::video_probe,
             video_backend::video_export,
             video_backend::video_cancel,
+            video_backend::export::quick_export,
+            video_backend::export::quick_export_cancel,
             video_backend::preview::video_preview_seek,
             video_backend::preview::video_preview_cancel,
             video_backend::preview::video_playback_open,

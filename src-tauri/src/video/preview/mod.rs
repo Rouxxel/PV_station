@@ -1,6 +1,6 @@
 //! Source preview shares the file picker and helper lifecycle with the media backend.
 
-mod frame;
+pub(super) mod frame;
 
 use std::collections::{hash_map::RandomState, HashMap};
 use std::ffi::OsString;
@@ -87,6 +87,21 @@ impl Preview {
             *key = playback_key();
         }
         Ok(key.clone())
+    }
+
+    pub(super) fn open_authorized_source(&self, path: &Path) -> Result<File> {
+        let registered = self
+            .selected
+            .lock()
+            .map_err(|_| Error::Native)?
+            .get(path)
+            .map(|(identity, _)| *identity)
+            .ok_or(Error::Permission)?;
+        let (file, identity) = open_local_video(path)?;
+        if registered != identity {
+            return Err(Error::Permission);
+        }
+        Ok(file)
     }
 
     fn open_playback(&self, key: &str) -> Result<String> {

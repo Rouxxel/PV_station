@@ -1,3 +1,4 @@
+import type { VideoExportRequest, VideoExportProgress } from './videoExport';
 import type { Rational } from '../core/video/time';
 import { videoColorFromMediaFoundation, type VideoColor } from '../core/video/color';
 import { copyForWorker } from '../core/workerTask';
@@ -6,7 +7,7 @@ import { copyForWorker } from '../core/workerTask';
 // directory. Outside Tauri (browser dev server, tests) the same API is served by an in-memory
 // virtual file system and dialogs answered by an injectable responder.
 
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import { appDataDir as tauriAppDataDir } from '@tauri-apps/api/path';
 import { open as tauriOpen, save as tauriSave } from '@tauri-apps/plugin-dialog';
 
@@ -476,6 +477,28 @@ export function seekVideoFrame(
     };
     startPendingSeek();
   });
+}
+
+/** Start the authorized native quick-cut job and bridge its progress and cancellation. */
+export async function exportNativeVideo(
+  request: VideoExportRequest,
+  signal: AbortSignal,
+  onProgress: (progress: VideoExportProgress) => void,
+): Promise<void> {
+  if (signal.aborted) throw new NativeError('cancelled');
+  const requestId = crypto.randomUUID();
+  const progress = new Channel<VideoExportProgress>();
+  const cancel = () => void invoke('quick_export_cancel', { requestId }).catch(() => undefined);
+  progress.onmessage = (value) => {
+    if (signal.aborted) cancel();
+    else onProgress(value);
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    await invoke('quick_export', { request: { ...request, requestId }, progress });
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
 }
 
 /** The per-user app data directory (`VIRTUAL_APP_DATA_DIR` outside Tauri). */

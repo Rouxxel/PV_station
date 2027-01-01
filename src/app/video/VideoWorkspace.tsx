@@ -1,8 +1,11 @@
 import { useRef, useState } from 'react';
+import { createVideoExportPlan } from '../../core/video/exportPlan';
 import { quickCutSource, quickCutTrack } from '../../core/video/quickCut';
 import type { MediaId } from '../../core/video/timeline';
 import { enableTimeline } from '../../state/actions/documents';
+import { openDialog } from '../../state/actions/ui';
 import { useAppStore } from '../../state/store';
+import { VIDEO_EXPORT_DIALOG_ID } from '../dialogs/VideoExportDialog';
 import { Button } from '../ui/Button';
 import { MediaBin } from './MediaBin';
 import { QuickCutControls, QuickCutPreview } from './QuickCutControls';
@@ -25,6 +28,7 @@ function VideoWorkspaceDocument() {
   const timeline = doc?.timeline;
   const track = timeline ? quickCutTrack(timeline) : undefined;
   const editedSource = timeline ? quickCutSource(timeline) : undefined;
+  const canExport = doc && timeline && createVideoExportPlan(timeline, doc.width, doc.height);
   const [frame, setFrame] = useState(0);
   const timelineHeading = useRef<HTMLHeadingElement>(null);
   const [selection, setSelection] = useState<{ documentId: string; sourceId: MediaId }>();
@@ -101,6 +105,9 @@ function VideoWorkspaceDocument() {
                     frame={frame}
                     sourceToAdd={source?.kind === 'video' ? source : undefined}
                   />
+                )}
+                {canExport && (
+                  <Button onClick={() => openDialog(VIDEO_EXPORT_DIALOG_ID)}>Export MP4</Button>
                 )}
                 {doc && !timeline && (
                   <Button
