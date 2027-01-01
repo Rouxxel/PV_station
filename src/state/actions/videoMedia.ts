@@ -3,10 +3,11 @@ import {
   sourceTickAtTimelineFrame,
   type MediaId,
   type MediaSource,
+  type TimedClip,
   type TimedMediaStream,
   type Timeline,
 } from '../../core/video/timeline';
-import { convertTicks } from '../../core/video/time';
+import { compareToTick, convertTicks } from '../../core/video/time';
 import { chooseMediaSource, MediaError } from '../../io/videoMedia';
 import { getAppStore, type AppStore } from '../store';
 import { commit } from './history';
@@ -14,6 +15,36 @@ import { commit } from './history';
 function streamFor(source: MediaSource, kind: 'video' | 'audio'): TimedMediaStream | undefined {
   if (kind === 'video') return source.kind === 'video' ? source.video : undefined;
   return source.kind === 'still' ? undefined : source.audio;
+}
+
+/**
+ * A video-owned audio clip can include silence beyond the embedded stream's extent.
+ * Relinking must retain the sampled portion that previously contained sound.
+ */
+function coversEmbeddedAudio(
+  clip: TimedClip,
+  timeline: Timeline,
+  before: TimedMediaStream,
+  after: TimedMediaStream,
+): boolean {
+  const first = clip.sourceStart;
+  const last = convertTicks(
+    clip.frames.endFrame - clip.frames.startFrame - 1,
+    timeline.frameTimeBase,
+    before.timeBase,
+    first,
+  );
+  if (
+    compareToTick(last, before.extent.startTick) < 0 ||
+    compareToTick(first, before.extent.endTick) >= 0
+  ) {
+    return true;
+  }
+  return (
+    (after.extent.startTick <= before.extent.startTick ||
+      compareToTick(first, after.extent.startTick) >= 0) &&
+    (after.extent.endTick >= before.extent.endTick || compareToTick(last, after.extent.endTick) < 0)
+  );
 }
 
 function compatible(timeline: Timeline, original: MediaSource, replacement: MediaSource): boolean {
@@ -27,8 +58,11 @@ function compatible(timeline: Timeline, original: MediaSource, replacement: Medi
       try {
         // Clip origins are expressed in source ticks. Keep their units and both sampled bounds.
         const unit = convertTicks(1, before.timeBase, after.timeBase);
+        if (unit.numerator !== unit.denominator) return false;
+        if (original.kind === 'video' && clip.kind === 'audio') {
+          return coversEmbeddedAudio(clip, timeline, before, after);
+        }
         return (
-          unit.numerator === unit.denominator &&
           sourceTickAtTimelineFrame(clip.frames.startFrame, timeline.frameTimeBase, clip, after) !==
             null &&
           sourceTickAtTimelineFrame(

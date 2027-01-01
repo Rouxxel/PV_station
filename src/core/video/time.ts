@@ -47,11 +47,22 @@ export function convertTicks(
   to: TimeBase,
   origin: Rational = { numerator: 0, denominator: 1 },
 ): Rational {
+  return convertTimestamp({ numerator: ticks, denominator: 1 }, from, to, origin);
+}
+
+/** Convert fractional ticks without rounding or multiplying time bases as JavaScript numbers. */
+export function convertTimestamp(
+  ticks: Rational,
+  from: TimeBase,
+  to: TimeBase,
+  origin: Rational = { numerator: 0, denominator: 1 },
+): Rational {
   const offsetNumerator =
-    safeInteger(ticks, 'Ticks') *
+    safeInteger(ticks.numerator, 'Ticks') *
     positiveInteger(from.numerator, 'Source time base numerator') *
     positiveInteger(to.denominator, 'Destination time base denominator');
   const offsetDenominator =
+    positiveInteger(ticks.denominator, 'Tick denominator') *
     positiveInteger(from.denominator, 'Source time base denominator') *
     positiveInteger(to.numerator, 'Destination time base numerator');
   const originNumerator = safeInteger(origin.numerator, 'Origin numerator');
